@@ -66,8 +66,12 @@ class VisualizationTests(unittest.TestCase):
                     self.assertEqual(ds['rho']['x'][0],float(raw['energies'][0]))
                 json.dumps(view,allow_nan=False)
                 model=engine.run_monitor.model(out['monitor_id'])['model']
-                self.assertEqual(model['initial_sz'],[1.0,1.0,1.0])
-                self.assertEqual(model['initial_label'],'|g…g⟩')
+                if not want:      # 含时演化：缺省初态是 |g…g⟩
+                    self.assertEqual(model['initial_sz'],[1.0,1.0,1.0])
+                    self.assertEqual(model['initial_label'],'|g…g⟩')
+                else:             # 基态/热力学不吃初态 ⇒ 不显示，也不该有 σᶻ 视图
+                    self.assertIsNone(model['initial_label'])
+                    self.assertNotIn('initial_sz',model)
             poll=engine.run_monitor.snapshot()['runs']
             self.assertEqual(len(poll),4)
             self.assertTrue(all(r['has_visualization'] for r in poll))
@@ -78,6 +82,21 @@ class VisualizationTests(unittest.TestCase):
                            context=ExecutionContext())
             self.assertEqual(len(engine.run_monitor.snapshot()['runs']),5)
             self.assertEqual(engine.run_monitor.snapshot()['runs'][0]['status'],'failed')
+
+    def test_run_card_role_labels(self):
+        from mecha_v2.run_monitor import _psi0_role, _want_label
+        self.assertEqual(_want_label({'want':'gs'}),'基态')
+        self.assertEqual(_want_label({'want':'thermal'}),'有限温热力学')
+        self.assertEqual(_want_label({'nbody':'many','method':'ed'}),'含时演化')
+        # 基态/热力学不吃初态 ⇒ 卡片不该摆“初态”这一行
+        self.assertEqual(_psi0_role({'equilibrium':True,'want':'gs','method':'ed'}),'none')
+        self.assertEqual(_psi0_role({'equilibrium':True,'want':'thermal','method':'ed'}),'none')
+        # DMRG 的初态只作初始猜测
+        self.assertEqual(_psi0_role({'equilibrium':True,'want':'gs','method':'dmrg',
+                                     'psi0':{'kind':'mps'}}),'warm_start')
+        # 源态谱的 |0⟩ 是真源态；实时演化总有初态
+        self.assertEqual(_psi0_role({'equilibrium':True,'want':'spectrum','psi0':'gr'}),'physical')
+        self.assertEqual(_psi0_role({'nbody':'many','method':'ed'}),'physical')
 
     def test_initial_sigma_z_any_state(self):
         from src.core.manybody.state import initial_sigma_z

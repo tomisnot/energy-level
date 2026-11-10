@@ -42,3 +42,9 @@
 .geo-tools label{display:flex;align-items:center;gap:3px;font-size:10px;color:var(--muted);white-space:nowrap}
 .geo-tools select{font-size:11px;min-height:22px;padding:1px 4px;max-width:86px}
 .geo-legend{flex-wrap:wrap;row-gap:2px;line-height:1.6}
+
+/* ---- 输入详情：按块给标题与一句解释，避免一大坨 JSON 没人看得懂 ---- */
+.input-detail .detail-block{margin:8px 0 2px}
+.input-detail .detail-block b{display:block;font-size:11px;color:#334155;font-weight:600;font-family:Consolas,monospace}
+.input-detail .detail-block span{display:block;font-size:11px;color:var(--muted);line-height:1.5;margin:1px 0 3px}
+.input-detail .detail-block pre{margin:0;max-height:170px}

@@ -31,6 +31,49 @@ def _jsonable(value):
     return str(value)
 
 
+#: 平衡态/源态谱的请求动词 → 人话（``want`` 是引擎字段，卡片不该直接摆 `gs`）。
+WANT_LABELS = {
+    'gs': '基态',
+    'thermal': '有限温热力学',
+    'dos': '态密度',
+    'ramp': 'ramp 扫描',
+    'spectrum': '源态谱',
+}
+
+
+def _want_label(run):
+    """请求动词的人话；含时演化没有 ``want``，明确说成“含时演化”。"""
+    run = run or {}
+    want = str(run.get('want') or '').strip()
+    if want:
+        return WANT_LABELS.get(want, want)
+    if run.get('equilibrium'):
+        return '平衡态'
+    return '含时演化'
+
+
+def _psi0_role(run):
+    """初态在本 RunSpec 里到底扮演什么角色。
+
+    - ``physical``：真正作为物理初态（含时演化、源态谱的 |0⟩、制备态）；
+    - ``warm_start``：只作为 DMRG 的初始猜测（结果与它无关）；
+    - ``none``：本请求不吃初态（基态/热力学/态密度/ramp）。
+    """
+    run = run or {}
+    psi0 = run.get('psi0')
+    prepared = run.get('quench') or {}
+    want = str(run.get('want') or '').strip()
+    if prepared.get('kind'):
+        return 'physical'                       # 制备态是真正的物理初态
+    if want == 'spectrum':
+        return 'physical'                       # |0⟩ 就是源态
+    if run.get('equilibrium'):
+        if psi0 is not None and str(run.get('method') or '') in ('dmrg', 'idmrg'):
+            return 'warm_start'                 # DMRG 的初始 MPS 猜测
+        return 'none'
+    return 'physical'                           # 含时演化总有初态（缺省 |g…g⟩）
+
+
 def _psi0_label(run):
     """初态的人话描述（优先用 RunSpec 的 quench 元数据，而不是落地后的 kind）。"""
     run = run or {}
@@ -69,6 +112,8 @@ def _initial_sigma_z(run):
     run = run or {}
     if not isinstance(run, dict):
         return None
+    if _psi0_role(run) != 'physical':
+        return None                      # 不吃初态 / 只是 DMRG 猜测：都不给 σᶻ 视图
     n = int(run.get('n_atoms') or ((run.get('calib') or {}).get('atoms') or []).__len__() or 0)
     if n <= 0:
         return None
@@ -263,7 +308,11 @@ class RunMonitorStore:
         view['field'] = (None if run.get('nbody') == 'many' else
                          {'B_gauss': config.get('field.B_gauss', 0),
                           'E_vpcm': config.get('field.E_vpcm', 0)})
-        view['psi0_label'] = _psi0_label(run)
+        role = _psi0_role(run)
+        view['want_label'] = _want_label(run)
+        # 不用初态的请求（基态/热力学/态密度/ramp）不该在卡片上摆一行“初态”。
+        view['psi0_role'] = role
+        view['psi0_label'] = _psi0_label(run) if role != 'none' else None
         try:
             view.update(project_input_view(run, config))
         except (ValueError, TypeError, KeyError, AssertionError) as exc:
