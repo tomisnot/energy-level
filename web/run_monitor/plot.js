@@ -116,20 +116,30 @@ export function drawHistogram(canvas, hist, win, alpha = 0.85) {
   const {counts, bins, lo, hi} = hist
   const peak = counts.reduce((m, c) => Math.max(m, c), 0) || 1
   const bw = w / bins
+  // 底部 5px 直接画**当前窗口**的颜色映射（不是固定渐变条）：
+  // 窗口一变，这条就跟着变，读者不会把旧渐变误当成当前色标。
+  const strip = 5
+  for (let x = 0; x < w; x++) {
+    const v = lo + (x + 0.5) / w * (hi - lo)
+    ctx.fillStyle = color(v, win[0], win[1])
+    ctx.globalAlpha = 1
+    ctx.fillRect(x, h - strip, 1, strip)
+  }
   // 基线：让“哪些区间空着”有一个明确的视觉底边，而不是悬空的柱子。
   ctx.strokeStyle = '#cbd5e1'
   ctx.lineWidth = 1
-  ctx.beginPath(); ctx.moveTo(0, h - 0.5); ctx.lineTo(w, h - 0.5); ctx.stroke()
+  ctx.beginPath(); ctx.moveTo(0, h - strip - 0.5); ctx.lineTo(w, h - strip - 0.5); ctx.stroke()
+  const bodyH = h - strip
   for (let i = 0; i < bins; i++) {
     const c = counts[i]
     if (!c) continue
     const centre = lo + (i + 0.5) / bins * (hi - lo)
-    const bar = Math.max(1, h * Math.pow(c / peak, 0.5))
+    const bar = Math.max(1, bodyH * Math.pow(c / peak, 0.5))
     ctx.fillStyle = color(centre, win[0], win[1])
     // 窗口外的样本仍画出来（只是变淡）：用户要能看见“这段其实有数据”，
     // 才不会把有效区间当成空档拖过去。
     ctx.globalAlpha = (centre < win[0] || centre > win[1]) ? alpha * 0.55 : alpha
-    ctx.fillRect(i * bw, h - bar, Math.max(1, bw - 0.5), bar)
+    ctx.fillRect(i * bw, bodyH - bar, Math.max(1, bw - 0.5), bar)
   }
   ctx.globalAlpha = 1
 }

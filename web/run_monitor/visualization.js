@@ -101,7 +101,7 @@ export class ResultView {
       return
     }
     if(!modes.some(([id])=>id===this.state.mode))this.state.mode=modes[0][0]
-    this.root.innerHTML=`<div class="metrics">${(this.data.scalars||[]).slice(0,8).map(s=>`<span class="metric">${escape(s.label)}<b>${fmt(s.value,5)}</b><small>${s.unit==='1'?'':escape(s.unit)}</small></span>`).join('')}</div><div class="view-tabs">${modes.map(([id,label])=>`<button data-mode="${id}" class="${id===this.state.mode?'active':''}">${label}</button>`).join('')}<button class="export" title="下载当前运行的绘图数据">绘图数据 ↓</button>${this.data.artifact_available?`<a class="artifact-link" href="/api/runs/${encodeURIComponent(this.summary.monitor_id)}/artifact">完整结果 ↓</a>`:""}</div><div class="visual-controls"></div><div class="plot-stage"><canvas class="main-canvas" role="img" aria-label="运行结果可视化，点击原子查看数值和曲线"></canvas><div class="plot-label"></div><div class="legend"></div><div class="node-readout"></div></div><div class="basis-picker hidden"></div><div class="playback"><button class="play" aria-label="播放或暂停动画">▶</button><input class="scrub" type="range" min="0" max="1000" value="1000" aria-label="选择实际采样时刻"><span class="coordinate"></span><span class="duration">8 秒 / 轮</span><label><input class="loop" type="checkbox" checked>循环</label></div><div class="trace-box"><canvas class="trace-canvas" role="img" aria-label="选中原子或观测量的真实数值曲线"></canvas><span class="trace-title"></span><span class="trace-legend"></span></div><div class="result-note"></div><details class="technical"><summary>计算诊断与数据说明</summary><pre></pre></details>`
+    this.root.innerHTML=`<div class="metrics">${(this.data.scalars||[]).slice(0,8).map(s=>`<span class="metric">${escape(s.label)}<b>${fmt(s.value,5)}</b><small>${s.unit==='1'?'':escape(s.unit)}</small></span>`).join('')}</div><div class="view-tabs">${modes.map(([id,label])=>`<button data-mode="${id}" class="${id===this.state.mode?'active':''}">${label}</button>`).join('')}<button class="export" title="下载当前运行的绘图数据">绘图数据 ↓</button>${this.data.artifact_available?`<a class="artifact-link" href="/api/runs/${encodeURIComponent(this.summary.monitor_id)}/artifact">完整结果 ↓</a>`:""}</div><div class="visual-controls"></div><div class="plot-stage"><canvas class="main-canvas" role="img" aria-label="运行结果可视化，点击原子查看数值和曲线"></canvas><div class="plot-label"></div><div class="node-readout"></div></div><div class="basis-picker hidden"></div><div class="playback"><button class="play" aria-label="播放或暂停动画">▶</button><input class="scrub" type="range" min="0" max="1000" value="1000" aria-label="选择实际采样时刻"><span class="coordinate"></span><span class="duration">8 秒 / 轮</span><label><input class="loop" type="checkbox" checked>循环</label></div><div class="trace-box"><canvas class="trace-canvas" role="img" aria-label="选中原子或观测量的真实数值曲线"></canvas><span class="trace-title"></span><span class="trace-legend"></span></div><div class="result-note"></div><details class="technical"><summary>计算诊断与数据说明</summary><pre></pre></details>`
     this.canvas=this.root.querySelector('.main-canvas');this.trace=this.root.querySelector('.trace-canvas')
     this.canvas.title='滚轮缩放 · 双击复位'
     const wheelZoom=e=>{
@@ -154,16 +154,18 @@ export class ResultView {
    * （拖出条外）多数现成组件不支持（它们把值夹在 min/max 内）。
    */
   _wireColorbar(){
-    const legend=this.root.querySelector('.legend');if(!legend)return
-    legend.innerHTML=`<div class="cbar" hidden><div class="cb-track"><canvas class="cb-hist" aria-hidden="true"></canvas><div class="cb-grad"></div><span class="cb-clip cb-clip-lo" hidden></span><span class="cb-clip cb-clip-hi" hidden></span><span class="cb-out cb-out-lo" hidden>◀</span><span class="cb-out cb-out-hi" hidden>▶</span><button class="cb-h cb-h-lo" type="button" role="slider" aria-label="色标下限"></button><button class="cb-h cb-h-hi" type="button" role="slider" aria-label="色标上限"></button></div><div class="cb-vals"><input class="cb-v cb-v-lo" type="number" step="any" aria-label="色标下限数值"><span class="cb-sep">–</span><input class="cb-v cb-v-hi" type="number" step="any" aria-label="色标上限数值"></div></div><span class="legend-note"></span>`
-    this._cb={box:legend.querySelector('.cbar'),track:legend.querySelector('.cb-track'),
-      grad:legend.querySelector('.cb-grad'),hist:legend.querySelector('.cb-hist'),
-      clipLo:legend.querySelector('.cb-clip-lo'),clipHi:legend.querySelector('.cb-clip-hi'),
-      lo:legend.querySelector('.cb-h-lo'),hi:legend.querySelector('.cb-h-hi'),
-      vlo:legend.querySelector('.cb-v-lo'),vhi:legend.querySelector('.cb-v-hi'),
-      note:legend.querySelector('.legend-note'),
-      outLo:legend.querySelector('.cb-out-lo'),outHi:legend.querySelector('.cb-out-hi')}
-    const {box,track,lo,hi,vlo,vhi}=this._cb
+    // 色标住在控制行里（不再压在图框上）；DOM 只建一次，controls() 重建时把
+    // 同一个节点 append 回去，手柄的拖动监听因此不会丢。
+    const box=document.createElement('div')
+    box.className='cbar'
+    box.innerHTML=`<div class="cb-track"><canvas class="cb-hist" aria-hidden="true"></canvas><span class="cb-clip cb-clip-lo" hidden></span><span class="cb-clip cb-clip-hi" hidden></span><span class="cb-out cb-out-lo" hidden>◀</span><span class="cb-out cb-out-hi" hidden>▶</span><button class="cb-h cb-h-lo" type="button" role="slider" aria-label="色标下限"></button><button class="cb-h cb-h-hi" type="button" role="slider" aria-label="色标上限"></button><input class="cb-tag cb-tag-lo" type="number" step="any" aria-label="色标下限数值"><input class="cb-tag cb-tag-hi" type="number" step="any" aria-label="色标上限数值"></div>`
+    const track=box.querySelector('.cb-track')
+    this._cb={box,track,hist:box.querySelector('.cb-hist'),
+      clipLo:box.querySelector('.cb-clip-lo'),clipHi:box.querySelector('.cb-clip-hi'),
+      lo:box.querySelector('.cb-h-lo'),hi:box.querySelector('.cb-h-hi'),
+      tlo:box.querySelector('.cb-tag-lo'),thi:box.querySelector('.cb-tag-hi'),
+      outLo:box.querySelector('.cb-out-lo'),outHi:box.querySelector('.cb-out-hi')}
+    const {lo,hi,tlo,thi}=this._cb
     const apply=(which,value)=>{
       const ref=this._dragRef||this._cbRef;if(!ref)return
       let v=Number(value);if(!Number.isFinite(v))return
@@ -177,11 +179,12 @@ export class ResultView {
     }
     const startDrag=which=>e=>{
       e.preventDefault();e.stopPropagation()
+      // 拖动期间参考域固定：否则每帧重新并集会让“拖出条外”越来越加速。
       this._dragRef=[...(this._cbRef||this._cbWin||[0,1])]
       const rect=track.getBoundingClientRect()
       const move=ev=>{
         const ref=this._dragRef,t=(ev.clientX-rect.left)/Math.max(1,rect.width)
-        apply(which,ref[0]+t*(ref[1]-ref[0]))       // t 可以 <0 或 >1 ⇒ 拖出条外=扩大
+        apply(which,ref[0]+t*(ref[1]-ref[0]))     // t 可 <0 或 >1 ⇒ 拖出条外=扩大
       }
       const end=()=>{window.removeEventListener('mousemove',move);window.removeEventListener('mouseup',end);this._dragRef=null}
       window.addEventListener('mousemove',move);window.addEventListener('mouseup',end)
@@ -195,65 +198,69 @@ export class ResultView {
         else if(e.key==='ArrowRight'||e.key==='ArrowUp'){e.preventDefault();apply(which,(which==='lo'?w[0]:w[1])+step)}
       }
     }
-    vlo.onchange=e=>apply('lo',e.target.value);vhi.onchange=e=>apply('hi',e.target.value)
-    track.ondblclick=()=>{this.state.scaleMode='auto';this.state.manual=null;this.cache.clear();this.controls();this.paint()}
+    tlo.onchange=e=>apply('lo',e.target.value);thi.onchange=e=>apply('hi',e.target.value)
+    // 双击：回到自动；Shift+双击：物理语义范围（占据 0–1 / 自旋 ±1）——只在有语义时生效。
+    track.ondblclick=e=>{
+      this.state.scaleMode=e.shiftKey?'semantic':'auto'
+      if(this.state.scaleMode==='semantic'&&!this._cbLimits)this.state.scaleMode='auto'
+      this.state.manual=null;this.cache.clear();this.controls();this.paint()
+    }
   }
   /** 每帧把窗口/参考域画到色标条上（不重建 DOM，手柄拖动因此不丢）。 */
   paintColorbar(ds,{win,data,auto,limits,ref,mode,flat,rawSpan}){
     const cb=this._cb;if(!cb)return
     this._cbWin=win;this._cbRef=ref;this._cbLimits=limits
-    if(flat||ds.kind==='partition'){
-      cb.box.hidden=true
-      cb.note.innerHTML=ds.kind==='partition'
-        ? `<span style="color:${palette[0]}">● 子系统 A</span><span style="color:${palette[1]}">● 子系统 B</span><span>按求解器实际切分</span>`
-        : `<span>全部 ≈ ${fmtBound(win[0],0)}</span><span>跨度 ${fmtSpan(rawSpan)}</span><span>低于可分辨精度（数值噪声）· 色标未放大</span>`
-      return
-    }
-    cb.box.hidden=false
+    if(flat||ds.kind==='partition'){cb.box.classList.add('hidden');return}
+    cb.box.classList.remove('hidden')
     const span=ref[1]-ref[0]||1
     const pos=v=>Math.max(0,Math.min(1,(v-ref[0])/span))*100
-    // 值分布直方图：柱高=该区间有多少个样本，柱色=落到当前色标的颜色。
-    // 用户一眼能看出"左边这片其实没数据，直接拉过去就行"。
     const hkey=`hist|${ds.id}|${ds.complex?this.state.component:'real'}|${ref[0]}|${ref[1]}`
     if(this._histKey!==hkey){
       this._hist=histogram(this.values(ds),ref[0],ref[1],56)
       this._histKey=hkey
     }
     drawHistogram(cb.hist,this._hist,win)
-    cb.lo.style.left=pos(win[0])+'%';cb.hi.style.left=pos(win[1])+'%'
     const pLo=pos(win[0]),pHi=pos(win[1])
+    cb.lo.style.left=pLo+'%';cb.hi.style.left=pHi+'%'
     cb.clipLo.hidden=!(pLo>0.2);cb.clipLo.style.width=pLo+'%'
     cb.clipHi.hidden=!(pHi<99.8);cb.clipHi.style.left=pHi+'%';cb.clipHi.style.right='0'
     cb.lo.setAttribute('aria-valuenow',String(win[0]));cb.hi.setAttribute('aria-valuenow',String(win[1]))
     cb.lo.setAttribute('aria-valuemin',String(ref[0]));cb.lo.setAttribute('aria-valuemax',String(win[1]))
     cb.hi.setAttribute('aria-valuemin',String(win[0]));cb.hi.setAttribute('aria-valuemax',String(ref[1]))
-    if(document.activeElement!==cb.vlo)cb.vlo.value=fmtBound(win[0],span)
-    if(document.activeElement!==cb.vhi)cb.vhi.value=fmtBound(win[1],span)
+    // 端点数值贴着各自手柄：手柄靠得太近时改为左右贴边，避免两个数字叠在一起。
+    const tight=(pHi-pLo)<20
+    cb.tlo.style.left=pLo+'%';cb.thi.style.left=pHi+'%'
+    cb.tlo.style.transform=tight?'translateX(-100%)':'translateX(-50%)'
+    cb.thi.style.transform=tight?'translateX(0)':'translateX(-50%)'
+    if(document.activeElement!==cb.tlo)cb.tlo.value=fmtBound(win[0],span)
+    if(document.activeElement!==cb.thi)cb.thi.value=fmtBound(win[1],span)
     // “扩到数据之外”只相对**自动口径**判断：自动口径本身含 6% 留白，
     // 拿原始数据范围比会让每次收窄都误报“已扩大”。
     const base=auto||data
     const eps=Math.max(1e-12,Math.abs(span)*1e-6)
-    const beyond=win[0]<base[0]-eps||win[1]>base[1]+eps
     cb.outLo.hidden=!(win[0]<base[0]-eps);cb.outHi.hidden=!(win[1]>base[1]+eps)
-    cb.note.textContent=(mode==='manual')
-      ? (beyond?`手动区间 · 已扩到数据范围之外（数据 ${fmtBound(data[0],data[1]-data[0])}–${fmtBound(data[1],data[1]-data[0])}）`
-               :`手动区间 · 数据在 ${fmtBound(data[0],data[1]-data[0])}–${fmtBound(data[1],data[1]-data[0])} · 双击回到自动`)
-      : mode==='semantic'?'物理语义范围 · 双击色标条回到自动'
-      : `自动范围 · 柱高＝该区间的样本数 · 拖两端手柄可收窄或扩大`
+    // 说明文字只在悬停时出现，不占版面。
+    const beyond=win[0]<base[0]-eps||win[1]>base[1]+eps
+    const where=mode==='manual'
+      ? (beyond?'手动区间（已扩到数据之外）':'手动区间')
+      : mode==='semantic'?'物理语义范围':'自动范围'
+    cb.box.title=`色标：${where} · ${fmtBound(win[0],span)} – ${fmtBound(win[1],span)}\n`
+      +`柱高＝该区间的样本数，柱色＝该值的颜色；数据在 ${fmtBound(data[0],data[1]-data[0])} – ${fmtBound(data[1],data[1]-data[0])}\n`
+      +'拖两端手柄收窄/扩大（拖出条外即扩大，到物理边界为止）· 双击回自动 · Shift+双击=物理语义范围 · 方向键微调'
   }
   controls(){
     const ds=this.current();if(!ds)return
     this.state.dataset=ds.id
     this.root.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===this.state.mode))
     const isSpatial=['array','basis'].includes(this.state.mode)&&this.data.sites?.length>0
-    this.root.querySelector('.visual-controls').innerHTML=`<select class="quantity" aria-label="选择观测量">${this.candidates().map(d=>option(d.id,d.label,ds.id)).join('')}</select>${ds.complex?`<select class="component" aria-label="复值显示方式">${[['real','实部'],['imaginary','虚部'],['magnitude','幅值'],['phase','相位']].map(([v,t])=>option(v,t,this.state.component)).join('')}</select>`:''}${isSpatial?`<select class="plane" aria-label="几何投影">${['xy','xz','yz'].map(p=>option(p,p.toUpperCase()+' 投影',this.state.plane)).join('')}</select><select class="colorscale" aria-label="色标范围">${option('auto','色标：自动范围',this.state.scaleMode)}${option('semantic','色标：物理语义范围',this.state.scaleMode)}${option('manual','色标：手动区间（拖色标条）',this.state.scaleMode)}</select>`:''}${ds.kind==='links'?`<select class="reference" aria-label="关联参考原子">${option('all','全部连线',this.state.reference)}${option('selected','选中原子的关联',this.state.reference)}</select><label>隐藏弱关联<input class="threshold" type="range" min="0" max="90" value="${this.state.threshold}" aria-label="关联显示阈值"></label>`:''}`
+    this.root.querySelector('.visual-controls').innerHTML=`<select class="quantity" aria-label="选择观测量">${this.candidates().map(d=>option(d.id,d.label,ds.id)).join('')}</select>${ds.complex?`<select class="component" aria-label="复值显示方式">${[['real','实部'],['imaginary','虚部'],['magnitude','幅值'],['phase','相位']].map(([v,t])=>option(v,t,this.state.component)).join('')}</select>`:''}${isSpatial?`<select class="plane" aria-label="几何投影">${['xy','xz','yz'].map(p=>option(p,p.toUpperCase()+' 投影',this.state.plane)).join('')}</select>`:''}${ds.kind==='links'?`<select class="reference" aria-label="关联参考原子">${option('all','全部连线',this.state.reference)}${option('selected','选中原子的关联',this.state.reference)}</select><label>隐藏弱关联<input class="threshold" type="range" min="0" max="90" value="${this.state.threshold}" aria-label="关联显示阈值"></label>`:''}`
     this.root.querySelector('.quantity').onchange=e=>{this.state.dataset=e.target.value;this.state.basis=0;this.state.edgePicked=false;this.state.playing=false;this.state.fraction=1;this.controls();this.paint()}
     const bind=(cls,key,convert=v=>v)=>{const element=this.root.querySelector('.'+cls);if(element)element.onchange=e=>{this.state[key]=convert(e.target.value);this.cache.clear();this.paint()}}
     bind('component','component');bind('plane','plane');bind('reference','reference');bind('threshold','threshold',Number)
-    const scaleSel=this.root.querySelector('.colorscale')
-    if(scaleSel)scaleSel.onchange=e=>{this.state.scaleMode=e.target.value
-      if(this.state.scaleMode!=='manual')this.state.manual=null
-      this.cache.clear();this.paint()}
+    // 色标条挂在控制行末尾：与其它控件同排，不覆盖图框。
+    const controls=this.root.querySelector('.visual-controls')
+    if(controls&&this._cb&&isSpatial)controls.appendChild(this._cb.box)
+    else if(this._cb)this._cb.box.classList.add('hidden')
     const dynamic=ds.axis&&ds.x?.length>1
     this.root.querySelector('.playback').classList.toggle('hidden',!dynamic)
     if(!dynamic)this.state.playing=false
@@ -362,7 +369,15 @@ export class ResultView {
     })
     const quantity=ds.kind==='partition'?`二分纠缠熵 S = ${fmt(this.row(ds),5)} nat`:ds.kind==='basis'?`构型概率 ${fmt((this.row(ds)||[])[this.state.basis],5)}`:ds.kind==='links'?`${ds.label}${ds.temporal?'':' · 仅末态'}`:ds.label
     const singleCoordinate=ds.axis&&ds.x?.length===1?` · ${ds.axis} = ${fmt(ds.x[0],4)} ${unitOf(ds)}`:''
-    this.root.querySelector('.plot-label').innerHTML=`<b>${escape(quantity)}</b><br>${n} 个原子 · ${this.state.plane.toUpperCase()} 等比例投影${ds.kind==='links'?` · |值| ≥ ${fmt(cut,4)}`:''}${singleCoordinate}`
+    // 坐标区左上角只放**别处没有**的信息：观测量名在上方选择器里、投影在投影选择器里，
+    // 原子数在输入面板里 —— 都不再重复。这里只留阈值/构型/单时刻这类补充。
+    const extras=[]
+    if(ds.kind==='links')extras.push(`|值| ≥ ${fmt(cut,4)}`)
+    if(singleCoordinate)extras.push(singleCoordinate.trim())
+    // 没有补充信息就整块不画：观测量名已在选择器里，重复一遍只是噪声。
+    const label=this.root.querySelector('.plot-label')
+    label.innerHTML=extras.length?`<b>${escape(quantity)}</b><br>${extras.join(' · ')}`:''
+    label.classList.toggle('hidden',!extras.length)
     this.paintColorbar(ds,{win:cw.win,data:cw.data,auto:cw.auto,limits:cw.limits,
       ref:cw.ref,mode:cw.mode,flat,rawSpan})
     const selected=this.state.selected,position=sites[selected]?.pos
@@ -395,9 +410,17 @@ export class ResultView {
   drawChart(ds){
     this.points=[]
     drawLines(this.canvas,this.curves(ds),{xLabel:ds.kind==='spectrum'?'能级序号':ds.kind==='histogram'?'跳跃次数':ds.kind==='basis'&&!ds.axis?'构型序号':unitOf(ds),spectrum:ds.kind==='spectrum',histogram:ds.kind==='histogram'||ds.kind==='basis'&&!ds.axis,cursor:ds.axis?ds.x[this.frame(ds)]:null})
-    this.root.querySelector('.plot-label').innerHTML=`<b>${escape(ds.label)}</b> ${ds.unit==='1'?'':escape(ds.unit)}`
-    this.root.querySelector('.legend').innerHTML=ds.kind==='spectrum'&&ds.occupied?`<span style="color:${palette[0]}">已占据轨道</span> · <span style="color:${palette[1]}">未占据轨道</span>`:ds.stderr?'阴影表示标准误差':'使用引擎返回的真实坐标与数值'
-    if(ds.kind==='basis'&&ds.axis)this.root.querySelector('.legend').innerHTML=this.curves(ds).map((c,i)=>`<span style="color:${palette[i]}">${escape(c.label)}</span>`).join(' · ')
+    // 图例文字并进左上角标签（原来是图框内单开一行，占地方）。
+    const legendText=ds.kind==='spectrum'&&ds.occupied
+      ? `<span style="color:${palette[0]}">已占据轨道</span> · <span style="color:${palette[1]}">未占据轨道</span>`
+      : ds.kind==='basis'&&ds.axis
+        ? this.curves(ds).map((c,i)=>`<span style="color:${palette[i]}">${escape(c.label)}</span>`).join(' · ')
+        : (ds.stderr?'阴影表示标准误差':'使用引擎返回的真实坐标与数值')
+    const chartLabel=this.root.querySelector('.plot-label')
+    chartLabel.classList.remove('hidden')
+    chartLabel.innerHTML=`<b>${escape(ds.label)}</b> ${ds.unit==='1'?'':escape(ds.unit)}<br>${legendText}`
+    // 曲线模式下没有色标语义，隐藏色标条（避免占位）。
+    if(this._cb)this._cb.box.classList.add('hidden')
     this.root.querySelector('.node-readout').textContent=ds.kind==='curve'?`${ds.label} = ${fmt(this.row(ds),5)} ${ds.unit==='1'?'':ds.unit}`:''
   }
   drawTrace(ds){
