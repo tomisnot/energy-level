@@ -167,7 +167,7 @@ def _propagate(string, state, diag, off):
 
 
 def _sample_beta(calib, beta, Om, delta, terms, *, sweeps, burn_in, measure_every,
-                 M, seed, gauge, want_corr, allowed=None):
+                 M, seed, gauge, want_corr, allowed=None, progress=None):
     if beta <= 0:
         raise ValueError('SSE beta 必须 > 0')
     diag, off, shift, g = _build_terms(calib, Om, delta, terms, gauge=gauge, allowed=allowed)
@@ -199,7 +199,10 @@ def _sample_beta(calib, beta, Om, delta, terms, *, sweeps, burn_in, measure_ever
 
     total_steps = int(burn_in) + int(sweeps) * int(measure_every)
     e_samples, order_samples, n_samples, c_samples = [], [], [], []
+    #: 每 ``measure_every`` 步报一次进度：SSE 的天然单调计数器，成本可分。
     for step in range(total_steps):
+        if progress is not None and step % max(1, measure_every) == 0:
+            progress(step / max(1, total_steps))
         # Standard diagonal insertion/removal sweep.
         # A full random permutation improves mixing; the insertion/removal
         # ratio below is for a fixed position, so the common 1/M proposal
@@ -313,7 +316,7 @@ def _sample_beta(calib, beta, Om, delta, terms, *, sweeps, burn_in, measure_ever
 
 def sse_run(calib, betas=(1.0,), Om=None, delta=None, terms=None,
             sweeps=2000, burn_in=500, measure_every=5, M=None, seed=0,
-            gauge=True, want_corr=True, plan=None):
+            gauge=True, want_corr=True, plan=None, progress_arr=None):
     """Run SSE for one or more inverse temperatures.
 
     Returns a unified equilibrium-style dictionary.  ``betas`` use 1/MHz,
@@ -331,12 +334,19 @@ def sse_run(calib, betas=(1.0,), Om=None, delta=None, terms=None,
         raise ValueError('SSE betas 必须是正数列表')
     check = check_stoquastic(calib, Om, delta, terms, gauge=gauge)
     rows = []
+    from ..progress import set_progress
     for i, beta in enumerate(betas):
+        def _report(frac, _i=i):
+            # β 扫描：已完成的 β 数 + 当前 β 的分数
+            set_progress(progress_arr, 1,
+                         (_i + float(frac)) / max(1, len(betas)), 'SSE 采样')
         rows.append(_sample_beta(calib, float(beta), Om, delta, terms,
                                  sweeps=sweeps, burn_in=burn_in,
                                  measure_every=measure_every, M=M,
                                  seed=int(seed) + i, gauge=gauge,
-                                 want_corr=want_corr, allowed=allowed))
+                                 want_corr=want_corr, allowed=allowed,
+                                 progress=_report))
+    set_progress(progress_arr, 1, 1.0, 'SSE 采样')
     return dict(want='thermal', backend='sse-qmc', betas=betas,
                 E=np.asarray([r['E'] for r in rows]),
                 E_err=np.asarray([r['E_err'] for r in rows]),

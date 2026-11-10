@@ -131,7 +131,7 @@ def evolve_trajectories(calib, psi0=None, t_grid=None, Om=None, delta=None,
         psi = MPS.from_product_state(model.lat.mps_sites(), p_mps, bc="finite", dtype=complex)
         norm_weight = 1.0
         for k in range(len(t)):
-            report_progress(progress_arr, (itr+k/max(1,len(t)-1))/nt)
+            report_progress(progress_arr, (itr+k/max(1,len(t)-1))/nt, '轨迹')
             if want_observables:
                 p, _ss, _cc, _nn, oo = _measure(
                     psi, order, n, n // 2, False, True, want_xy=False,
@@ -180,7 +180,8 @@ def evolve_trajectories(calib, psi0=None, t_grid=None, Om=None, delta=None,
                         if kname not in site.opnames: site.add_op(kname, K)
                         psi.apply_local_op(c["mps_site"], kname, unitary=False, renormalize=False)
                     q = _norm(psi); norm_weight *= q*q; _normalize(psi)
-    report_progress(progress_arr, 1.)
+    from ..progress import set_progress
+    set_progress(progress_arr, 2, 1.0)          # 余下是轨迹汇总/误差
     mean = vals.mean(axis=0); sem = vals.std(axis=0, ddof=1)/np.sqrt(nt) if nt > 1 else np.zeros_like(mean)
     obs = None
     if want_observables:

@@ -414,11 +414,15 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
                 eng_dt = None
         record(k)
         if progress_arr is not None:
-            progress_arr[0] = (k + 1) / len(t)
+            from ..progress import set_progress
+            set_progress(progress_arr, 1, (k + 1) / len(t), '传播')
         if log is not None and (k == 1 or k == len(t) - 1):
             log('[manybody:%s] %d/%d t=%.6g ns chi=%s'
                 % (alg, k + 1, len(t), t[k], max(getattr(psi, 'chi', [1]))))
 
+    if progress_arr is not None:
+        from ..progress import set_progress
+        set_progress(progress_arr, 2, 1.0)
     backend = 'tebd-mps' if alg == 'tebd' else 'tdvp-mps'
     states = [{'label': 'atom%d@%s' % (a['id'], tuple(a.get('pos', ()))),
                'atom_id': a['id']} for a in calib['atoms']]

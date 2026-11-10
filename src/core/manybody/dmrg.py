@@ -425,7 +425,9 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
             check_cancel(progress_arr)
             result = super().run_iteration()
             check_cancel(progress_arr)
-            report_progress(progress_arr,min(.99,self.sweeps/max(2,max_sweeps+2)))
+            # 按 max_sweeps 做分母会在收敛早停时严重低报（sweep 5/60 → 8%）。
+            # 用"已完成 sweep + 预计还要 ~6 个"做渐近估计：单调、且不会一格跳完。
+            report_progress(progress_arr, min(.99, self.sweeps/(self.sweeps+6.0)))
             return result
     eng = CancellableDMRG(psi, M, opts)
     E0, psi = eng.run()

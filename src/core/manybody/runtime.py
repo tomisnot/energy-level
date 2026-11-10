@@ -14,10 +14,16 @@ def check_cancel(progress_arr):
         raise RuntimeError('用户取消')
 
 
-def report_progress(progress_arr, fraction):
+def report_progress(progress_arr, fraction, label=None):
+    """写"计算"阶段内的进度（可带阶段名）。
+
+    ⚠ 显式写阶段号 1：调用方可能刚从"准备"(0) 过来，只写 arr[0] 会让这个
+    分数被当成"准备阶段的 90%"，进度条反而倒退。
+    """
     check_cancel(progress_arr)
     if progress_arr is not None:
-        progress_arr[0] = float(fraction)
+        from ..progress import set_progress
+        set_progress(progress_arr, 1, fraction, label)
 
 
 def progress_range(progress_arr, start, stop):

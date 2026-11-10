@@ -24,7 +24,7 @@ __all__ = ['kpm_moments', 'kpm_thermal', 'kpm_dos', 'kpm_moments_gpu', 'jackson_
 
 
 def kpm_moments_gpu(H, num=300, nvec=48, seed=0, device='cuda', chunk=32,
-                    memory_budget_mb=None, dtype='float64'):
+                    memory_budget_mb=None, dtype='float64', progress_arr=None):
     """CUDA Hutchinson moments with block probes; keeps only two Krylov blocks.
 
     Bounds are obtained through the existing CPU routine.  The operator is a
@@ -71,6 +71,10 @@ def kpm_moments_gpu(H, num=300, nvec=48, seed=0, device='cuda', chunk=32,
             acc[n] += (t2.conj() * z).real.sum(dtype=torch.float64)
             t0, t1 = t1, t2
         done += b
+        if progress_arr is not None:
+            # probe 块是 KPM 唯一的天然成本边界：按 nvec 的完成比例报进度。
+            from ..progress import set_progress
+            set_progress(progress_arr, 1, done / max(1, int(nvec)), 'KPM 矩')
     mu = (acc / (int(nvec) * D)).detach().cpu().numpy()
     return mu, c, r
 

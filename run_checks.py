@@ -59,6 +59,7 @@ CORE = {
     'manybody_tdvp_dense_selfcheck.py',
     'manybody_tdvp_cuda_selfcheck.py',
     'manybody_gpu_memory_selfcheck.py',
+    'progress_protocol_selfcheck.py',
 }
 # 慢基准：默认跳过（约 18 分钟），--slow 才跑
 SLOW = {'mw_bench_firstprinciples.py'}
@@ -155,6 +156,8 @@ AFFECTED = (
      ('manybody_mps_gpu', 'manybody_pauli_gpu', 'manybody_gpu_memory')),
     ('src/core/manybody/gpu_memory.py',
      ('manybody_gpu_memory',)),
+    ('src/core/progress.py',
+     ('progress_protocol',)),
     ('src/core/manybody/tdvp_cuda.py',
      ('manybody_tdvp_cuda', 'manybody_gpu_memory')),
     ('src/core/manybody/tdvp_cuda_kernel.py',

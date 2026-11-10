@@ -236,7 +236,8 @@ def evolve_peps(calib,psi0=None,t_grid=None,Om=None,delta=None,gamma=None,terms=
     else:
         sx=sy=sz=sp=sm=phase=link_series=None
     for k in range(len(t)):
-        report_progress(progress_arr, k/max(1,len(t)-1))
+        from ..progress import set_progress
+        set_progress(progress_arr, 1, k/max(1,len(t)-1), '传播')
         obs_t0 = time.perf_counter()
         den=_contract(peps); norm[k]=den
         for a in range(n):
@@ -280,4 +281,6 @@ def evolve_peps(calib,psi0=None,t_grid=None,Om=None,delta=None,gamma=None,terms=
                   cached_gate_sets=len(gate_cache),
                   cached_contract_paths=len(peps._contract_paths))
     err=dict(backend="peps-real-time",shape=[R,C],chi_max=int(chi_max),truncerr=float(truncerr),discarded_weight=float(trunc_total),max_step_ns=float(max_step_ns),norm_drift=float(np.max(np.abs(norm/norm0-1))),max_intermediate_mb=max_intermediate_mb,cached_gate_sets=len(gate_cache),timings_s=timing)
+    from ..progress import set_progress
+    set_progress(progress_arr, 2, 1.0)          # 余下是观测/汇总
     return dict(t=t,pops=pops,pops_atom=pops,states=[{"label":"atom%d"%i,"atom_id":i} for i in range(n)],method="manybody",backend="peps-real-time",loss=1-norm/norm0,observables=obs,error_report=err)

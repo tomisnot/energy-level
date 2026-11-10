@@ -103,8 +103,11 @@ def evolve_classical_spin(calib, psi0=None, t_grid=None, Om=None, delta=None, ga
             else:
                 k1=rhs(spins); k2=rhs(spins+.5*h*k1); k3=rhs(spins+.5*h*k2); k4=rhs(spins+h*k3); spins += h*(k1+2*k2+2*k3+k4)/6
             if renormalize: spins/=np.linalg.norm(spins,axis=1)[:,None]
-        report_progress(progress_arr, k/(len(t)-1))
+        from ..progress import set_progress
+        set_progress(progress_arr, 1, k/(len(t)-1), '传播')
         states[k]=spins; energies[k]=energy(spins,calib,Om,delta,terms); max_norm_dev=max(max_norm_dev,float(np.max(np.abs(np.linalg.norm(spins,axis=1)-1))))
+    from ..progress import set_progress
+    set_progress(progress_arr, 2, 1.0)          # 余下是观测量/汇总
     pops=(1-states[:,:,2])/2
     obs = None
     if want_observables:

@@ -135,7 +135,8 @@ class ElEngine:
         # [0]=进度 [1]=取消标志 [2]=阶段。取消监视线程独立于引擎线程翻标志位。
         # stop 事件让 watcher 在 run 正常结束时也能退出（外部深研 P0：
         # 只等 cancel_event 的旧写法每次成功 run 泄漏一个等待线程）。
-        progress_arr = [0.0, 0, ""]
+        # 三槽 + 可选阶段名；权重与映射只在 src/core/progress.py 定义一次。
+        progress_arr = [0.0, 0, "", ""]
         stop = threading.Event()
         watcher = threading.Thread(
             target=self._watch_cancel, args=(context, progress_arr, stop),

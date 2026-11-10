@@ -89,8 +89,12 @@ def _is_excitation_conserving(calib, Om, use):
 _check_cancel = check_cancel
 
 
-def _propagate_dense(H, psi0, t, n, dim, use_sectors):
-    """稠密 eigh 全时刻向量化传播 → (psi_all(dim,n_t), used_sectors)。"""
+def _propagate_dense(H, psi0, t, n, dim, use_sectors, progress=None):
+    """稠密 eigh 全时刻向量化传播 → (psi_all(dim,n_t), used_sectors)。
+
+    ``progress`` 是可选回调 ``f(frac)``：分扇区求解时按块推进（真实可分）；
+    全空间 eigh 是一整块，调用方只能靠阶段名说明状态。
+    """
     Hd = H.toarray() if sp.issparse(H) else np.asarray(H)
     if use_sectors:
         pc = popcount(n, dim)
@@ -107,6 +111,8 @@ def _propagate_dense(H, psi0, t, n, dim, use_sectors):
             c = evecs.conj().T @ psi0[idx]
             phase = np.exp(-1j * CONV * np.outer(evals, t-t[0]))
             psi_all[idx, :] = evecs @ (phase * c[:, None])
+            if progress is not None:
+                progress((k + 1) / (n + 1))
         return psi_all, True
     evals, evecs = np.linalg.eigh(Hd)
     c = evecs.conj().T @ psi0
@@ -280,7 +286,10 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
         if pauli_series is not None:
             pauli_series[k] = pauli_plan.expect(psi)
 
-    stage_progress(progress_arr, 1, 0.0)
+    # ``计算`` 阶段内部再分三段：组装 H、传播、逐时刻观测量。
+    # 稠密分支的 eigh 是一整块、没有内部回调，所以那一段只能靠**阶段名**
+    # 说明在干什么（"对角化"），不许假装在逐帧推进。
+    stage_progress(progress_arr, 1, 0.0, '组装 H')
     used_sectors = False
     if segments:
         _propagate_segments(calib, segments, psi0v, t, n, gamma, terms,
@@ -294,12 +303,17 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
             log('[manybody] use_sectors=True 但 H 不守恒总激发数（有驱动/双激发）'
                 '→ 用全空间')
             want_sec = False
-        psi_all, used_sectors = _propagate_dense(H, psi0v, t, n, dim, want_sec)
+        stage_progress(progress_arr, 1, 0.08, '对角化' if not want_sec else '分扇区对角化')
+        psi_all, used_sectors = _propagate_dense(
+            H, psi0v, t, n, dim, want_sec,
+            progress=(lambda frac, _label='传播':
+                      stage_progress(progress_arr, 1, 0.08 + 0.72 * frac, _label)))
+        stage_progress(progress_arr, 1, 0.80, '逐时刻观测量')
         for k in range(n_t):
             _check_cancel(progress_arr)
             _reduce(k, psi_all[:, k])
-            stage_progress(progress_arr, 1, (k + 1) / n_t)
-
+            stage_progress(progress_arr, 1, 0.80 + 0.20 * (k + 1) / n_t,
+                           '逐时刻观测量')
 
     else:
         H = build_H_sparse(calib, Om, delta, terms, gamma, basis_indices=basis_indices)

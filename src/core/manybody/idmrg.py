@@ -292,7 +292,7 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
             out = super().run_iteration()
             check_cancel(progress_arr)
             report_progress(progress_arr,
-                            min(0.99, self.sweeps / max(2, max_sweeps + 2)))
+                            min(0.99, self.sweeps / (self.sweeps + 6.0)))
             return out
 
     opts = dict(max_sweeps=int(max_sweeps), min_sweeps=2, mixer=bool(mixer),

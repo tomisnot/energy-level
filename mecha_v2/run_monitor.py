@@ -460,16 +460,14 @@ class RunMonitorStore:
                 arr = rec.get("_progress_arr")
                 if rec["status"] == "running" and arr is not None:
                     try:
-                        frac = float(arr[0])
-                        try:
-                            stage = int(float(arr[2])) if len(arr) > 2 else 1
-                        except (ValueError, TypeError):
-                            stage = 0 if not rec['input_version'] else 1
-                        percent=frac*100
-                        if len(arr)>2:
-                            percent=(frac*12 if stage==0 else 12+86*frac if stage==1 else 98+2*frac)
-                        item["progress"] = round(max(0, min(100, percent)), 1)
-                        item["stage"] = ("准备" if stage == 0 else "积分" if stage == 1 else "收尾")
+                        # 阶段权重与总进度映射只有一份（src/core/progress.py），
+                        # 这里不再写 12%/86%/2% 这类魔数。
+                        from src.core.progress import label_of, overall
+                        # 未声明阶段时：RunSpec 还没建成 ⇒ 准备；之后 ⇒ 计算。
+                        default_phase = 0 if not rec.get('input_version') else 1
+                        item["progress"] = round(
+                            100.0 * overall(arr, default_phase), 1)
+                        item["stage"] = label_of(arr, default_phase)
                         item["elapsed"] = f"{time.monotonic() - rec['_started']:.1f}s"
                     except Exception:
                         pass

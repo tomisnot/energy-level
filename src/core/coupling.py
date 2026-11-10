@@ -21,19 +21,15 @@ _RHS_ENV_TAB_N = Param(20001, 'mixed RHS 表点数；包络/相位查表点数�
 PHASE_BUDGET = Param(None, '微波候选窗相预算；None = 不限制（成本旋钮已迁到 solve.COST_BUDGET）', unit='rad', tier='run')   # None → 不透明 _ParamObj，读点用 .value
 
 
-def stage_progress(arr, st, frac):
-    """三槽进度协议助手（t72，GUI ui_dynamic._poll_progress 消费）。
+def stage_progress(arr, st, frac, label=None):
+    """三槽进度协议助手（唯一实现在 :mod:`src.core.progress`）。
 
     arr 槽位：[0]=**阶段内**进度 0..1、[1]=取消标志（只读）、[2]=阶段
-    （0 准备/JIT 装载、1 积分、2 收尾）。engines 在各阶段边界调用本助手；
-    积分阶段由 _dop853_driver 逐步写 arr[0]=t/T。arr 短于 3（旧脚本
-    len-2 用法）时只写 arr[0]、跳过阶段槽——旧消费者语义不变。
+    （0 准备/JIT 装载、1 计算、2 收尾）、[3]=可选阶段名。
+    阶段权重只在 ``progress.PHASES`` 里定义，Web/GUI 不再各写一套。
     """
-    if arr is None:
-        return
-    arr[0] = min(max(float(frac), 0.0), 1.0)
-    if len(arr) > 2:
-        arr[2] = float(st)
+    from .progress import set_progress
+    set_progress(arr, st, frac, label)
 
 
 def pack_rhs(pairs, t_end, n_tab=None):

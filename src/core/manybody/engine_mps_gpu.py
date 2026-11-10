@@ -318,7 +318,9 @@ def evolve_mps_gpu(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=Non
                             state.apply_one(i, gs[0][i])
                 nsteps += 1
                 if progress_arr is not None:
-                    progress_arr[0] = (it + (sub+1)/count)/max(1, N-1)
+                    from ..progress import set_progress
+                    set_progress(progress_arr, 1,
+                                 (it + (sub+1)/count)/max(1, N-1), '传播')
             if profile_timing:
                 torch.cuda.synchronize(dev)
             timing['gate_apply_s'] += time.perf_counter()-tic
@@ -329,6 +331,9 @@ def evolve_mps_gpu(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=Non
     # 结果只留 host 数组；GPU 上的 MPS/门到这里已无人引用。
     memory = gpu_memory(torch, dev)
     release_all(torch, dev)
+    if progress_arr is not None:
+        from ..progress import set_progress
+        set_progress(progress_arr, 2, 1.0)
     timing['total_s'] = time.perf_counter()-started
     obs = None
     if want_observables:

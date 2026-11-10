@@ -370,6 +370,9 @@ def solve_equilibrium(system, want='gs', *, betas=None, backend='auto',
       E/C/F(betas)（thermal）或 rho(dos) 或 taus/gaps/ns（ramp）}。
     """
     system = dict(system)
+    # 各求解器按自己的成本边界写进度（QMC 按 sweep、KPM 按 chunk 等）。
+    # 复制之后再挂，避免改调用方的 dict。
+    system['progress_arr'] = progress_arr
     if system.get('idmrg') is not None:
         if want != 'gs':
             raise ValueError('iDMRG 只支持 want=gs（得到 %r）' % want)
@@ -759,7 +762,8 @@ def _solve_thermal(system, base, *, betas, num, nvec, seed, exact, qmc_options,
     if backend in ('gpu-kpm', 'kpm-gpu'):
         kp = _kpm.kpm_moments_gpu(H, num=num, nvec=nvec, seed=seed,
                                   chunk=system.get('kpm_chunk', 32),
-                                  memory_budget_mb=memory_budget_mb, device=system.get('device','cuda'), dtype=dtype)
+                                  memory_budget_mb=memory_budget_mb, device=system.get('device','cuda'), dtype=dtype,
+                                  progress_arr=system.get('progress_arr'))
         # Reuse the numerically identical post-processing path.
         th = _kpm._thermal_from_moments(H, betas if betas is not None else [1.0], kp, num)
         return dict(base, betas=th['betas'], E=th['E'], C=th['C'], F=th['F'])
@@ -780,7 +784,8 @@ def _solve_dos(system, base, *, num, nvec, seed, exact, memory_budget_mb, dtype)
     if backend == 'gpu-kpm':
         moments = _kpm.kpm_moments_gpu(H, num=num, nvec=nvec, seed=seed,
             device=system.get('device','cuda'), dtype=dtype,
-            chunk=system.get('kpm_chunk',32), memory_budget_mb=memory_budget_mb)
+            chunk=system.get('kpm_chunk',32), memory_budget_mb=memory_budget_mb,
+            progress_arr=system.get('progress_arr'))
         rho = _kpm._dos_from_moments(*moments, energies, num)
     else:
         rho = _kpm.kpm_dos(H, energies, num=num, nvec=nvec, seed=seed,
@@ -792,7 +797,8 @@ def _solve_dos(system, base, *, num, nvec, seed, exact, memory_budget_mb, dtype)
 def _run_qmc(system, betas, options):
     return _qmc.sse_run(system['calib'], betas=betas, Om=system.get('Om'),
                         delta=system.get('delta'), terms=system.get('terms'),
-                        plan=system.get('plan'), **options)
+                        plan=system.get('plan'),
+                        progress_arr=system.get('progress_arr'), **options)
 
 
 def _ladd_to_kwargs(lp):

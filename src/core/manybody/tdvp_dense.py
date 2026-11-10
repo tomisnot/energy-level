@@ -755,7 +755,8 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
         if pauli_series is not None:
             pauli_series[k] = _pauli_expectation_dense(mps, pauli_specs_mps)
         if progress_arr is not None:
-            progress_arr[0] = (k + 1) / n_t
+            from src.core.progress import set_progress
+            set_progress(progress_arr, 1, (k + 1) / n_t, '记录')
 
     check_cancel(progress_arr)
     _record(0)
@@ -764,8 +765,15 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
     current_seg_key = None
     with _blas_thread_limit():
         for k in range(1, n_t):
-            for a, b in time_steps(t[k - 1], t[k], segments, max_step_ns):
+            # 子步数先求出来：帧内也报进度，避免 npts 小时整条只有几个点。
+            bounds = list(time_steps(t[k - 1], t[k], segments, max_step_ns))
+            for sub, (a, b) in enumerate(bounds):
                 check_cancel(progress_arr)
+                if progress_arr is not None:
+                    from src.core.progress import set_progress
+                    set_progress(progress_arr, 1,
+                                 ((k - 1) + (sub + 1) / max(1, len(bounds)))
+                                 / max(1, n_t - 1), '传播')
                 if segments:
                     mid = 0.5 * (float(a) + float(b))
                     key = max([float(s['t0']) for s in segments
@@ -787,7 +795,8 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                     log('[tdvp-dense] t=%.6g chi=%d' % (b, max(len(s) for s in mps.S)))
             _record(k)
     if progress_arr is not None:
-        progress_arr[0] = 1.0
+        from src.core.progress import set_progress
+        set_progress(progress_arr, 2, 1.0)
 
     states = [{'label': 'atom%d@%s' % (a['id'], tuple(a.get('pos', ()))),
                'atom_id': a['id']} for a in calib['atoms']]

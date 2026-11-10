@@ -129,7 +129,8 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
         if pauli is not None:
             pauli[k]=dense._pauli_expectation_dense(snapshot,mapped)
         if progress_arr is not None:
-            progress_arr[0]=(k+1)/len(t)
+            from src.core.progress import set_progress
+            set_progress(progress_arr, 1, (k+1)/len(t), '记录')
         # 帧边界是天然的清理点：这一帧的 sweep 都已结束，没有半成品张量。
         if release_if_fragmented(torch, target):
             releases += 1
@@ -141,8 +142,16 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     with dense._blas_thread_limit():
         record(0)
         for k in range(1,len(t)):
-            for a,b in time_steps(t[k-1],t[k],segments,max_step_ns):
+            # 先取成列表：子步数已知才能把**帧内**进度也报出来（否则 npts 小时
+            # 整条进度只有几个点）。
+            bounds=list(time_steps(t[k-1],t[k],segments,max_step_ns))
+            for sub,(a,b) in enumerate(bounds):
                 check_cancel(progress_arr)
+                if progress_arr is not None:
+                    from src.core.progress import set_progress
+                    set_progress(progress_arr, 1,
+                                 ((k-1) + (sub+1)/max(1,len(bounds)))/(len(t)-1),
+                                 '传播')
                 if segments:
                     om,de=segment_drive((a+b)/2,segments,n,interp=drive_interp)
                     key=(tuple(om),tuple(de))
@@ -165,6 +174,9 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
             if log is not None:
                 log('[tdvp-cuda] t=%.6g chi=%d'%(t[k],max(len(s) for s in mps.S)))
     torch.cuda.synchronize(target)
+    if progress_arr is not None:
+        from src.core.progress import set_progress
+        set_progress(progress_arr, 2, 1.0)      # 余下是 summary/存档
     # 结果里只留 host 数组；GPU 上的 MPS/MPO/环境张量到这里已无人引用。
     memory = gpu_memory(torch, target)
     release_all(torch, target)
