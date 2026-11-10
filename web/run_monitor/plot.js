@@ -56,6 +56,38 @@ export function canvasContext(canvas) {
   ctx.font='12px "Segoe UI", "Microsoft YaHei", sans-serif';ctx.lineCap='round';ctx.lineJoin='round'
   return {ctx,w,h}
 }
+/**
+ * 色标端点：按**跨度**决定小数位，而不是死写 3 位。
+ *
+ * ⚠ 实测：DMRG 里 42 个原子的 Cᵢᵢ 全在 0.249999998~0.250000000，跨度 1.5e-9。
+ * 旧的 `fmt(v,3)` 把两端都印成 `0.25`，看起来像"色标坏了"；其实数值确实不同，
+ * 只是被 3 位小数吃掉了。
+ */
+export function fmtBound(v, span=0) {
+  if (!finite(v)) return '—'
+  const s = Math.abs(Number(span) || 0)
+  const digits = s > 0 ? Math.min(9, Math.max(0, Math.ceil(-Math.log10(s)) + 2)) : 3
+  return Number(v.toFixed(digits)).toLocaleString('en-US', {maximumFractionDigits: digits})
+}
+/** 跨度本身：足够大就普通记数，太小才用指数（`1.5e-9`）。 */
+export function fmtSpan(span) {
+  if (!finite(span)) return '—'
+  const s = Math.abs(Number(span))
+  if (s === 0) return '0'
+  return s >= 1e-3 ? Number(s.toPrecision(3)).toLocaleString('en-US', {maximumFractionDigits: 6}) : s.toExponential(1)
+}
+/**
+ * 数据跨度是否已经落在**数值噪声**里（相对 1e-7 或绝对 1e-12）。
+ *
+ * 这种跨度若照常铺满色标，就会把收敛误差放大成明显图案 —— 那是在断言
+ * 不存在的物理结构。调用方应改为单色 + 明说"未放大"。
+ */
+export function degenerateScale(lo, hi) {
+  if (!finite(lo) || !finite(hi)) return false
+  const span = Math.abs(hi - lo)
+  const mag = Math.max(Math.abs(lo), Math.abs(hi), 1e-30)
+  return span <= Math.max(1e-12, 1e-7 * mag)
+}
 export const palette=['#0f766e','#2563eb','#b45309','#be185d','#7c3aed','#0369a1']
 export function color(value,lo,hi,phase=false,signed=false) {
   if(!finite(value))return '#94a3b8'

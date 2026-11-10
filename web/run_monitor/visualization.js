@@ -1,4 +1,4 @@
-import {advancePlayback,PLAYBACK_SECONDS,finite,fmt,escape,extent,nearestFrame,valuesOf,decodeBasis,projection,bestPlane,canvasContext,color,palette,drawLines} from './plot.js'
+import {advancePlayback,PLAYBACK_SECONDS,finite,fmt,fmtBound,fmtSpan,degenerateScale,escape,extent,nearestFrame,valuesOf,decodeBasis,projection,bestPlane,canvasContext,color,palette,drawLines} from './plot.js'
 
 const axisUnit={time:'ns',beta:'1/MHz',energy:'MHz',tau:''}
 // 轴单位优先用**数据声明**（dataset.axis_unit），常量表只作兜底
@@ -160,7 +160,11 @@ export class ResultView {
     if(ds.kind==='basis'){try{vals=decodeBasis(ds.codes[this.state.basis],n)}catch{vals=[]}}
     const background=this.datasets.find(d=>['pops_atom','n_atom','occupations'].includes(d.id))
     if(['links','loops'].includes(ds.kind)&&background){const all=this.values(background);let frame=all.length-1;if(ds.axis&&background.axis===ds.axis){const target=ds.x[this.frame(ds)];frame=background.x.reduce((best,v,i)=>Math.abs(v-target)<Math.abs(background.x[best]-target)?i:best,0)}occupancy=background.axis?all[frame]:all}
-    const [lo,hi]=['basis','partition'].includes(ds.kind)?[0,1]:ds.kind==='spins'?[-1,1]:this.limits(ds)
+    let [lo,hi]=['basis','partition'].includes(ds.kind)?[0,1]:ds.kind==='spins'?[-1,1]:this.limits(ds)
+    // 跨度已落进数值噪声时，铺满色标只会把收敛误差画成"结构"。
+    // 这时退化成单色，并在图例里如实写出真实跨度。
+    const rawSpan=Math.abs(hi-lo),flat=degenerateScale(lo,hi)
+    if(flat){const mid=(lo+hi)/2;lo=mid;hi=mid}
     const phase=(ds.complex&&this.state.component==='phase')||ds.id==='observables.phase',signed=lo<0&&!phase
     // A calibrated scale bar avoids suggesting independent x/y stretching.
     const span=Math.max(p.bounds[1]-p.bounds[0],p.bounds[3]-p.bounds[2])
@@ -208,7 +212,10 @@ export class ResultView {
     const quantity=ds.kind==='partition'?`二分纠缠熵 S = ${fmt(this.row(ds),5)} nat`:ds.kind==='basis'?`构型概率 ${fmt((this.row(ds)||[])[this.state.basis],5)}`:ds.kind==='links'?`${ds.label}${ds.temporal?'':' · 仅末态'}`:ds.label
     const singleCoordinate=ds.axis&&ds.x?.length===1?` · ${ds.axis} = ${fmt(ds.x[0],4)} ${unitOf(ds)}`:''
     this.root.querySelector('.plot-label').innerHTML=`<b>${escape(quantity)}</b><br>${n} 个原子 · ${this.state.plane.toUpperCase()} 等比例投影${ds.kind==='links'?` · |值| ≥ ${fmt(cut,4)}`:''}${singleCoordinate}`
-    const legend=this.root.querySelector('.legend');legend.innerHTML=`<span>${fmt(lo,3)}</span><span class="ramp ${phase?'phase':signed?'diverging':''}"></span><span>${fmt(hi,3)}</span><span>${phase?(ds.kind==='links'?'rad · 粗度＝关联幅值':'rad'):ds.kind==='links'?'连线：颜色＝值 · 粗度＝强度；节点＝占据':ds.kind==='spins'?'颜色 σᶻ · 箭头 (σˣ,σʸ)':(this.state.autoScale?'节点颜色＝值 · 色标自动':'节点颜色＝值')}</span>`
+    const legend=this.root.querySelector('.legend')
+    legend.innerHTML=flat
+      ? `<span>全部 ≈ ${fmtBound(lo,0)}</span><span class="ramp flat"></span><span>跨度 ${fmtSpan(rawSpan)}</span><span>低于可分辨精度（数值噪声）· 色标未放大</span>`
+      : `<span>${fmtBound(lo,rawSpan)}</span><span class="ramp ${phase?'phase':signed?'diverging':''}"></span><span>${fmtBound(hi,rawSpan)}</span><span>${phase?(ds.kind==='links'?'rad · 粗度＝关联幅值':'rad'):ds.kind==='links'?'连线：颜色＝值 · 粗度＝强度；节点＝占据':ds.kind==='spins'?'颜色 σᶻ · 箭头 (σˣ,σʸ)':(this.state.autoScale?'节点颜色＝值 · 色标自动':'节点颜色＝值')}</span>`
     if(ds.kind==='partition')legend.innerHTML=`<span style="color:${palette[0]}">● 子系统 A</span><span style="color:${palette[1]}">● 子系统 B</span><span>按求解器实际切分</span>`
     const selected=this.state.selected,position=sites[selected]?.pos
     let detail=`原子 ${escape(sites[selected]?.site_id??selected)} · (${position?.map(v=>fmt(v,2)).join(', ')}) μm`
