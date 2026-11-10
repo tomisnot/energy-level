@@ -1,4 +1,4 @@
-import {advancePlayback,PLAYBACK_SECONDS,finite,fmt,fmtBound,fmtSpan,degenerateScale,escape,extent,nearestFrame,valuesOf,decodeBasis,projection,bestPlane,canvasContext,color,palette,drawLines} from './plot.js'
+import {advancePlayback,PLAYBACK_SECONDS,finite,fmt,fmtBound,fmtSpan,degenerateScale,histogram,drawHistogram,escape,extent,nearestFrame,valuesOf,decodeBasis,projection,bestPlane,canvasContext,color,palette,drawLines} from './plot.js'
 
 const axisUnit={time:'ns',beta:'1/MHz',energy:'MHz',tau:''}
 // 轴单位优先用**数据声明**（dataset.axis_unit），常量表只作兜底
@@ -13,8 +13,9 @@ export class ResultView {
       selected:0,edge:0,basis:0,plane:bestPlane(data.sites||[]),component:'real',fraction:1,
       zoom:1,panX:0,panY:0,
       playing:false,loop:true,threshold:0,reference:'all',
-      // 色标默认按**数据实际范围**（0.48–0.52 也能看出结构）；需要时切回语义范围（占据 0–1、自旋 ±1）。
-      autoScale:true}
+      // 色标三种口径：auto=数据实际范围；semantic=物理语义范围（占据 0–1、自旋 ±1）；
+      // manual=用户在色标条上拖出来的区间。**只有一处真相**，不再另存 autoScale。
+      scaleMode:'auto',manual:null}
     this.cache=new Map();this.closed=false;this.last=0;this.points=[]
     this.build()
     if(this.current()?.axis==='time' && this.state.mode==='array') {this.state.fraction=0;this.state.playing=true}
@@ -29,17 +30,57 @@ export class ResultView {
   values(ds){const key=ds.id+'|'+(ds.complex?this.state.component:'real');if(!this.cache.has(key))this.cache.set(key,valuesOf(ds,ds.complex?this.state.component:'real'));return this.cache.get(key)}
   frame(ds){return ds?.axis?nearestFrame(ds.x,this.state.fraction):0}
   row(ds){if(!ds)return [];const v=this.values(ds);return ds.axis?v[this.frame(ds)]:v}
-  limits(ds){
+  /** 物理量本身的取值范围（能拖到哪为止）；未知量返回 null（不设硬边界）。 */
+  hardLimits(ds){
+    if(!ds)return null
     if((ds.complex&&this.state.component==='phase')||ds.id==='observables.phase')return [-Math.PI,Math.PI]
-    const semantic=['pops_atom','n_atom','occupations'].includes(ds.id)?[0,1]
-      :['observables.sx','observables.sy','observables.sz'].includes(ds.id)?[-1,1]:null
-    return this.scaleFor(this.values(ds),semantic)
+    if(['pops_atom','n_atom','occupations','corr.diagonal','basis','partition'].includes(ds.kind==='basis'?'basis':ds.id)||ds.kind==='partition')return [0,1]
+    if(['observables.sx','observables.sy','observables.sz'].includes(ds.id)||ds.kind==='spins')return [-1,1]
+    if(['pops','basis_probabilities'].includes(ds.id))return [0,1]
+    return null
   }
-  /** 色标范围：自动=数据实际范围（负值对称）；否则按语义范围（占据 0–1 / 自旋 ±1）。 */
+  /** 数据本身的取值范围（只算一次；拖色标不改变它）。 */
+  dataExtent(ds){
+    const key='extent|'+ds.id+'|'+(ds.complex?this.state.component:'real')
+    if(!this.cache.has(key))this.cache.set(key,extent(this.values(ds)))
+    return this.cache.get(key)
+  }
+  /**
+   * 色标当前口径：**窗口**（决定颜色映射）+ **参考域**（决定两个手柄画在哪）。
+   *
+   * 参考域 = 数据范围 ∪ 窗口。所以：
+   * - 窗口比数据窄 ⇒ 手柄在条内，颜色只覆盖这段；
+   * - 窗口比数据宽 ⇒ 手柄贴到条端、条本身被拉长（这就是“往条外拖=扩大范围”）；
+   * - 窗口触到物理边界（hardLimits）后就不再变宽。
+   */
+  colorWindow(ds){
+    const limits=this.hardLimits(ds)
+    const data=this.dataExtent(ds)
+    const mode=this.state.scaleMode||'auto'
+    const auto=this.scaleFor(this.values(ds),null)      // 自动口径（含 6% 留白）
+    let win
+    if(mode==='manual'&&Array.isArray(this.state.manual)&&this.state.manual[1]>this.state.manual[0]){
+      win=[Number(this.state.manual[0]),Number(this.state.manual[1])]
+    }else if(mode==='semantic'&&limits){
+      win=[...limits]
+    }else{
+      win=auto.slice()
+    }
+    if(limits){
+      win=[Math.max(limits[0],Math.min(limits[1],win[0])),
+           Math.max(limits[0],Math.min(limits[1],win[1]))]
+      if(!(win[1]>win[0]))win=[limits[0],limits[1]]
+    }
+    const dLo=Number.isFinite(data[0])?data[0]:win[0],dHi=Number.isFinite(data[1])?data[1]:win[1]
+    let refLo=Math.min(dLo,win[0]),refHi=Math.max(dHi,win[1])
+    if(!(refHi>refLo)){const c=(refLo+refHi)/2||0,m=Math.abs(c)*0.01||0.5;refLo=c-m;refHi=c+m}
+    return {win,data:[dLo,dHi],auto,limits,ref:[refLo,refHi],mode}
+  }
+  /** 自动口径（含负值对称与 6% 留白）；手动/语义不走这里。 */
   scaleFor(values,semantic=null){
-    if(!this.state.autoScale&&semantic)return semantic
+    if((this.state.scaleMode||'auto')==='semantic'&&semantic)return semantic
     const e=extent(values)
-    const key=`scale|${this.state.autoScale?'auto':'fixed'}|${semantic?semantic.join(','):'-'}|${e[0]}|${e[1]}`
+    const key=`scale|auto|${semantic?semantic.join(','):'-'}|${e[0]}|${e[1]}`
     if(this.cache.has(key))return this.cache.get(key)
     let lo=Number.isFinite(e[0])?e[0]:0,hi=Number.isFinite(e[1])?e[1]:1
     if(!(hi>lo)){const c=(hi+lo)/2||0,m=Math.abs(c)*0.01||0.5;lo=c-m;hi=c+m}
@@ -50,6 +91,7 @@ export class ResultView {
     this.cache.set(key,out)
     return out
   }
+  limits(ds){ return this.colorWindow(ds).win }
   build(){
     const modes=[['array','原子阵列'],['curves','曲线'],['basis','量子构型'],['spectrum','能谱'],['histogram','统计']].filter(([mode])=>{
       return this.datasets.some(d=>mode==='array'?spatial.has(d.kind):mode==='basis'?d.kind==='basis':mode==='spectrum'?d.kind==='spectrum':mode==='histogram'?d.kind==='histogram':['curve','sites','links','loops'].includes(d.kind)&&d.axis)
@@ -85,6 +127,7 @@ export class ResultView {
     this._dragEnd=()=>{if(!this.dragging)return;this.dragging=false;this.canvas.style.cursor='';this.suppressClick=this.dragMoved
       setTimeout(()=>{this.dragMoved=false;this.suppressClick=false},0)}
     window.addEventListener('mousemove',this._dragMove);window.addEventListener('mouseup',this._dragEnd)
+    this._wireColorbar()
     this.root.querySelectorAll('[data-mode]').forEach(b=>b.onclick=()=>{this.state.mode=b.dataset.mode;this.state.dataset=null;this.state.fraction=1;this.state.playing=false;this.state.zoom=1;this.state.panX=0;this.state.panY=0;this.controls();this.paint()})
     this.root.querySelector('.play').onclick=()=>{if(!this.state.playing&&this.state.fraction>=1)this.state.fraction=0;this.state.playing=!this.state.playing;this.last=0;this.paint()}
     this.root.querySelector('.scrub').oninput=e=>{this.state.fraction=Number(e.target.value)/1000;this.state.playing=false;this.paint()}
@@ -98,16 +141,119 @@ export class ResultView {
     this.root.querySelector('.technical pre').textContent=JSON.stringify(detail,null,2)
     this.controls();this.paint()
   }
+  /**
+   * 色标条：两个手柄 + 两个数字框（Office / Photoshop Levels 那套）。
+   *
+   * 交互约定（成熟设计里都在用）：
+   * - 拖手柄向内 ⇒ 收窄显示区间（颜色对比变强）；
+   * - 继续拖到条**外** ⇒ 区间向外扩，条按新区间重新标度；到物理边界就停；
+   * - 数字框可直接键入区间（Excel 条件格式的 Min/Max 就是这么做的）；
+   * - 双击色标条回到自动范围；方向键微调（Shift 加速）。
+   *
+   * ⚠ 不引入 noUiSlider 之类依赖：这里只需要“两个手柄”，且**扩展语义**
+   * （拖出条外）多数现成组件不支持（它们把值夹在 min/max 内）。
+   */
+  _wireColorbar(){
+    const legend=this.root.querySelector('.legend');if(!legend)return
+    legend.innerHTML=`<div class="cbar" hidden><div class="cb-track"><canvas class="cb-hist" aria-hidden="true"></canvas><div class="cb-grad"></div><span class="cb-clip cb-clip-lo" hidden></span><span class="cb-clip cb-clip-hi" hidden></span><span class="cb-out cb-out-lo" hidden>◀</span><span class="cb-out cb-out-hi" hidden>▶</span><button class="cb-h cb-h-lo" type="button" role="slider" aria-label="色标下限"></button><button class="cb-h cb-h-hi" type="button" role="slider" aria-label="色标上限"></button></div><div class="cb-vals"><input class="cb-v cb-v-lo" type="number" step="any" aria-label="色标下限数值"><span class="cb-sep">–</span><input class="cb-v cb-v-hi" type="number" step="any" aria-label="色标上限数值"></div></div><span class="legend-note"></span>`
+    this._cb={box:legend.querySelector('.cbar'),track:legend.querySelector('.cb-track'),
+      grad:legend.querySelector('.cb-grad'),hist:legend.querySelector('.cb-hist'),
+      clipLo:legend.querySelector('.cb-clip-lo'),clipHi:legend.querySelector('.cb-clip-hi'),
+      lo:legend.querySelector('.cb-h-lo'),hi:legend.querySelector('.cb-h-hi'),
+      vlo:legend.querySelector('.cb-v-lo'),vhi:legend.querySelector('.cb-v-hi'),
+      note:legend.querySelector('.legend-note'),
+      outLo:legend.querySelector('.cb-out-lo'),outHi:legend.querySelector('.cb-out-hi')}
+    const {box,track,lo,hi,vlo,vhi}=this._cb
+    const apply=(which,value)=>{
+      const ref=this._dragRef||this._cbRef;if(!ref)return
+      let v=Number(value);if(!Number.isFinite(v))return
+      const lim=this._cbLimits
+      if(lim)v=Math.max(lim[0],Math.min(lim[1],v))
+      const w=this._cbWin||[]
+      let a=w[0],b=w[1]
+      if(which==='lo')a=Math.min(v,b);else b=Math.max(v,a)
+      if(!(b>a))return
+      this.state.scaleMode='manual';this.state.manual=[a,b];this.paint()
+    }
+    const startDrag=which=>e=>{
+      e.preventDefault();e.stopPropagation()
+      this._dragRef=[...(this._cbRef||this._cbWin||[0,1])]
+      const rect=track.getBoundingClientRect()
+      const move=ev=>{
+        const ref=this._dragRef,t=(ev.clientX-rect.left)/Math.max(1,rect.width)
+        apply(which,ref[0]+t*(ref[1]-ref[0]))       // t 可以 <0 或 >1 ⇒ 拖出条外=扩大
+      }
+      const end=()=>{window.removeEventListener('mousemove',move);window.removeEventListener('mouseup',end);this._dragRef=null}
+      window.addEventListener('mousemove',move);window.addEventListener('mouseup',end)
+    }
+    lo.onmousedown=startDrag('lo');hi.onmousedown=startDrag('hi')
+    for(const [el,which] of [[lo,'lo'],[hi,'hi']]){
+      el.onkeydown=e=>{
+        const ref=this._cbRef||[0,1],step=(ref[1]-ref[0])*(e.shiftKey?.1:.01)
+        const w=this._cbWin||ref
+        if(e.key==='ArrowLeft'||e.key==='ArrowDown'){e.preventDefault();apply(which,(which==='lo'?w[0]:w[1])-step)}
+        else if(e.key==='ArrowRight'||e.key==='ArrowUp'){e.preventDefault();apply(which,(which==='lo'?w[0]:w[1])+step)}
+      }
+    }
+    vlo.onchange=e=>apply('lo',e.target.value);vhi.onchange=e=>apply('hi',e.target.value)
+    track.ondblclick=()=>{this.state.scaleMode='auto';this.state.manual=null;this.cache.clear();this.controls();this.paint()}
+  }
+  /** 每帧把窗口/参考域画到色标条上（不重建 DOM，手柄拖动因此不丢）。 */
+  paintColorbar(ds,{win,data,auto,limits,ref,mode,flat,rawSpan}){
+    const cb=this._cb;if(!cb)return
+    this._cbWin=win;this._cbRef=ref;this._cbLimits=limits
+    if(flat||ds.kind==='partition'){
+      cb.box.hidden=true
+      cb.note.innerHTML=ds.kind==='partition'
+        ? `<span style="color:${palette[0]}">● 子系统 A</span><span style="color:${palette[1]}">● 子系统 B</span><span>按求解器实际切分</span>`
+        : `<span>全部 ≈ ${fmtBound(win[0],0)}</span><span>跨度 ${fmtSpan(rawSpan)}</span><span>低于可分辨精度（数值噪声）· 色标未放大</span>`
+      return
+    }
+    cb.box.hidden=false
+    const span=ref[1]-ref[0]||1
+    const pos=v=>Math.max(0,Math.min(1,(v-ref[0])/span))*100
+    // 值分布直方图：柱高=该区间有多少个样本，柱色=落到当前色标的颜色。
+    // 用户一眼能看出"左边这片其实没数据，直接拉过去就行"。
+    const hkey=`hist|${ds.id}|${ds.complex?this.state.component:'real'}|${ref[0]}|${ref[1]}`
+    if(this._histKey!==hkey){
+      this._hist=histogram(this.values(ds),ref[0],ref[1],56)
+      this._histKey=hkey
+    }
+    drawHistogram(cb.hist,this._hist,win)
+    cb.lo.style.left=pos(win[0])+'%';cb.hi.style.left=pos(win[1])+'%'
+    const pLo=pos(win[0]),pHi=pos(win[1])
+    cb.clipLo.hidden=!(pLo>0.2);cb.clipLo.style.width=pLo+'%'
+    cb.clipHi.hidden=!(pHi<99.8);cb.clipHi.style.left=pHi+'%';cb.clipHi.style.right='0'
+    cb.lo.setAttribute('aria-valuenow',String(win[0]));cb.hi.setAttribute('aria-valuenow',String(win[1]))
+    cb.lo.setAttribute('aria-valuemin',String(ref[0]));cb.lo.setAttribute('aria-valuemax',String(win[1]))
+    cb.hi.setAttribute('aria-valuemin',String(win[0]));cb.hi.setAttribute('aria-valuemax',String(ref[1]))
+    if(document.activeElement!==cb.vlo)cb.vlo.value=fmtBound(win[0],span)
+    if(document.activeElement!==cb.vhi)cb.vhi.value=fmtBound(win[1],span)
+    // “扩到数据之外”只相对**自动口径**判断：自动口径本身含 6% 留白，
+    // 拿原始数据范围比会让每次收窄都误报“已扩大”。
+    const base=auto||data
+    const eps=Math.max(1e-12,Math.abs(span)*1e-6)
+    const beyond=win[0]<base[0]-eps||win[1]>base[1]+eps
+    cb.outLo.hidden=!(win[0]<base[0]-eps);cb.outHi.hidden=!(win[1]>base[1]+eps)
+    cb.note.textContent=(mode==='manual')
+      ? (beyond?`手动区间 · 已扩到数据范围之外（数据 ${fmtBound(data[0],data[1]-data[0])}–${fmtBound(data[1],data[1]-data[0])}）`
+               :`手动区间 · 数据在 ${fmtBound(data[0],data[1]-data[0])}–${fmtBound(data[1],data[1]-data[0])} · 双击回到自动`)
+      : mode==='semantic'?'物理语义范围 · 双击色标条回到自动'
+      : `自动范围 · 柱高＝该区间的样本数 · 拖两端手柄可收窄或扩大`
+  }
   controls(){
     const ds=this.current();if(!ds)return
     this.state.dataset=ds.id
     this.root.querySelectorAll('[data-mode]').forEach(b=>b.classList.toggle('active',b.dataset.mode===this.state.mode))
     const isSpatial=['array','basis'].includes(this.state.mode)&&this.data.sites?.length>0
-    this.root.querySelector('.visual-controls').innerHTML=`<select class="quantity" aria-label="选择观测量">${this.candidates().map(d=>option(d.id,d.label,ds.id)).join('')}</select>${ds.complex?`<select class="component" aria-label="复值显示方式">${[['real','实部'],['imaginary','虚部'],['magnitude','幅值'],['phase','相位']].map(([v,t])=>option(v,t,this.state.component)).join('')}</select>`:''}${isSpatial?`<select class="plane" aria-label="几何投影">${['xy','xz','yz'].map(p=>option(p,p.toUpperCase()+' 投影',this.state.plane)).join('')}</select><select class="colorscale" aria-label="色标范围">${option('auto','色标：自动范围',this.state.autoScale?'auto':'fixed')}${option('fixed','色标：语义范围（占0–1/自旋±1）',this.state.autoScale?'auto':'fixed')}</select>`:''}${ds.kind==='links'?`<select class="reference" aria-label="关联参考原子">${option('all','全部连线',this.state.reference)}${option('selected','选中原子的关联',this.state.reference)}</select><label>隐藏弱关联<input class="threshold" type="range" min="0" max="90" value="${this.state.threshold}" aria-label="关联显示阈值"></label>`:''}`
+    this.root.querySelector('.visual-controls').innerHTML=`<select class="quantity" aria-label="选择观测量">${this.candidates().map(d=>option(d.id,d.label,ds.id)).join('')}</select>${ds.complex?`<select class="component" aria-label="复值显示方式">${[['real','实部'],['imaginary','虚部'],['magnitude','幅值'],['phase','相位']].map(([v,t])=>option(v,t,this.state.component)).join('')}</select>`:''}${isSpatial?`<select class="plane" aria-label="几何投影">${['xy','xz','yz'].map(p=>option(p,p.toUpperCase()+' 投影',this.state.plane)).join('')}</select><select class="colorscale" aria-label="色标范围">${option('auto','色标：自动范围',this.state.scaleMode)}${option('semantic','色标：物理语义范围',this.state.scaleMode)}${option('manual','色标：手动区间（拖色标条）',this.state.scaleMode)}</select>`:''}${ds.kind==='links'?`<select class="reference" aria-label="关联参考原子">${option('all','全部连线',this.state.reference)}${option('selected','选中原子的关联',this.state.reference)}</select><label>隐藏弱关联<input class="threshold" type="range" min="0" max="90" value="${this.state.threshold}" aria-label="关联显示阈值"></label>`:''}`
     this.root.querySelector('.quantity').onchange=e=>{this.state.dataset=e.target.value;this.state.basis=0;this.state.edgePicked=false;this.state.playing=false;this.state.fraction=1;this.controls();this.paint()}
     const bind=(cls,key,convert=v=>v)=>{const element=this.root.querySelector('.'+cls);if(element)element.onchange=e=>{this.state[key]=convert(e.target.value);this.cache.clear();this.paint()}}
     bind('component','component');bind('plane','plane');bind('reference','reference');bind('threshold','threshold',Number)
-    bind('colorscale','autoScale',v=>v==='auto')
+    const scaleSel=this.root.querySelector('.colorscale')
+    if(scaleSel)scaleSel.onchange=e=>{this.state.scaleMode=e.target.value
+      if(this.state.scaleMode!=='manual')this.state.manual=null
+      this.cache.clear();this.paint()}
     const dynamic=ds.axis&&ds.x?.length>1
     this.root.querySelector('.playback').classList.toggle('hidden',!dynamic)
     if(!dynamic)this.state.playing=false
@@ -160,11 +306,16 @@ export class ResultView {
     if(ds.kind==='basis'){try{vals=decodeBasis(ds.codes[this.state.basis],n)}catch{vals=[]}}
     const background=this.datasets.find(d=>['pops_atom','n_atom','occupations'].includes(d.id))
     if(['links','loops'].includes(ds.kind)&&background){const all=this.values(background);let frame=all.length-1;if(ds.axis&&background.axis===ds.axis){const target=ds.x[this.frame(ds)];frame=background.x.reduce((best,v,i)=>Math.abs(v-target)<Math.abs(background.x[best]-target)?i:best,0)}occupancy=background.axis?all[frame]:all}
-    let [lo,hi]=['basis','partition'].includes(ds.kind)?[0,1]:ds.kind==='spins'?[-1,1]:this.limits(ds)
+    let cw=this.colorWindow(ds)
+    // 自旋分量默认用物理区间 −1…1（自动口径下也如此）；用户拖过手柄后归手动。
+    if(ds.kind==='spins'&&cw.mode!=='manual'){
+      const w=[-1,1];cw={...cw,win:w,ref:[Math.min(w[0],cw.data[0]),Math.max(w[1],cw.data[1])]}
+    }
+    let [lo,hi]=['basis','partition'].includes(ds.kind)?[0,1]:cw.win
     // 跨度已落进数值噪声时，铺满色标只会把收敛误差画成"结构"。
     // 这时退化成单色，并在图例里如实写出真实跨度。
-    const rawSpan=Math.abs(hi-lo),flat=degenerateScale(lo,hi)
-    if(flat){const mid=(lo+hi)/2;lo=mid;hi=mid}
+    const rawSpan=Math.abs(cw.win[1]-cw.win[0]),flat=degenerateScale(cw.win[0],cw.win[1])
+    if(flat){const mid=(cw.win[0]+cw.win[1])/2;lo=mid;hi=mid}
     const phase=(ds.complex&&this.state.component==='phase')||ds.id==='observables.phase',signed=lo<0&&!phase
     // A calibrated scale bar avoids suggesting independent x/y stretching.
     const span=Math.max(p.bounds[1]-p.bounds[0],p.bounds[3]-p.bounds[2])
@@ -212,11 +363,8 @@ export class ResultView {
     const quantity=ds.kind==='partition'?`二分纠缠熵 S = ${fmt(this.row(ds),5)} nat`:ds.kind==='basis'?`构型概率 ${fmt((this.row(ds)||[])[this.state.basis],5)}`:ds.kind==='links'?`${ds.label}${ds.temporal?'':' · 仅末态'}`:ds.label
     const singleCoordinate=ds.axis&&ds.x?.length===1?` · ${ds.axis} = ${fmt(ds.x[0],4)} ${unitOf(ds)}`:''
     this.root.querySelector('.plot-label').innerHTML=`<b>${escape(quantity)}</b><br>${n} 个原子 · ${this.state.plane.toUpperCase()} 等比例投影${ds.kind==='links'?` · |值| ≥ ${fmt(cut,4)}`:''}${singleCoordinate}`
-    const legend=this.root.querySelector('.legend')
-    legend.innerHTML=flat
-      ? `<span>全部 ≈ ${fmtBound(lo,0)}</span><span class="ramp flat"></span><span>跨度 ${fmtSpan(rawSpan)}</span><span>低于可分辨精度（数值噪声）· 色标未放大</span>`
-      : `<span>${fmtBound(lo,rawSpan)}</span><span class="ramp ${phase?'phase':signed?'diverging':''}"></span><span>${fmtBound(hi,rawSpan)}</span><span>${phase?(ds.kind==='links'?'rad · 粗度＝关联幅值':'rad'):ds.kind==='links'?'连线：颜色＝值 · 粗度＝强度；节点＝占据':ds.kind==='spins'?'颜色 σᶻ · 箭头 (σˣ,σʸ)':(this.state.autoScale?'节点颜色＝值 · 色标自动':'节点颜色＝值')}</span>`
-    if(ds.kind==='partition')legend.innerHTML=`<span style="color:${palette[0]}">● 子系统 A</span><span style="color:${palette[1]}">● 子系统 B</span><span>按求解器实际切分</span>`
+    this.paintColorbar(ds,{win:cw.win,data:cw.data,auto:cw.auto,limits:cw.limits,
+      ref:cw.ref,mode:cw.mode,flat,rawSpan})
     const selected=this.state.selected,position=sites[selected]?.pos
     let detail=`原子 ${escape(sites[selected]?.site_id??selected)} · (${position?.map(v=>fmt(v,2)).join(', ')}) μm`
     if(ds.kind==='links'){

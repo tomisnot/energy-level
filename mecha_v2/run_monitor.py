@@ -107,6 +107,22 @@ def _psi0_label(run):
 
 
 
+def _refresh_derived(rec):
+    """旧卡片补算派生字段（want 的人话、初态角色/标签）。
+
+    ⚠ 卡片落盘的是**当时的**视图：改了展示口径后，磁盘上的旧卡片不该继续
+    按旧口径显示（否则同一页里新旧卡片自相矛盾）。这里按当前口径重算，
+    仍由 RunSpec 字段派生，不另存一份真相。
+    """
+    run = rec.get('run')
+    if not isinstance(run, dict) or not run:
+        return
+    role = _psi0_role(run)
+    run['want_label'] = _want_label(run)
+    run['psi0_role'] = role
+    run['psi0_label'] = _psi0_label(run) if role != 'none' else None
+
+
 def _initial_sigma_z(run):
     """逐格点初态 ⟨σᶻ⟩；不可物化（ground/大 MPS/非态矢）时返回 ``None``。"""
     run = run or {}
@@ -224,6 +240,7 @@ class RunMonitorStore:
         rows.sort(key=lambda r: r[0])              # 旧 → 新（snapshot 会再倒序）
         for epoch, rid, meta in rows[-self._max_records:]:
             rec = dict(meta)
+            _refresh_derived(rec)
             rec.update({'id': rid, 'created_epoch': epoch,
                         'status': str(meta.get('status') or 'completed'),
                         '_visualization': None,

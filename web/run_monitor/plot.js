@@ -88,6 +88,51 @@ export function degenerateScale(lo, hi) {
   const mag = Math.max(Math.abs(lo), Math.abs(hi), 1e-30)
   return span <= Math.max(1e-12, 1e-7 * mag)
 }
+/**
+ * 值分布直方图：让用户看见**数据到底住在哪一段**，而不是对着一条渐变色盲拉。
+ *
+ * 这是 Photoshop Levels 输入直方图 / ImageJ B&C 那套做法的核心：
+ * 空区间直接拉过去不会有信息损失，密集区间才需要细调。
+ * 超出参考域的样本并到最外侧两格（和 Levels 的两端堆积同义），不会被丢掉。
+ */
+export function histogram(values, lo, hi, bins=48) {
+  const n = Math.max(2, Math.floor(bins))
+  const counts = new Array(n).fill(0)
+  let total = 0, clipped = 0
+  const span = hi - lo || 1
+  for (const v of values || []) {
+    if (!finite(v)) continue
+    total++
+    if (v < lo || v > hi) { counts[v < lo ? 0 : n - 1]++; clipped++; continue }
+    counts[Math.min(n - 1, Math.max(0, Math.floor((v - lo) / span * n)))]++
+  }
+  return {counts, total, clipped, lo, hi, bins: n}
+}
+/** 直方图柱：用平方根压高度，否则一个尖峰会把其余全压成一条线。 */
+export function drawHistogram(canvas, hist, win, alpha = 0.85) {
+  const box = canvasContext(canvas)
+  if (!box) return
+  const {ctx, w, h} = box
+  const {counts, bins, lo, hi} = hist
+  const peak = counts.reduce((m, c) => Math.max(m, c), 0) || 1
+  const bw = w / bins
+  // 基线：让“哪些区间空着”有一个明确的视觉底边，而不是悬空的柱子。
+  ctx.strokeStyle = '#cbd5e1'
+  ctx.lineWidth = 1
+  ctx.beginPath(); ctx.moveTo(0, h - 0.5); ctx.lineTo(w, h - 0.5); ctx.stroke()
+  for (let i = 0; i < bins; i++) {
+    const c = counts[i]
+    if (!c) continue
+    const centre = lo + (i + 0.5) / bins * (hi - lo)
+    const bar = Math.max(1, h * Math.pow(c / peak, 0.5))
+    ctx.fillStyle = color(centre, win[0], win[1])
+    // 窗口外的样本仍画出来（只是变淡）：用户要能看见“这段其实有数据”，
+    // 才不会把有效区间当成空档拖过去。
+    ctx.globalAlpha = (centre < win[0] || centre > win[1]) ? alpha * 0.55 : alpha
+    ctx.fillRect(i * bw, h - bar, Math.max(1, bw - 0.5), bar)
+  }
+  ctx.globalAlpha = 1
+}
 export const palette=['#0f766e','#2563eb','#b45309','#be185d','#7c3aed','#0369a1']
 export function color(value,lo,hi,phase=false,signed=false) {
   if(!finite(value))return '#94a3b8'

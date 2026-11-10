@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {advancePlayback,PLAYBACK_SECONDS,nearestFrame,decodeBasis,component,extent,projection,bestPlane,fmtBound,fmtSpan,degenerateScale} from '../web/run_monitor/plot.js'
+import {advancePlayback,PLAYBACK_SECONDS,nearestFrame,decodeBasis,component,extent,projection,bestPlane,fmtBound,fmtSpan,degenerateScale,histogram} from '../web/run_monitor/plot.js'
+import {ResultView} from '../web/run_monitor/visualization.js'
 
 test('one eight-second playback convention, independent of simulation time',()=>{
   assert.equal(PLAYBACK_SECONDS,8)
@@ -43,4 +44,51 @@ test('colour-scale bounds keep the digits the data actually has',()=>{
   assert.equal(degenerateScale(lo,hi),true)
   assert.equal(degenerateScale(0.2,0.5),false)
   assert.equal(degenerateScale(0,0),true)
+})
+
+test('colour window: manual drag narrows, expands past data, and stops at physics',()=>{
+  const view=Object.create(ResultView.prototype)
+  const ds={id:'n_atom',kind:'sites',values:[0.40,0.60]}
+  view.data={datasets:[ds]};view.cache=new Map()
+  const win=state=>{view.state={scaleMode:state.mode,manual:state.manual,component:'real'};return view.colorWindow(ds)}
+  // 自动：窗口=数据范围（含留白），参考域同宽
+  const a=win({mode:'auto'})
+  assert.ok(a.win[0]<0.40&&a.win[1]>0.60)
+  assert.deepEqual(a.ref,a.data.map((v,i)=>i?Math.max(v,a.win[1]):Math.min(v,a.win[0])))
+  // 手动收窄：窗口在数据内部，参考域仍覆盖数据
+  const n=win({mode:'manual',manual:[0.45,0.55]})
+  assert.deepEqual(n.win,[0.45,0.55])
+  assert.ok(n.ref[0]<=0.40&&n.ref[1]>=0.60)
+  // 手动外扩：窗口比数据宽 ⇒ 参考域跟着变宽（=条被拉长，手柄贴端）
+  const w=win({mode:'manual',manual:[0.1,0.9]})
+  assert.deepEqual(w.win,[0.1,0.9])
+  assert.deepEqual(w.ref,[0.1,0.9])
+  // 物理边界：占据量只能停在 0…1
+  const c=win({mode:'manual',manual:[-5,5]})
+  assert.deepEqual(c.win,[0,1])
+  assert.deepEqual(c.limits,[0,1])
+  // 自旋的物理区间是 ±1；未知量不设硬边界
+  const spin={id:'observables.sz',kind:'sites',values:[-0.3,0.2]}
+  view.state={scaleMode:'manual',manual:[-9,9],component:'real'}
+  assert.deepEqual(view.colorWindow(spin).win,[-1,1])
+  const free={id:'energy',kind:'curve',values:[1,2]}
+  view.state={scaleMode:'manual',manual:[-9,9],component:'real'}
+  assert.deepEqual(view.colorWindow(free).win,[-9,9])
+})
+
+test('value histogram shows where data lives (and keeps out-of-range mass)',()=>{
+  // 双峰 + 中间空档：正是“直接拉过去”的判断依据
+  const vals=[...Array(20).fill(0.15),...Array(5).fill(0.5),...Array(20).fill(0.8)]
+  const h=histogram(vals,0.1,0.9,8)
+  assert.equal(h.total,45)
+  assert.equal(h.counts.reduce((a,b)=>a+b,0),45)
+  assert.equal(h.counts.slice(2,6).reduce((a,b)=>a+b,0),5)   // 中间只有一个窄峰
+  // 超出参考域的样本并到两端，不丢
+  const c=histogram([-1,0.5,2],0,1,4)
+  assert.equal(c.clipped,2)
+  assert.equal(c.counts[0],1)
+  assert.equal(c.counts.at(-1),1)
+  // 全空数据不炸
+  assert.deepEqual(histogram([],0,1,4).counts,[0,0,0,0])
+  assert.deepEqual(histogram([null,NaN],0,1,4).counts,[0,0,0,0])
 })
