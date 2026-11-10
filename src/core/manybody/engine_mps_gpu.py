@@ -13,6 +13,8 @@ from ..evolve_util import CONV
 from .dmrg import terms_from_calib
 from .state import product_vectors
 from .observables import link_loop_observables, loop_observables
+from .gpu_memory import (gpu_memory, release_all, release_if_fragmented,
+                        reset_peak)
 from .schema_mb import validate_drive_segments, validate_link_pairs, validate_loops
 from .mps_torch import TorchMPS
 
@@ -131,6 +133,7 @@ def evolve_mps_gpu(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=Non
     dev = torch.device(device)
     if dev.type != 'cuda':
         raise ValueError('GPU MPS device must be a CUDA device')
+    reset_peak(torch, dev)
     profile_timing = bool(profile_timing)
     if profile_timing:
         torch.cuda.synchronize(dev)
@@ -213,8 +216,10 @@ def evolve_mps_gpu(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=Non
     xy_last = corr_last = None
     mps_pairs = [(inv[a], inv[b]) for a, b in pairs]
 
+    releases = 0
+
     def record(k):
-        nonlocal xy_last, corr_last
+        nonlocal xy_last, corr_last, releases
         tic = time.perf_counter()
         local_ops = {'Nhat': ops['Nhat']}
         if want_observables:
@@ -245,6 +250,9 @@ def evolve_mps_gpu(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=Non
                 corr_last = np.zeros((n, n))
                 corr_last[np.ix_(atom_order, atom_order)] = arr
         torch.cuda.synchronize(dev)
+        # 帧边界是天然的清理点：一帧的 sweep 都已结束，没有半成品张量。
+        if release_if_fragmented(torch, dev):
+            releases += 1
         timing['measure_s'] += time.perf_counter()-tic
 
     cache = OrderedDict()
@@ -318,6 +326,9 @@ def evolve_mps_gpu(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=Non
         if log is not None and (it == 0 or it == N-2):
             log('[manybody:%s-gpu] %d/%d t=%.6g ns chi=%d' % (algorithm, it+2, N, t[it+1], state.max_chi))
     torch.cuda.synchronize(dev)
+    # 结果只留 host 数组；GPU 上的 MPS/门到这里已无人引用。
+    memory = gpu_memory(torch, dev)
+    release_all(torch, dev)
     timing['total_s'] = time.perf_counter()-started
     obs = None
     if want_observables:
@@ -337,6 +348,7 @@ def evolve_mps_gpu(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=Non
                n_internal_steps=nsteps, n_two_site_updates=state.gate_count, n_swaps=state.swap_count,
                max_step_ns=max_step_ns, order=order, device=str(dev), dtype=str(tdtype),
                svd_driver=svd_driver, profile_timing=profile_timing,
+               gpu_memory=memory, gpu_cache_releases=releases,
                mps_order=atom_order, entropy_cut=n//2 if want_entropy else None,
                nearest_neighbour_only=(algorithm == 'tebd'),
                timings_s=timing)

@@ -164,11 +164,15 @@ def taylor_expm(matvec, theta, alpha, tol=1e-6, max_order=12):
     w = matvec(theta)
     hnorm = torch.linalg.vector_norm(w).item() / norm0
     order = _taylor_order(alpha, hnorm, tol, max_order)
+    # 每阶都原地累加：`out+term` 和 `matvec()*c` 各会多分配一块 θ 大小的张量，
+    # 长任务里这些临时块正是"显存看着一直涨"（碎片）的来源。matvec 只读输入，
+    # 因此可以复用同一个 term 变量并原地缩放/累加。
     out = theta.clone()
-    term = theta.clone()
+    term = theta
     for k in range(1, order + 1):
-        term = matvec(term) * (alpha / k)
-        out = out + term
+        term = matvec(term)
+        term.mul_(alpha / k)
+        out.add_(term)
     return out
 
 

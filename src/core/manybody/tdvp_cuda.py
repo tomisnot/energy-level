@@ -13,6 +13,8 @@ from .observables import normalize_pauli_strings, pauli_specs_to_mps_order
 from .results import time_result
 from .runtime import check_cancel, reject_options, segment_drive, time_steps
 from .state import product_vectors
+from .gpu_memory import (gpu_memory, release_all, release_if_fragmented,
+                        reset_peak)
 
 
 @time_result(approximation='two-site CUDA TDVP, Taylor local propagation')
@@ -37,6 +39,9 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     target=torch.device(device)
     if target.type!='cuda' or not torch.cuda.is_available():
         raise RuntimeError('tdvp-cuda requires an available CUDA device')
+    # 峰值从本次运行重新计：进程级峰值只增不减，会把上一次的峰值当成
+    # 这一次还在涨。
+    reset_peak(torch, target)
     dtypes={'float32':torch.complex64, 'complex64':torch.complex64,
             'float64':torch.complex128, 'complex128':torch.complex128}
     if dtype not in dtypes:
@@ -106,9 +111,10 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
         observations['phase']=np.full((len(t),n),np.nan)
     pauli=np.zeros((len(t),len(specs)),complex) if specs else None
     snapshot=None
+    releases=0
 
     def record(k):
-        nonlocal snapshot
+        nonlocal snapshot, releases
         snapshot=dense.DenseMPS([b.detach().cpu().numpy().copy() for b in mps.B],
                                 [s.detach().cpu().numpy().copy() for s in mps.S],list(mps.form))
         pops[k,order]=dense.expectation_pops(snapshot)
@@ -124,6 +130,9 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
             pauli[k]=dense._pauli_expectation_dense(snapshot,mapped)
         if progress_arr is not None:
             progress_arr[0]=(k+1)/len(t)
+        # 帧边界是天然的清理点：这一帧的 sweep 都已结束，没有半成品张量。
+        if release_if_fragmented(torch, target):
+            releases += 1
 
     check_cancel(progress_arr)
     steps=0
@@ -156,6 +165,9 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
             if log is not None:
                 log('[tdvp-cuda] t=%.6g chi=%d'%(t[k],max(len(s) for s in mps.S)))
     torch.cuda.synchronize(target)
+    # 结果里只留 host 数组；GPU 上的 MPS/MPO/环境张量到这里已无人引用。
+    memory = gpu_memory(torch, target)
+    release_all(torch, target)
     if pauli is not None:
         if observations is None:
             observations={}
@@ -165,6 +177,7 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 dtype=str(tdtype).split('.')[-1],device=str(target),svd_device=svd_device,
                 svd_driver=svd_driver,taylor_tol=tolerance,taylor_order=int(taylor_order),
                 local_expm='Taylor with heuristic order estimate',max_step_ns=max_step_ns,
+                gpu_memory=memory,gpu_cache_releases=releases,
                 tf32_matmul_allowed=bool(torch.backends.cuda.matmul.allow_tf32),
                 truncerr=truncerr,truncation_semantics='relative singular-value amplitude cutoff',
                 max_local_norm_deviation=max(norm_errors),mps_order=order,
