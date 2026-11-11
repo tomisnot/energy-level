@@ -70,7 +70,9 @@ let currentModel=null,atomMode='delta',pairMode='J',geoRun=null
 let geoZoom=1,geoPanX=0,geoPanY=0,geoDragging=false,geoDragStart=null,geoMoved=false
 const POS_LO=[148,163,184],POS_HI=[15,118,110],NEG_LO=[148,163,184],NEG_HI=[194,65,12]
 function rampColor(v,vmax){
-  const t=Math.min(1,Math.abs(Number(v)||0)/Math.max(vmax,1e-12))
+  // 比例就是 |v|/vmax，没有 epsilon 兜底：vmax=0 表示"所有值都是 0"，
+  // 这时每一档都落在 0 位（同色），是数据的性质，不是需要修补的边界。
+  const t=vmax>0?Math.min(1,Math.abs(Number(v)||0)/vmax):0
   const lo=v>=0?POS_LO:NEG_LO,hi=v>=0?POS_HI:NEG_HI
   const c=lo.map((x,i)=>Math.round(x+(hi[i]-x)*t))
   return `rgb(${c[0]},${c[1]},${c[2]})`
@@ -86,27 +88,30 @@ function paintGeometry(run){
   p.positions=p.positions.map(pt=>pt?[(pt[0]-cx)*geoZoom+cx+geoPanX,(pt[1]-cy)*geoZoom+cy+geoPanY]:null)
   const model=currentModel
   const showPair=!!model&&pairMode!=='none',showAtom=!!model&&atomMode!=='none'
-  let pairMax=1e-12
+  let pairMax=0
   if(showPair&&(model.pairs||[]).length){
     const key=pairMode==='J'?2:3
     const vals=model.pairs.map(pr=>Math.abs(Number(pr[key])||0))
-    pairMax=Math.max(...vals,pairMax)
-    const order=vals.map((v,k)=>k).sort((a,b)=>vals[b]-vals[a]).slice(0,90)
-    for(const k of order){
+    pairMax=Math.max(...vals)
+    // 输入里有多少对就画多少对（calib.pairs 已经是经过 cutoff 过滤的输入；
+    // 被丢的对不在里面，所以也不会出现在图上）。不按值排序取前 N：
+    // 数值全相等时"前 90 条"是任意的，会让图看起来"有的有有的没有"。
+    for(let k=0;k<model.pairs.length;k++){
       const pr=model.pairs[k],a=p.positions[pr[0]],bb=p.positions[pr[1]]
       if(!a||!bb)continue
-      const v=Number(pr[key])||0,t=Math.min(1,Math.abs(v)/pairMax)
+      const v=Number(pr[key])||0
+      const t=pairMax>0?Math.min(1,Math.abs(v)/pairMax):0
       ctx.strokeStyle=rampColor(v,pairMax)
       ctx.lineWidth=0.4+3.4*t
       ctx.beginPath();ctx.moveTo(a[0],a[1]);ctx.lineTo(bb[0],bb[1]);ctx.stroke()
     }
   }
   const siteVals=showAtom?(atomMode==='initial'?model.initial_sz:atomMode==='delta'?model.delta:model.omega):null
-  const vmax=siteVals?(atomMode==='initial'?1:Math.max(...siteVals.map(v=>Math.abs(Number(v)||0)),1e-12)):0
+  const vmax=siteVals?(atomMode==='initial'?1:Math.max(...siteVals.map(v=>Math.abs(Number(v)||0)))):0
   p.positions.forEach((point,i)=>{if(!point)return
     let fill='#0f766e'
     if(siteVals){const v=Number(siteVals[i])||0
-      fill=Math.abs(v)<1e-12?'#cbd5e1':rampColor(v,vmax)}
+      fill=v===0?'#cbd5e1':rampColor(v,vmax)}
     ctx.fillStyle=fill;ctx.beginPath();ctx.arc(point[0],point[1],showPair?3.4:4.6,0,Math.PI*2);ctx.fill()
     if(siteVals&&sites.length<=36){ctx.fillStyle='#334155';ctx.font='9px sans-serif';ctx.textAlign='center';ctx.fillText(fmt(siteVals[i],2),point[0],point[1]-7)}
     else if(sites.length<=24){ctx.fillStyle='#475569';ctx.font='10px sans-serif';ctx.textAlign='center';ctx.fillText(String(sites[i].site_id??i),point[0],point[1]+15)}
@@ -117,7 +122,7 @@ function paintGeometry(run){
     if(siteVals&&atomMode==='initial')bits.push(`<span><i style="background:${rampColor(1,1)}"></i>+1 · |g⟩</span><span><i style="background:${rampColor(-1,1)}"></i>−1 · |r⟩</span><span>节点颜色 ∝ ⟨σᶻ⟩；0=混合/纠缠</span>`)
     else if(siteVals)bits.push(`<span><i style="background:${rampColor(vmax,vmax)}"></i>原子 ${atomMode==='delta'?'δ':'Ω'} 正</span><span><i style="background:${rampColor(-vmax,vmax)}"></i>负</span><span>节点亮度/颜色 ∝ |值| · max ${fmt(vmax,3)} MHz</span>`)
     else if(model)bits.push(`<span>原子项：未显示（上方选 δ/Ω）</span>`)
-    if(showPair)bits.push(`<span><i style="background:${rampColor(pairMax,pairMax)}"></i>${pairMode}&gt;0</span><span><i style="background:${rampColor(-pairMax,pairMax)}"></i>${pairMode}&lt;0</span><span>线宽与亮度 ∝ |${pairMode}| · 最多 90 条</span>`)
+    if(showPair)bits.push(`<span><i style="background:${rampColor(pairMax,pairMax)}"></i>${pairMode}&gt;0</span><span><i style="background:${rampColor(-pairMax,pairMax)}"></i>${pairMode}&lt;0</span><span>线宽与亮度 ∝ |${pairMode}|</span>`)
     else if(model)bits.push(`<span>耦合项：未显示（上方选 J/V）</span>`)
     lg.innerHTML=bits.length?bits.join(''):`<span>节点 = 原子编号；模型载入后可按系数着色</span>`
   }
@@ -163,7 +168,7 @@ function paintModel(model,running){
   if(atomSel)atomSel.value=atomMode
   if(pairSel)pairSel.value=pairMode
   const J=model.pairs.map(p=>p[2]),V=model.pairs.map(p=>p[3])
-  const jm=Math.max(...J.map(Math.abs),1e-12),vm=Math.max(...V.map(Math.abs),0)
+  const jm=Math.max(...J.map(v=>Math.abs(v)||0),0),vm=Math.max(...V.map(v=>Math.abs(v)||0),0)
   const sum=J.reduce((s,x)=>s+Math.abs(x),0)
   const om=model.omega||[],omMax=Math.max(...om,0)
   const chans=[]
