@@ -144,6 +144,49 @@ export function drawHistogram(canvas, hist, win, alpha = 0.85) {
   ctx.globalAlpha = 1
 }
 export const palette=['#0f766e','#2563eb','#b45309','#be185d','#7c3aed','#0369a1']
+/**
+ * 分位数阈值：按"有多少比例的值在它下面"取数，而不是按"最大值的一个比例"。
+ *
+ * 为什么：值分布常常又密又偏（大量小 |值| + 少数尖峰）。用 max*pct 时，
+ * 前一格还在全部、下一格就把 90% 的连线一起藏掉；按分位数则每一格去掉的
+ * 数量大致相同，滑块的手感是均匀的。
+ *
+ * @param {number[]} values 原始值（会取绝对值并排序）
+ * @param {number} p 0..1；0 表示保留全部（阈值取最小值）
+ */
+/**
+ * 分位数阈值：按"有多少比例的值在它下面"取数，而不是按"最大值的一个比例"。
+ *
+ * 为什么：值分布常常又密又偏（大量小 |值| + 少数尖峰）。用 max*pct 时，
+ * 前一格还在全部、下一格就把 90% 的连线一起藏掉；按分位数则每一格去掉的
+ * 数量大致相同，滑块的手感是均匀的。
+ *
+ * 分两步是为了缓存：``sortedMagnitudes`` 只在数据/分量变化时排一次序，
+ * ``quantileAt`` 每次拖动滑块只做一次下标访问。
+ */
+export function sortedMagnitudes(values) {
+  const mags = []
+  for (const v of values || []) {
+    // null/undefined/'' 是"缺失"，不是 0：不参与分位（否则阈值会被假零拉低）
+    if (v === null || v === undefined || v === '') continue
+    const m = Math.abs(Number(v))
+    if (finite(m)) mags.push(m)
+  }
+  mags.sort((a, b) => a - b)
+  return mags
+}
+
+/** 在已排序的 |值| 数组上取 p 分位（p=0 返回最小值 ⇒ 不隐藏任何东西）。 */
+export function quantileAt(sorted, p) {
+  if (!sorted || !sorted.length) return 0
+  const q = Math.max(0, Math.min(1, Number(p) || 0))
+  return sorted[Math.floor(q * (sorted.length - 1))]
+}
+
+/** 一步到位版（小数据/一次性用）。 */
+export function quantileCut(values, p) {
+  return quantileAt(sortedMagnitudes(values), p)
+}
 export function color(value,lo,hi,phase=false,signed=false) {
   if(!finite(value))return '#94a3b8'
   if(phase) return `hsl(${(value+Math.PI)/(2*Math.PI)*360} 70% 40%)`

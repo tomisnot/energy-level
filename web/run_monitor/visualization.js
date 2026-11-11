@@ -1,4 +1,4 @@
-import {advancePlayback,PLAYBACK_SECONDS,finite,fmt,fmtBound,fmtSpan,degenerateScale,histogram,drawHistogram,escape,extent,nearestFrame,valuesOf,decodeBasis,projection,bestPlane,canvasContext,color,palette,drawLines} from './plot.js'
+import {advancePlayback,PLAYBACK_SECONDS,finite,fmt,fmtBound,fmtSpan,degenerateScale,histogram,drawHistogram,quantileAt,sortedMagnitudes,escape,extent,nearestFrame,valuesOf,decodeBasis,projection,bestPlane,canvasContext,color,palette,drawLines} from './plot.js'
 
 const axisUnit={time:'ns',beta:'1/MHz',energy:'MHz',tau:''}
 // 轴单位优先用**数据声明**（dataset.axis_unit），常量表只作兜底
@@ -331,17 +331,20 @@ export class ResultView {
       ctx.strokeStyle='#64748b';ctx.lineWidth=1.3;ctx.beginPath();ctx.moveTo(w-20-length*p.scale,23);ctx.lineTo(w-20,23);ctx.moveTo(w-20-length*p.scale,20);ctx.lineTo(w-20-length*p.scale,26);ctx.moveTo(w-20,20);ctx.lineTo(w-20,26);ctx.stroke()
       ctx.fillStyle='#475569';ctx.font='11px "Segoe UI", sans-serif';ctx.textAlign='right';ctx.fillText(`${fmt(length,3)} μm`,w-20,15)
     }
-    const max=Math.max(Math.abs(lo),Math.abs(hi),1e-12)
-    let cut=max*this.state.threshold/100
-    const magKey=ds.id+'|magnitude-max'
-    if(phase&&ds.complex&&!this.cache.has(magKey))this.cache.set(magKey,Math.max(1e-12,extent(valuesOf(ds,'magnitude'))[1]))
-    if(phase&&ds.complex)cut=this.cache.get(magKey)*this.state.threshold/100
+    // 阈值按**分位数**取：每一格去掉的连线数量大致相同（见 plot.quantileCut）。
+    // 分布取自整条序列（跨帧固定），动画时连线不会忽隐忽现；排序结果缓存。
+    const cutKey='cut|'+ds.id+'|'+(ds.complex?this.state.component:'real')
+    if(!this.cache.has(cutKey)){
+      const all=this.values(ds), flat=Array.isArray(all[0])?all.flat():all
+      this.cache.set(cutKey,sortedMagnitudes(flat))
+    }
+    const cut=quantileAt(this.cache.get(cutKey),this.state.threshold/100)
     this.visibleEdges=[]
     if(ds.kind==='links'){
       (ds.edges||[]).forEach(([a,b],i)=>{if(this.state.reference==='selected'&&a!==this.state.selected&&b!==this.state.selected)return
         const v=vals[i],aa=p.positions[a],bb=p.positions[b];if(!aa||!bb||!finite(v)||(!phase&&Math.abs(v)<cut))return
         let strength=Math.abs(v)/max
-        if(ds.complex&&this.state.component==='phase') {const re=ds.axis?ds.values[this.frame(ds)][i]:ds.values[i],im=ds.axis?ds.imaginary[this.frame(ds)][i]:ds.imaginary[i];const magnitude=Math.hypot(re||0,im||0);if(magnitude<cut)return;strength=magnitude/this.cache.get(magKey)}
+        if(ds.complex&&this.state.component==='phase') {const re=ds.axis?ds.values[this.frame(ds)][i]:ds.values[i],im=ds.axis?ds.imaginary[this.frame(ds)][i]:ds.imaginary[i];const magnitude=Math.hypot(re||0,im||0);if(magnitude<cut)return;const magMax=this.cache.get(cutKey);strength=magnitude/Math.max(magMax[magMax.length-1]||1e-12,1e-12)}
         this.visibleEdges.push({index:i,points:[aa,bb]})
         if(this.state.edgePicked&&this.state.edge===i){ctx.strokeStyle='#0f766e';ctx.globalAlpha=.3;ctx.lineWidth=8;ctx.beginPath();ctx.moveTo(...aa);ctx.lineTo(...bb);ctx.stroke()}
         ctx.globalAlpha=.25+.65*Math.min(1,strength);ctx.lineWidth=.6+5*Math.min(1,strength);ctx.strokeStyle=color(v,lo,hi,phase,signed);ctx.beginPath();ctx.moveTo(...aa);ctx.lineTo(...bb);ctx.stroke();ctx.globalAlpha=1

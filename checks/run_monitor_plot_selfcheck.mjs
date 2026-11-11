@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import {test} from 'node:test'
-import {advancePlayback,PLAYBACK_SECONDS,nearestFrame,decodeBasis,component,extent,projection,bestPlane,fmtBound,fmtSpan,degenerateScale,histogram} from '../web/run_monitor/plot.js'
+import {advancePlayback,PLAYBACK_SECONDS,nearestFrame,decodeBasis,component,extent,projection,bestPlane,fmtBound,fmtSpan,degenerateScale,histogram,quantileAt,sortedMagnitudes,quantileCut} from '../web/run_monitor/plot.js'
 import {ResultView} from '../web/run_monitor/visualization.js'
 
 test('one eight-second playback convention, independent of simulation time',()=>{
@@ -91,4 +91,24 @@ test('value histogram shows where data lives (and keeps out-of-range mass)',()=>
   // 全空数据不炸
   assert.deepEqual(histogram([],0,1,4).counts,[0,0,0,0])
   assert.deepEqual(histogram([null,NaN],0,1,4).counts,[0,0,0,0])
+})
+test('weak-link threshold is a quantile, not a fraction of max',()=>{
+  // 滑块 0..90 表示"去掉多少比例的连线"：p=0 全保留，p=1 只剩最强的一条
+  const v=[0.01,0.02,0.03,0.9,1.0]
+  const s=sortedMagnitudes(v)
+  assert.deepEqual(s,[0.01,0.02,0.03,0.9,1.0])
+  assert.equal(quantileAt(s,0),0.01)
+  assert.equal(quantileAt(s,0.5),0.03)
+  assert.equal(quantileAt(s,1),1.0)
+  // 密集低值 + 单个尖峰：按 max*pct 会一刀切掉全部，按分位只切一半
+  const dense=[...Array(99).fill(0.01),100]
+  const sd=sortedMagnitudes(dense)
+  assert.equal(quantileAt(sd,0.5),0.01)
+  assert.equal(quantileAt(sd,1),100)
+  assert.equal(quantileCut(dense,0.5),0.01)
+  // 空输入不炸
+  assert.deepEqual(sortedMagnitudes([]),[])
+  assert.equal(quantileAt([],0.5),0)
+  // NaN/非数值被丢掉，不参与分位
+  assert.deepEqual(sortedMagnitudes([1,NaN,2,null]),[1,2])
 })

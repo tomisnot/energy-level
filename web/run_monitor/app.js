@@ -1,5 +1,5 @@
 import {ResultView} from './visualization.js'
-import {escape,fmt,finite,canvasContext,projection,bestPlane,drawLines,palette} from './plot.js'
+import {escape,fmt,finite,canvasContext,projection,bestPlane,drawLines,palette,quantileCut} from './plot.js'
 const $=s=>document.querySelector(s)
 const statusNames={running:'计算中',completed:'已完成',failed:'运行失败',cancelled:'已取消'}
 const results=new Map(),inflight=new Map(),saved=new Map(),inputState=new Map(),models=new Map()
@@ -63,11 +63,11 @@ function inputMarkup(run,record){
   const build=buildMarkup(run)
   const hBlock=many?`<h3>哈密顿量</h3><div class="model-formula"><code>载入中…</code></div>`:''
   const geo=`${many?`<h3>原子几何 · 系数视图</h3><div class="geo-tools"><label>原子 <select class="atom-quantity" disabled><option value="delta">δ</option><option value="omega">Ω</option><option value="initial">初态 ⟨σᶻ⟩</option><option value="none">不显示</option></select></label><label>耦合 <select class="pair-quantity" disabled><option value="J">J</option><option value="V">V</option><option value="none">不显示</option></select></label><label>隐藏弱关联<input class="pair-threshold" type="range" min="0" max="90" step="5" value="0" aria-label="隐藏弱关联（按 |系数| 阈值）"></label></div><canvas class="input-geometry" role="img" aria-label="原子几何与系数"></canvas><div class="geo-legend"></div>`:''}<div class="geo-readout"></div>`
-  return `${captionMarkup(run,record)}<div class="section-label">输入 / RUNSPEC</div><dl class="params">${pair('体系 × 方法',bodyName(run)+' · '+(run.method||'准备中'),true)}${pair('请求',run.want_label||run.want||'含时演化')}${many?pair('模型',model,true):''}${build.row}${pair(many?'有效维度':'能级数',many?`${run.dim??'—'}`:run.states?.length)}${pair('物理时间',finite(run.t_max)?fmt(run.t_max)+' ns':'静态')}${finite(run.npts)?pair('采样点',run.npts):''}${run.field?pair('磁场 B',fmt(run.field.B_gauss)+' G'):''}${run.psi0_label&&(!many||run.psi0_role==='warm_start')?pair(run.psi0_role==='warm_start'?'初态（仅初始猜测）':'初态',run.psi0_label,true):''}${run.plan_summary?.kind&&run.plan_summary.kind!=='none'?pair('约束',run.plan_summary.kind+' · '+run.plan_summary.mode,true):''}${!many&&run.drive?.kind==='segments'?pair('分段驱动',`${run.drive.n_segments} 段 · t0 ${run.drive.segments.map(s=>fmt(s.t0)).join(' / ')}${run.drive.interp==='midpoint'?' · 中点':''}`,true):''}${run.observables?.pauli_count?pair('Pauli 串',`${run.observables.pauli_count} 条`):''}</dl>${hBlock}${geo}${many?'':levelBlock}${run.equilibrium?'':`<h3>${many?'驱动 Ω / δ':'波形光强包络'}</h3>${drives.length?'<canvas class="drive-mini" role="img" aria-label="真实输入波形"></canvas><div class="small-note">'+escape(drives.slice(0,3).map(d=>d.label).join(' · '))+(drives.length>3?' …':'')+'</div>':'<div class="small-note">'+escape(run.drive_preview_note||'静态驱动 / 无光场波形')+'</div>'}`}${build.details}<h3>耗散与配置提醒</h3><div class="small-note">${escape((run.warnings||[]).join('；')||((run.decays||run.decays_A||[]).length+' 条显式衰减通道'))}</div><details class="input-detail"><summary>输入详情（RunSpec 节选）</summary><div class="small-note">下面是这次运行真正落地的 RunSpec 中可读的几块；完整数值在运行存档里。</div><div class="detail-block"><b>模型摘要 · calib_summary</b><span>原子数/对数/指纹；只由 calib 现算，不含通道</span><pre class="small-note">${escape(JSON.stringify(cs,null,2))}</pre></div><div class="detail-block"><b>装配入参 · manybody.build</b><span>构造器真正用掉的那份入参（文件/ARC → calib）</span><pre class="small-note">${escape(JSON.stringify(run.build||null,null,2))}</pre></div><div class="detail-block"><b>装配回执 · build_receipt</b><span>由 calib 现算的核对用事实：指纹、Σ|J|、丢弃对数、guard 剔除数、尾界；运行路径不使用</span><pre class="small-note">${escape(JSON.stringify(run.build_receipt||null,null,2))}</pre></div><div class="detail-block"><b>引擎参数 · engine_kwargs</b><span>后端实际收到的选项（求解器/容差/预算等）</span><pre class="small-note">${escape(JSON.stringify(run.engine_kwargs||{},null,2))}</pre></div></details>`
+  return `${captionMarkup(run,record)}<div class="section-label">输入 / RUNSPEC</div><dl class="params">${pair('体系 × 方法',bodyName(run)+' · '+(run.method||'准备中'),true)}${pair('请求',run.want_label||run.want||'含时演化')}${many?pair('模型',model,true):''}${build.row}${pair(many?'有效维度':'能级数',many?`${run.dim??'—'}`:run.states?.length)}${pair('物理时间',finite(run.t_max)?fmt(run.t_max)+' ns':'静态')}${finite(run.npts)?pair('采样点',run.npts):''}${stepCount(run)?pair('计算步数',stepCount(run)):''}${run.field?pair('磁场 B',fmt(run.field.B_gauss)+' G'):''}${run.psi0_label&&(!many||run.psi0_role==='warm_start')?pair(run.psi0_role==='warm_start'?'初态（仅初始猜测）':'初态',run.psi0_label,true):''}${run.plan_summary?.kind&&run.plan_summary.kind!=='none'?pair('约束',run.plan_summary.kind+' · '+run.plan_summary.mode,true):''}${!many&&run.drive?.kind==='segments'?pair('分段驱动',`${run.drive.n_segments} 段 · t0 ${run.drive.segments.map(s=>fmt(s.t0)).join(' / ')}${run.drive.interp==='midpoint'?' · 中点':''}`,true):''}${run.observables?.pauli_count?pair('Pauli 串',`${run.observables.pauli_count} 条`):''}</dl>${hBlock}${geo}${many?'':levelBlock}${run.equilibrium?'':`<h3>${many?'驱动 Ω / δ':'波形光强包络'}</h3>${drives.length?'<canvas class="drive-mini" role="img" aria-label="真实输入波形"></canvas><div class="small-note">'+escape(drives.slice(0,3).map(d=>d.label).join(' · '))+(drives.length>3?' …':'')+'</div>':'<div class="small-note">'+escape(run.drive_preview_note||'静态驱动 / 无光场波形')+'</div>'}`}${build.details}<h3>耗散与配置提醒</h3><div class="small-note">${escape((run.warnings||[]).join('；')||((run.decays||run.decays_A||[]).length+' 条显式衰减通道'))}</div><details class="input-detail"><summary>输入详情（RunSpec 节选）</summary><div class="small-note">下面是这次运行真正落地的 RunSpec 中可读的几块；完整数值在运行存档里。</div><div class="detail-block"><b>模型摘要 · calib_summary</b><span>原子数/对数/指纹；只由 calib 现算，不含通道</span><pre class="small-note">${escape(JSON.stringify(cs,null,2))}</pre></div><div class="detail-block"><b>装配入参 · manybody.build</b><span>构造器真正用掉的那份入参（文件/ARC → calib）</span><pre class="small-note">${escape(JSON.stringify(run.build||null,null,2))}</pre></div><div class="detail-block"><b>装配回执 · build_receipt</b><span>由 calib 现算的核对用事实：指纹、Σ|J|、丢弃对数、guard 剔除数、尾界；运行路径不使用</span><pre class="small-note">${escape(JSON.stringify(run.build_receipt||null,null,2))}</pre></div><div class="detail-block"><b>引擎参数 · engine_kwargs</b><span>后端实际收到的选项（求解器/容差/预算等）</span><pre class="small-note">${escape(JSON.stringify(run.engine_kwargs||{},null,2))}</pre></div></details>`
 }
 // ---- 哈密顿量可视化：单原子项（节点）+ 两原子项（边）同时画，各自独立选择 ----
 let currentModel=null,atomMode='delta',pairMode='J',geoRun=null
-let geoZoom=1,geoPanX=0,geoPanY=0,geoDragging=false,geoDragStart=null,geoMoved=false,geoThreshold=0
+let geoZoom=1,geoPanX=0,geoPanY=0,geoDragging=false,geoDragStart=null,geoMoved=false,geoThreshold=0,geoCut=0
 const POS_LO=[148,163,184],POS_HI=[15,118,110],NEG_LO=[148,163,184],NEG_HI=[194,65,12]
 function rampColor(v,vmax){
   // 比例就是 |v|/vmax，没有 epsilon 兜底：vmax=0 表示"所有值都是 0"，
@@ -76,6 +76,26 @@ function rampColor(v,vmax){
   const lo=v>=0?POS_LO:NEG_LO,hi=v>=0?POS_HI:NEG_HI
   const c=lo.map((x,i)=>Math.round(x+(hi[i]-x)*t))
   return `rgb(${c[0]},${c[1]},${c[2]})`
+}
+/**
+ * 由**输入**推算内部计算步数：Σ ceil(区间长 / max_step_ns)，区间按段边界切。
+ * 与引擎 time_steps() 同一口径（含段边界切分）；ED 没有步长旋钮 ⇒ 返回 null。
+ */
+function stepCount(run){
+  const ek=(run&&run.engine_kwargs)||{}
+  const raw=ek.max_step_ns!==undefined&&ek.max_step_ns!==null
+    ?ek.max_step_ns:((run&&run.config)||{})['manybody.max_step_ns']
+  const step=Number(raw),tmax=Number(run&&run.t_max)
+  if(!(step>0)||!(tmax>0))return null
+  const cuts=((run.drive&&run.drive.segments)||[])
+    .map(s=>Number(s.t0)).filter(v=>Number.isFinite(v)&&v>0&&v<tmax).sort((a,b)=>a-b)
+  const bounds=[0,...cuts,tmax]
+  let n=0
+  for(let i=1;i<bounds.length;i++){
+    const span=bounds[i]-bounds[i-1]
+    if(span>0)n+=Math.ceil(span/step-1e-9)
+  }
+  return n>0?n:null
 }
 function paintGeometry(run){
   geoRun=run||{}
@@ -93,6 +113,7 @@ function paintGeometry(run){
     const key=pairMode==='J'?2:3
     const vals=model.pairs.map(pr=>Math.abs(Number(pr[key])||0))
     pairMax=Math.max(...vals)
+    geoCut=quantileCut(vals,geoThreshold/100)
     // 输入里有多少对就画多少对（calib.pairs 已经是经过 cutoff 过滤的输入；
     // 被丢的对不在里面，所以也不会出现在图上）。不按值排序取前 N：
     // 数值全相等时"前 90 条"是任意的，会让图看起来"有的有有的没有"。
@@ -100,8 +121,8 @@ function paintGeometry(run){
       const pr=model.pairs[k],a=p.positions[pr[0]],bb=p.positions[pr[1]]
       if(!a||!bb)continue
       const v=Number(pr[key])||0
-      // 与结果画布同一个量纲：0..90% 的 |值|/max 阈值，低于它就不画。
-      if(pairMax>0&&Math.abs(v)<pairMax*geoThreshold/100)continue
+      // 与结果画布同一套：按**分位数**隐藏（每格去掉的数量大致相同）。
+      if(Math.abs(v)<geoCut)continue
       const t=pairMax>0?Math.min(1,Math.abs(v)/pairMax):0
       ctx.strokeStyle=rampColor(v,pairMax)
       ctx.lineWidth=0.4+3.4*t
