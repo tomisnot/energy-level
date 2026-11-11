@@ -62,12 +62,12 @@ function inputMarkup(run,record){
   const levelBlock=`<h3>具体能级 · 可按能级组折叠</h3>${levels(run)}`
   const build=buildMarkup(run)
   const hBlock=many?`<h3>哈密顿量</h3><div class="model-formula"><code>载入中…</code></div>`:''
-  const geo=`${many?`<h3>原子几何 · 系数视图</h3><div class="geo-tools"><label>原子 <select class="atom-quantity" disabled><option value="delta">δ</option><option value="omega">Ω</option><option value="initial">初态 ⟨σᶻ⟩</option><option value="none">不显示</option></select></label><label>耦合 <select class="pair-quantity" disabled><option value="J">J</option><option value="V">V</option><option value="none">不显示</option></select></label></div><canvas class="input-geometry" role="img" aria-label="原子几何与系数"></canvas><div class="geo-legend"></div>`:''}<div class="geo-readout"></div>`
+  const geo=`${many?`<h3>原子几何 · 系数视图</h3><div class="geo-tools"><label>原子 <select class="atom-quantity" disabled><option value="delta">δ</option><option value="omega">Ω</option><option value="initial">初态 ⟨σᶻ⟩</option><option value="none">不显示</option></select></label><label>耦合 <select class="pair-quantity" disabled><option value="J">J</option><option value="V">V</option><option value="none">不显示</option></select></label><label>隐藏弱关联<input class="pair-threshold" type="range" min="0" max="90" step="5" value="0" aria-label="隐藏弱关联（按 |系数| 阈值）"></label></div><canvas class="input-geometry" role="img" aria-label="原子几何与系数"></canvas><div class="geo-legend"></div>`:''}<div class="geo-readout"></div>`
   return `${captionMarkup(run,record)}<div class="section-label">输入 / RUNSPEC</div><dl class="params">${pair('体系 × 方法',bodyName(run)+' · '+(run.method||'准备中'),true)}${pair('请求',run.want_label||run.want||'含时演化')}${many?pair('模型',model,true):''}${build.row}${pair(many?'有效维度':'能级数',many?`${run.dim??'—'}`:run.states?.length)}${pair('物理时间',finite(run.t_max)?fmt(run.t_max)+' ns':'静态')}${finite(run.npts)?pair('采样点',run.npts):''}${run.field?pair('磁场 B',fmt(run.field.B_gauss)+' G'):''}${run.psi0_label&&(!many||run.psi0_role==='warm_start')?pair(run.psi0_role==='warm_start'?'初态（仅初始猜测）':'初态',run.psi0_label,true):''}${run.plan_summary?.kind&&run.plan_summary.kind!=='none'?pair('约束',run.plan_summary.kind+' · '+run.plan_summary.mode,true):''}${!many&&run.drive?.kind==='segments'?pair('分段驱动',`${run.drive.n_segments} 段 · t0 ${run.drive.segments.map(s=>fmt(s.t0)).join(' / ')}${run.drive.interp==='midpoint'?' · 中点':''}`,true):''}${run.observables?.pauli_count?pair('Pauli 串',`${run.observables.pauli_count} 条`):''}</dl>${hBlock}${geo}${many?'':levelBlock}${run.equilibrium?'':`<h3>${many?'驱动 Ω / δ':'波形光强包络'}</h3>${drives.length?'<canvas class="drive-mini" role="img" aria-label="真实输入波形"></canvas><div class="small-note">'+escape(drives.slice(0,3).map(d=>d.label).join(' · '))+(drives.length>3?' …':'')+'</div>':'<div class="small-note">'+escape(run.drive_preview_note||'静态驱动 / 无光场波形')+'</div>'}`}${build.details}<h3>耗散与配置提醒</h3><div class="small-note">${escape((run.warnings||[]).join('；')||((run.decays||run.decays_A||[]).length+' 条显式衰减通道'))}</div><details class="input-detail"><summary>输入详情（RunSpec 节选）</summary><div class="small-note">下面是这次运行真正落地的 RunSpec 中可读的几块；完整数值在运行存档里。</div><div class="detail-block"><b>模型摘要 · calib_summary</b><span>原子数/对数/指纹；只由 calib 现算，不含通道</span><pre class="small-note">${escape(JSON.stringify(cs,null,2))}</pre></div><div class="detail-block"><b>装配入参 · manybody.build</b><span>构造器真正用掉的那份入参（文件/ARC → calib）</span><pre class="small-note">${escape(JSON.stringify(run.build||null,null,2))}</pre></div><div class="detail-block"><b>装配回执 · build_receipt</b><span>由 calib 现算的核对用事实：指纹、Σ|J|、丢弃对数、guard 剔除数、尾界；运行路径不使用</span><pre class="small-note">${escape(JSON.stringify(run.build_receipt||null,null,2))}</pre></div><div class="detail-block"><b>引擎参数 · engine_kwargs</b><span>后端实际收到的选项（求解器/容差/预算等）</span><pre class="small-note">${escape(JSON.stringify(run.engine_kwargs||{},null,2))}</pre></div></details>`
 }
 // ---- 哈密顿量可视化：单原子项（节点）+ 两原子项（边）同时画，各自独立选择 ----
 let currentModel=null,atomMode='delta',pairMode='J',geoRun=null
-let geoZoom=1,geoPanX=0,geoPanY=0,geoDragging=false,geoDragStart=null,geoMoved=false
+let geoZoom=1,geoPanX=0,geoPanY=0,geoDragging=false,geoDragStart=null,geoMoved=false,geoThreshold=0
 const POS_LO=[148,163,184],POS_HI=[15,118,110],NEG_LO=[148,163,184],NEG_HI=[194,65,12]
 function rampColor(v,vmax){
   // 比例就是 |v|/vmax，没有 epsilon 兜底：vmax=0 表示"所有值都是 0"，
@@ -100,6 +100,8 @@ function paintGeometry(run){
       const pr=model.pairs[k],a=p.positions[pr[0]],bb=p.positions[pr[1]]
       if(!a||!bb)continue
       const v=Number(pr[key])||0
+      // 与结果画布同一个量纲：0..90% 的 |值|/max 阈值，低于它就不画。
+      if(pairMax>0&&Math.abs(v)<pairMax*geoThreshold/100)continue
       const t=pairMax>0?Math.min(1,Math.abs(v)/pairMax):0
       ctx.strokeStyle=rampColor(v,pairMax)
       ctx.lineWidth=0.4+3.4*t
@@ -186,6 +188,8 @@ function paintInput(run){
   const atomSel=$('.atom-quantity'),pairSel=$('.pair-quantity')
   if(atomSel)atomSel.onchange=()=>{atomMode=atomSel.value;paintGeometry(geoRun)}
   if(pairSel)pairSel.onchange=()=>{pairMode=pairSel.value;paintGeometry(geoRun)}
+  const thr=$('.pair-threshold')
+  if(thr){thr.value=String(geoThreshold);thr.oninput=()=>{geoThreshold=Number(thr.value)||0;paintGeometry(geoRun)}}
   const wave=$('.drive-mini');if(wave)drawLines(wave,(run.drives_preview||[]).slice(0,3).map((d,i)=>({x:d.x,y:d.values,label:d.label,color:palette[i]})),{compact:true,xLabel:'ns'})
 }
 function saveInput(){const panel=$('.input-panel');if(panel&&renderedId)inputState.set(renderedId,{scroll:panel.scrollTop,groups:new Map([...panel.querySelectorAll('[data-group]')].map(d=>[d.dataset.group,d.open]))})}
@@ -235,7 +239,7 @@ async function render(){
   const key=`${record.id}|${record.status}|${record.result_version}|${record.input_version}`
   if(signature===key){const progress=$('.progress-track i');if(progress)progress.style.width=Math.max(0,Math.min(100,record.progress||0))+'%';if($('.progress-text'))$('.progress-text').textContent=fmt(record.progress||0,1)+'% · '+(record.elapsed||'—');if($('.stage-text')&&record.status==='running')$('.stage-text').textContent=record.stage;return}
   saveInput();dispose();signature=key;renderedId=record.id;const token=++renderToken
-  currentModel=null;atomMode='delta';pairMode='J';geoZoom=1;geoPanX=0;geoPanY=0
+  currentModel=null;atomMode='delta';pairMode='J';geoThreshold=0;geoZoom=1;geoPanX=0;geoPanY=0
   $('#card-host').innerHTML=`<article class="run-card"><header class="card-head"><span class="id">${escape(record.id)}</span><span>${escape(record.createdAt)}</span><span class="reason">${escape(record.reason||bodyName(record.run))}</span><span class="status ${escape(record.status)}">${escape(statusNames[record.status]||record.status)} · ${escape(record.elapsed||'—')}</span></header><div class="card-content"><aside class="input-panel">${inputMarkup(record.run,record)}</aside><section class="result-panel"><div class="result-header"><span class="section-label">输出 / ENGINE RESULT</span><span class="source">${escape(record.run.method||'')} · 真实运行</span></div>${record.error?`<div class="error">${escape(record.error)}</div>`:''}<div class="result-mount">${pending(record)}</div></section></div></article>`
   restoreInput();requestAnimationFrame(()=>{paintInput(record.run);if(!record.has_visualization)paintModel(null,record.status==='running')});loadModel(record)
   if(record.has_visualization){

@@ -40,7 +40,9 @@
 .geo-legend span{white-space:nowrap}
 
 /* 系数视图：两个独立选择器（原子 / 耦合），可同时显示 */
+.geo-tools{flex-wrap:wrap;row-gap:3px}
 .geo-tools label{display:flex;align-items:center;gap:3px;font-size:10px;color:var(--muted);white-space:nowrap}
+.geo-tools input[type=range]{width:58px;padding:0;min-height:0;accent-color:var(--teal)}
 .geo-tools select{font-size:11px;min-height:22px;padding:1px 4px;max-width:86px}
 .geo-legend{flex-wrap:wrap;row-gap:2px;line-height:1.6}
 
