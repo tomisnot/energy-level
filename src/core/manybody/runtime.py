@@ -9,9 +9,65 @@ def time_grid(t):
     return t
 
 
-def check_cancel(progress_arr):
+class RunCancelled(RuntimeError):
+    """协作式取消（引擎在安全点抛出；调用方应保留已完成的部分结果）。"""
+
+
+class CancelToken:
+    """取消信号：可以包装 threading.Event、共享内存数组或任意 is_set() 对象。
+
+    取消**不再依赖进度数组**：长任务（MCP job / GUI worker / 直接 Python 调用）
+    各自给令牌；progress_arr 的第 1 槽仍被读，作为旧调用方的兼容通道。
+    """
+
+    __slots__ = ('_event', '_flag')
+
+    def __init__(self, event=None, flag=None):
+        self._event = event
+        self._flag = flag
+
+    def is_set(self):
+        if self._flag is not None:
+            try:
+                if float(self._flag) != 0.0:
+                    return True
+            except (TypeError, ValueError):
+                pass
+        event = self._event
+        if event is None:
+            return False
+        if hasattr(event, 'is_set'):
+            return bool(event.is_set())
+        return bool(event)
+
+    @property
+    def cancelled(self):
+        return self.is_set()
+
+
+class StateInvariantError(RuntimeError):
+    """局域传播/规范把态写坏（范数、有限性等）——必须中止，不许当结果返回。"""
+
+
+def guard_local_norms(site_norms, *, backend, t_ns, chi, tol):
+    """按局域 <I> 检查态是否仍是归一 MPS；失守即抛错（带复现所需上下文）。"""
+    arr = np.asarray(site_norms, float)
+    dev = float(np.max(np.abs(arr - 1.0))) if arr.size else 0.0
+    if not np.isfinite(dev) or dev > float(tol):
+        raise StateInvariantError(
+            '%s 在 t=%g ns 处局域范数失守：max|<I>-1|=%.3g（阈值 %.1g，chi=%d）。'
+            '这不是物理损失：局域传播子/规范已坏。先把 max_step_ns 减半重跑；'
+            '仍失败则换 dtype=float64 并保留这份配置用于复现。'
+            % (backend, float(t_ns), dev, float(tol), int(chi)))
+    return dev
+
+
+def check_cancel(progress_arr=None, cancel=None):
+    """任一通道请求取消就抛出 RunCancelled（协作式，在安全点调用）。"""
     if progress_arr is not None and float(progress_arr[1]) != 0:
-        raise RuntimeError('用户取消')
+        raise RunCancelled('用户取消')
+    if cancel is not None and cancel.is_set():
+        raise RunCancelled('用户取消')
 
 
 def report_progress(progress_arr, fraction, label=None):

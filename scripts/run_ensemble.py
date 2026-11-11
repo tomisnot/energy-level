@@ -41,6 +41,10 @@ def main():
     ap.add_argument('--samples', type=int, default=20)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--sigma-pos-um', type=float, default=0.0)
+    ap.add_argument('--sigma-delta-mhz', type=float, default=0.0,
+                    help='逐原子光移（δ）高斯弥散，写入 calib.atoms[].delta_mhz')
+    ap.add_argument('--sigma-vel-um-per-us', type=float, default=0.0,
+                    help='逐原子速度弥散；按 v*T/2 折进初始位置（显式近似，见输出说明）')
     ap.add_argument('--flip-prob', type=float, default=0.0)
     ap.add_argument('--observable', action='append', default=None)
     a = ap.parse_args()
@@ -51,9 +55,17 @@ def main():
     if not atoms:
         raise SystemExit('params 缺少 manybody.calib.atoms')
     n = len(atoms)
+    t_ns = float(params.get('dynamic.t_max') or 0.0)
     base_psi = params.get('manybody.psi0')
     if not isinstance(base_psi, str) or len(base_psi) != n:
         base_psi = 'g' * n
+    approximation = None
+    if a.sigma_vel_um_per_us > 0 and t_ns <= 0:
+        raise SystemExit('--sigma-vel-um-per-us 需要 params 里有正的 dynamic.t_max')
+    if a.sigma_vel_um_per_us > 0:
+        # 静态 calib 表达不了时变位置：把 v*T/2 折进初始位移，并明确标注近似。
+        approximation = ('velocity folded into the initial displacement (v*T/2); '
+                         'time-dependent positions are not modelled')
 
     def sampler(rng):
         cal = copy.deepcopy(calib)
@@ -62,6 +74,15 @@ def main():
                 atom['pos'] = [float(atom['pos'][k]
                                    + rng.normal(0.0, a.sigma_pos_um))
                                for k in range(3)]
+        if a.sigma_vel_um_per_us > 0:
+            shift = a.sigma_vel_um_per_us * (t_ns * 1e-3) / 2.0
+            for atom in cal['atoms']:
+                atom['pos'] = [float(atom['pos'][k] + rng.normal(0.0, shift))
+                               for k in range(3)]
+        if a.sigma_delta_mhz > 0:
+            for atom in cal['atoms']:
+                atom['delta_mhz'] = float(atom.get('delta_mhz', 0.0)
+                                          + rng.normal(0.0, a.sigma_delta_mhz))
         overrides = {}
         if a.flip_prob > 0 and rng.random() < a.flip_prob:
             bits = list(base_psi)
@@ -73,6 +94,10 @@ def main():
     obs = tuple(a.observable or ('pops_atom',))
     res = run_ensemble(params, sampler, n_samples=a.samples, seed=a.seed,
                        observables=obs)
+    res['sampler'] = dict(sigma_pos_um=a.sigma_pos_um,
+                          sigma_delta_mhz=a.sigma_delta_mhz,
+                          sigma_vel_um_per_us=a.sigma_vel_um_per_us,
+                          t_ns=t_ns, approximation=approximation)
     print(json.dumps(_plain(res), ensure_ascii=False, indent=2))
     return 0
 

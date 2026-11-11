@@ -144,7 +144,8 @@ class ElEngine:
         watcher.start()
         try:
             return self._on_engine(self._run_on_engine, snap, progress_arr,
-                                   str(opts.get('reason') or 'AI 运行'))
+                                   str(opts.get('reason') or 'AI 运行'),
+                                   context.cancel_event)
         finally:
             stop.set()
             watcher.join(timeout=1.0)
@@ -181,7 +182,8 @@ class ElEngine:
             hint=f"冲突键：{keys}",
             suggest='用 query_params 查看后端能力，或清掉冲突键')
 
-    def _run_on_engine(self, snap: dict, progress_arr: list, reason='AI 运行') -> Mapping[str, object]:
+    def _run_on_engine(self, snap: dict, progress_arr: list, reason='AI 运行',
+                       cancel=None) -> Mapping[str, object]:
         """build → check → evolve → summary，全程在引擎线程（cache 亲和）。"""
         p = self._protocol
         store = self.run_monitor
@@ -201,7 +203,9 @@ class ElEngine:
                                   suggest='estimate_run 可先检查规模') from None
             store.update_run(rid,run,snap)
             problems = p.check_run(run)
-            res = p.evolve_run(run,progress_arr=progress_arr,cache=self._cache)
+            # 取消令牌独立于进度数组：后端在长循环的**两站点步边界**检查它。
+            res = p.evolve_run(run,progress_arr=progress_arr,cache=self._cache,
+                               cancel=cancel)
             summ = dict(p.result_summary(run,res))
             summ['method'] = str(run.get('method',''))
             summ['monitor_id'] = rid

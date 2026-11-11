@@ -657,7 +657,7 @@ def summarize_run(run):
 # =====================================================================
 # 引擎调度 —— **唯一分派点**
 # =====================================================================
-def evolve_run(run, progress_arr=None, log=None, cache=None):
+def evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
     """RunSpec → 引擎结果 dict。
 
     这是全仓**唯一**的 method×n_body 分派点（引擎函数由 `_ENGINE_TABLE` 给出）。
@@ -667,6 +667,8 @@ def evolve_run(run, progress_arr=None, log=None, cache=None):
 
     progress_arr：[阶段内进度, 取消标志, 阶段] 三元数组（可为共享内存视图，
                   并行时父进程据此显示进度、写 [1] 即取消）。
+    cancel：独立取消令牌（任意 ``is_set()`` 对象，如 threading.Event）。
+            引擎若声明了 ``cancel`` 形参就收到它；取消不再依赖进度数组。
     """
     ek = dict(run.get('engine_kwargs') or {})
     ovr = dict(ek.pop('param_overrides', None) or {})
@@ -683,6 +685,9 @@ def evolve_run(run, progress_arr=None, log=None, cache=None):
             return fn(run, progress_arr=progress_arr, log=log)
         # 多体含时：唯一分派表取 engine_fn(meth,'many')；分支只备料（透传 calib/驱动/psi0）
         fn = engine_fn(meth, 'many')
+        if cancel is not None:
+            ck, _dropped = _filter_kw(fn, {'cancel': cancel})
+            ek.update(ck)
         result = fn(run['calib'], run.get('psi0'), run['t'],
                   Om=run.get('Om'), delta=run.get('delta'),
                   gamma=run.get('gamma'), terms=run.get('terms'),
@@ -817,6 +822,25 @@ def result_summary(run, res, top_n=8, want_labels=None):
         tv = res.get('t')
         if tv is not None and len(tv):
             out['pauli_strings_time_ns'] = round(float(np.asarray(tv)[-1]), 9)
+    # 性能/精度契约：真实 χ 与每步耗时比"按 chi_max 报价"可信（v4 R2）。
+    err = res.get('error_report') or {}
+    telemetry = {key: err[key] for key in
+                 ('chi_actual_max', 'seconds_per_step', 'internal_steps',
+                  'segment_model_builds', 'segment_local_steps')
+                 if err.get(key) is not None}
+    if telemetry:
+        out['performance'] = telemetry
+    if err.get('partial'):
+        out['partial'] = True
+        probe = dict(err.get('probe') or {})
+        series = probe.pop('chi_series', None)
+        if series:
+            step = max(1, len(series) // 64)
+            probe['chi_series'] = list(series)[::step]
+            probe['chi_series_n'] = len(series)
+        out['probe'] = probe
+    if err.get('checkpoint'):
+        out['checkpoint'] = err['checkpoint'].get('file')
     if want_labels:
         sel = {}
         for frag in want_labels:
@@ -856,6 +880,13 @@ def _equilibrium_summary(run, res):
             evals = res.get('evals')
             if evals is not None:
                 out['evals'] = [r6(v) for v in np.asarray(evals, float).reshape(-1)][:17]
+        sweep = res.get('chi_sweep')
+        if sweep:
+            out['chi_sweep'] = [{key: item.get(key) for key in
+                                 ('chi', 'chi_actual', 'E0', 'gaps', 'converged')}
+                                for item in sweep]
+            if res.get('gaps_rel_diff') is not None:
+                out['gaps_rel_diff'] = r6(res['gaps_rel_diff'])
         entry = summ.get('n_atom')
         if entry:
             out['n_atom'] = entry.get('values', entry.get('rows'))

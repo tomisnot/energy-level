@@ -739,6 +739,28 @@ def save_state_checkpoint(state, name):
                 order=order, charge_sector=state.get('charge_sector'))
 
 
+def periodic_checkpoint_name(base, t_ns):
+    """周期性 checkpoint 的名字：<stem>__t<t>ns.h5（同一目录、可排序）。"""
+    stem, suffix = os.path.splitext(str(base))
+    return '%s__t%.6fns%s' % (stem, float(t_ns), suffix or '.h5')
+
+
+def save_periodic_checkpoint(state, base, t_ns, keep=2):
+    """写一份周期性 checkpoint，并只保留最近 ``keep`` 份（原子写由下层保证）。"""
+    name = periodic_checkpoint_name(base, t_ns)
+    meta = save_state_checkpoint(state, name)
+    parent = checkpoint_path(base, for_write=False).parent
+    stem, suffix = os.path.splitext(checkpoint_path(base, for_write=False).name)
+    siblings = sorted(parent.glob('%s__t*%s' % (stem, suffix)),
+                      key=lambda p: p.stat().st_mtime_ns)
+    for old in siblings[:-int(keep)]:
+        try:
+            old.unlink()
+        except OSError:
+            pass
+    return dict(meta, periodic=True, t_ns=float(t_ns))
+
+
 def load_state_checkpoint(name):
     """HDF5 -> 原生态（按文件里记录的 backend 分派；结构校验沿用各后端）。"""
     path = checkpoint_path(name, for_write=False)
@@ -765,4 +787,5 @@ __all__ = ['product_vectors', 'product_vector', 'validate_product_spec',
            'sum_product_tensors', 'canonicalize_tensors',
            'vector_to_mps_tensors', 'mps_tensors_from_spec',
            'checkpoint_dir', 'checkpoint_path', 'save_state_checkpoint',
+           'periodic_checkpoint_name', 'save_periodic_checkpoint',
            'load_state_checkpoint']

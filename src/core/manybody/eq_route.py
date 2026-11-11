@@ -9,6 +9,7 @@ DOS/ramp 辅助函数执行。输入支持物理 calib/Plan 或明确的 H/H_bui
 """
 import time
 from .basis import basis_bits
+from .runtime import progress_range
 from .backends import normalize_equilibrium_backend, require_equilibrium_features
 from .results import describe_result
 from .resources import dense_limit, require_workspace
@@ -346,7 +347,7 @@ def solve_equilibrium(system, want='gs', *, betas=None, backend='auto',
                       qmc_burn_in=500, qmc_measure_every=5, qmc_M=None,
                       memory_budget_mb=None, dtype='float64', return_state=False,
                       mps_dtype='auto', mps_diagnostics=None, progress_arr=None,
-                      n_excited=0):
+                      n_excited=0, chi_sweep=None):
     """统一平衡态求解。
 
     system：{'calib':..,'Om':..,'delta':.., 'ladder':dict(...), 'is_ladder':bool,
@@ -456,6 +457,15 @@ def solve_equilibrium(system, want='gs', *, betas=None, backend='auto',
                              'ed/lanczos 的 want="gs" 已返回 evals' % (backend,))
         if n_excited < 0 or n_excited > 16:
             raise ValueError('n_excited 必须在 0..16')
+        if chi_sweep is not None:
+            if not isinstance(chi_sweep, (list, tuple)) or not chi_sweep:
+                raise ValueError('chi_sweep 必须是非空的 χ 列表，如 [128, 256]')
+            values = sorted({int(c) for c in chi_sweep})
+            if any(v <= 0 for v in values):
+                raise ValueError('chi_sweep 的 χ 必须为正整数')
+            chi_sweep = values
+    elif chi_sweep:
+        raise ValueError('chi_sweep 只对 n_excited>0 的 DMRG 基态有意义')
     if exact and backend == 'gpu-kpm':
         raise ValueError('gpu-kpm 不提供 exact 谱迹；请选择 CPU kpm 或 ed')
     if backend=='dmrg' and sector is not None:
@@ -489,7 +499,7 @@ def solve_equilibrium(system, want='gs', *, betas=None, backend='auto',
             qmc_options=qmc_options, memory_budget_mb=memory_budget_mb,
             dtype=dtype, return_state=return_state,mps_dtype=mps_dtype,
             mps_diagnostics=mps_diagnostics,progress_arr=progress_arr,
-            n_excited=n_excited)
+            n_excited=n_excited, chi_sweep=chi_sweep)
     if want == 'spectrum':
         return _solve_spectrum(system, base, sector=sector, dense_max=dense_max,
                                memory_budget_mb=memory_budget_mb,
@@ -551,10 +561,24 @@ def _solve_ramp(system, base, ramp, v0, seed, log):
 
 
 
+def _chi_sweep_rel_diff(swept):
+    """相邻 χ 的 gaps 最大相对差（None=只有一个 χ 或没有可比值）。"""
+    if len(swept) < 2:
+        return None
+    worst = 0.0
+    for prev, cur in zip(swept, swept[1:]):
+        a, b = prev.get('gaps') or [], cur.get('gaps') or []
+        if not b or len(a) != len(b):
+            continue
+        for x, y in zip(a, b):
+            worst = max(worst, abs(y - x) / max(abs(y), 1e-12))
+    return float(worst)
+
+
 def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                   seed, dense_max, truncerr, max_sweeps, betas, qmc_options,
                   memory_budget_mb, dtype, return_state,mps_dtype,mps_diagnostics,
-                  progress_arr, n_excited=0):
+                  progress_arr, n_excited=0, chi_sweep=None):
     backend = base['backend']
     plan = system.get('plan') or {}
     charge = system.get('charge_sector')
@@ -668,19 +692,55 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
         selected_calib=system['calib']
         if system.get('terms') is not None:
             selected_calib=dict(selected_calib,terms=list(system['terms']))
-        out = _dm.dmrg_cluster(
-            selected_calib, system.get('Om'), system.get('delta'),
-            chi_max=chi_max, truncerr=truncerr, max_sweeps=max_sweeps,
-            charge_sector=charge, return_state=return_state,psi0=system.get('psi0'),order=system.get('mps_order'),
-            mps_dtype=mps_dtype,diagnostics=mps_diagnostics,memory_budget_mb=memory_budget_mb,
-            pauli_strings=system.get('pauli_strings'),
-            progress_arr=progress_arr, n_excited=n_excited)
+        def _cluster(chi_value, want_state, progress_view=None):
+            return _dm.dmrg_cluster(
+                selected_calib, system.get('Om'), system.get('delta'),
+                chi_max=int(chi_value), truncerr=truncerr, max_sweeps=max_sweeps,
+                charge_sector=charge, return_state=want_state,
+                psi0=system.get('psi0'), order=system.get('mps_order'),
+                mps_dtype=mps_dtype, diagnostics=mps_diagnostics,
+                memory_budget_mb=memory_budget_mb,
+                pauli_strings=system.get('pauli_strings'),
+                progress_arr=(progress_arr if progress_view is None
+                              else progress_view),
+                n_excited=n_excited)
+        swept = []
+        if chi_sweep:
+            # 同一求解器按 χ 跑几遍：成本不同、算法不变（不是新求解器）。
+            for idx, chi_value in enumerate(chi_sweep):
+                view = (None if progress_arr is None else
+                        progress_range(progress_arr, idx / len(chi_sweep),
+                                       (idx + 1) / len(chi_sweep)))
+                result_i = _cluster(chi_value,
+                                    bool(return_state and idx == len(chi_sweep) - 1),
+                                    view)
+                swept.append(dict(
+                    chi=int(chi_value), E0=float(result_i['E0']),
+                    evals=[float(x) for x in result_i.get('evals', [])],
+                    gaps=[float(x) for x in result_i.get('gaps', [])],
+                    chi_actual=int(result_i['chi']),
+                    converged=bool((result_i.get('error_report') or {})
+                                   .get('solver_converged'))))
+                out = result_i
+            gaps_rel = _chi_sweep_rel_diff(swept)
+            warnings = list((out.get('error_report') or {}).get('warnings') or [])
+            if gaps_rel is not None and gaps_rel > 0.10:
+                warnings.append('chi_sweep=%s：相邻 χ 的 gaps 最大相对差 %.1f%% > 10%%——'
+                                '能隙未 χ 收敛，务必用更大 χ 重做（当前最大 χ=%d）'
+                                % (chi_sweep, 100 * gaps_rel, chi_sweep[-1]))
+            out = dict(out, error_report=dict(out.get('error_report') or {},
+                                              warnings=warnings))
+        else:
+            out = _cluster(chi_max, return_state)
         # 低激发态是 opt-in：n_excited=0 时结果字段与改前逐位相同（不多出 evals）。
         excited = {}
         if n_excited:
             excited = dict(evals=out['evals'], gaps=out['gaps'])
             if out.get('gaps'):
                 excited['gap'] = float(out['gaps'][0])
+            if swept:
+                excited['chi_sweep'] = swept
+                excited['gaps_rel_diff'] = _chi_sweep_rel_diff(swept)
         return dict(base, E0=out['E0'], n_atom=out['n_atom'],
                     S=out['S_mid'], chi=out['chi'], order=out['order'],
                     entropy_cut=out.get('entropy_cut'),

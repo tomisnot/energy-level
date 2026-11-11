@@ -551,6 +551,9 @@ def _read_job(jobs: JobRegistry, job_id):
     if job_id:
         job = jobs.get(job_id)     # 未知任务号抛 unknown_job（fail loud）
         out = {"ok": True, **job.status()}
+        out["cancel_requested"] = bool(getattr(job.context, "cancelled", False))
+        if job.state is JobState.PENDING or job.state is JobState.RUNNING:
+            out["note"] = ("协作式取消：在下一个两站点步边界生效；取消时尽力落一次 checkpoint")
         if job.state is JobState.DONE:
             out["result"] = job.result
         elif job.state is JobState.FAILED:
@@ -560,9 +563,12 @@ def _read_job(jobs: JobRegistry, job_id):
 
 
 def _cancel_job(jobs: JobRegistry, job_id):
-    jobs.cancel(job_id)            # 未知任务号抛 unknown_job
+    receipt = jobs.cancel(job_id)   # 未知任务号抛 unknown_job
     return {"ok": True, "job_id": job_id,
-            "state": jobs.get(job_id).state.value}
+            "state": jobs.get(job_id).state.value,
+            "cancel_requested": bool(receipt.get("cancel_requested")),
+            "state_before": receipt.get("state_before"),
+            "note": "协作式：下一个两站点步边界生效；已结束/排队中的任务见 read_job"}
 
 
 def _run_sim(engine: ElEngine, gate: Gate, cancel_after_sec):

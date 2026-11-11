@@ -706,9 +706,12 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
     psi0_checkpoint = p.get('manybody.psi0_checkpoint')
     if psi0_checkpoint:
         if p.get('manybody.psi0') is not None:
-            raise ConfigConflict(
-                'manybody.psi0 与 manybody.psi0_checkpoint 互斥（只能给一个初态来源）',
-                keys=('manybody.psi0', 'manybody.psi0_checkpoint'))
+            # 配置是持久的：上一轮残留的 psi0 不该让这一轮直接失败。
+            # build 层只读，所以"以 checkpoint 为准 + 明确告警"，不改用户配置。
+            warnings.append(
+                '[初态] 同时设了 manybody.psi0=%r 与 psi0_checkpoint=%r：'
+                '本次以 checkpoint 为准，残留的 psi0 被忽略'
+                % (str(p.get('manybody.psi0'))[:40], psi0_checkpoint))
         psi0_raw = load_state_checkpoint(str(psi0_checkpoint))
     else:
         psi0_raw = p.get('manybody.psi0')
@@ -787,6 +790,29 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
                 keys=('manybody.checkpoint_out', 'manybody.solver'))
         from .state import checkpoint_path
         checkpoint_path(str(checkpoint_out), for_write=True)
+    probe_steps = int(mb_get(p, 'manybody.probe_steps') or 0)
+    if probe_steps:
+        module = TIME_BACKENDS[solver].module
+        if module not in ('tdvp_dense', 'tdvp_cuda'):
+            raise ConfigConflict(
+                'manybody.probe_steps 当前支持 tdvp-dense / tdvp-cuda；当前 solver=%s'
+                % solver, keys=('manybody.probe_steps', 'manybody.solver'))
+    checkpoint_every = mb_get(p, 'manybody.checkpoint_every_ns')
+    if checkpoint_every is not None:
+        module = TIME_BACKENDS[solver].module
+        if module not in ('tdvp_dense', 'tdvp_cuda'):
+            raise ConfigConflict(
+                'manybody.checkpoint_every_ns 当前支持 tdvp-dense / tdvp-cuda；'
+                '当前 solver=%s 请用 checkpoint_out + 手动分段' % solver,
+                keys=('manybody.checkpoint_every_ns', 'manybody.solver'))
+        if not checkpoint_out:
+            raise ConfigConflict(
+                'manybody.checkpoint_every_ns 需要同时给 manybody.checkpoint_out'
+                '（周期文件以它为基名）',
+                keys=('manybody.checkpoint_every_ns', 'manybody.checkpoint_out'))
+        if float(checkpoint_every) <= 0:
+            raise ConfigConflict('manybody.checkpoint_every_ns 必须 > 0',
+                                 keys=('manybody.checkpoint_every_ns',))
     pauli_specs = validate_pauli_strings(p.get('manybody.pauli_strings'), n_atoms=n)
     validate_time_capabilities(
         solver, segments=segments, plan=plan, gamma=gamma, psi0=psi0,

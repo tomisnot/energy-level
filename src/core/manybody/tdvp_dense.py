@@ -20,9 +20,12 @@ Conventions
   stored ``B = S_L**fL * A * S_R**fR``, matching TeNPy's form algebra.
 """
 import os
+import time
 from contextlib import nullcontext
 
 import numpy as np
+
+from .local_expm import local_expm, taylor_expm, lanczos_expm  # noqa: F401
 
 I2 = np.eye(2, dtype=complex)
 NMAT = np.diag([0.0, 1.0]).astype(complex)
@@ -206,18 +209,18 @@ class DenseMPS:
         return theta
 
     def to_dense(self):
-        """Materialize the full state vector (tiny-N validation only)."""
-        n = len(self.B)
-        v = np.array([1.0 + 0.0j])
-        for i in range(n):
-            B = self.get_B(i, (1.0, 1.0))
-            # contract left bond; B shape (chiL, 2, chiR)
-            v = np.tensordot(v, B, axes=([-1], [0]))
-            # v axes: (p0..p_{i-1}, s_i, chiR) -> move chiR last; it already is
-            v = v.reshape(-1, B.shape[2])
-        # final right bond is 1
-        return v.reshape(-1)
+        """Materialize the full state vector (tiny-N validation only).
 
+        Uses the same mixed-canonical theta as ``mps_state_to_vector``; the
+        old per-site (1,1) contraction multiplied every bond by its Schmidt
+        values, so entangled states came out scaled by prod(S).
+        """
+        vec = np.array([1.0 + 0.0j])
+        for i in range(len(self.B)):
+            B = np.asarray(self.get_B(i, 'A'), complex)
+            vec = np.tensordot(vec, B, axes=([-1], [0]))
+            vec = vec.reshape(-1, B.shape[2])
+        return vec.reshape(-1)
 
 def update_LP(LP, B, W):
     """LP[i] (chiL, D_i, chiL) + B (chiL, d, chiR) + W -> LP[i+1] (chiR, D_{i+1}, chiR).
@@ -261,49 +264,12 @@ def init_env(mps, W):
     return LP, RP
 
 
-def lanczos_expm(matvec, theta, alpha, krylov_dim=20, tol=1e-10):
-    """exp(alpha * H) theta for Hermitian H, full reorthogonalization."""
-    norm0 = float(np.linalg.norm(theta))
-    if norm0 == 0.0:
-        return theta.copy()
-    v = theta.reshape(-1) / norm0
-    V = [v]
-    alphas = []
-    betas = []
-    for _ in range(int(krylov_dim)):
-        w = matvec(V[-1].reshape(theta.shape)).reshape(-1)
-        a = float(np.real(np.vdot(V[-1], w)))
-        w = w - a * V[-1]
-        if betas:
-            w = w - betas[-1] * V[-2]
-        for u in V:
-            w = w - np.vdot(u, w) * u
-        b = float(np.linalg.norm(w))
-        alphas.append(a)
-        if b < tol:
-            break
-        betas.append(b)
-        V.append(w / b)
-    m = len(alphas)
-    if m == 0:
-        return theta.copy()
-    T = np.diag(alphas)
-    if m > 1:
-        T += np.diag(betas[:m - 1], 1) + np.diag(betas[:m - 1], -1)
-    evals, evecs = np.linalg.eigh(T)
-    coeff = evecs @ (np.exp(alpha * evals) * evecs[0, :])
-    out = np.zeros_like(V[0])
-    for j in range(m):
-        out += coeff[j] * V[j]
-    return (out * norm0).reshape(theta.shape)
-
-
 def two_site_step(mps, i, W, LP, RP, alpha, chi_max=200, truncerr=1e-10,
-                  krylov_dim=20, tol=1e-10, method='auto'):
+                  krylov_dim=20, tol=1e-10, method='auto', local=None):
     theta = mps.get_theta(i, 2)
     ops = _two_site_ops_blas(LP[i], W[i], W[i + 1], RP[i + 2])
-    theta = local_expm(lambda th: _matvec_two_blas(ops, th), theta, alpha,
-                       krylov_dim, tol, method)
+    theta = local_expm(lambda th: _matvec_two_blas(ops, th, local), theta,
+                       alpha, krylov_dim, tol, method)
     chiL, d, d2, chiR = theta.shape
     mat = theta.reshape(chiL * d, d2 * chiR)
     U, S, Vh = np.linalg.svd(mat, full_matrices=False)
@@ -325,34 +291,47 @@ def two_site_step(mps, i, W, LP, RP, alpha, chi_max=200, truncerr=1e-10,
 
 
 def one_site_step(mps, j, W, LP, RP, alpha, krylov_dim=20, tol=1e-10,
-                  method='auto'):
+                  method='auto', local=None):
     theta = mps.get_theta(j, 1)
     ops = _one_site_ops_blas(LP[j], W[j], RP[j + 1])
-    theta = local_expm(lambda th: _matvec_one_blas(ops, th), theta,
+    theta = local_expm(lambda th: _matvec_one_blas(ops, th, local), theta,
                        alpha, krylov_dim, tol, method)
     mps.set_B(j, theta, (1.0, 1.0))
 
 
+def _two_site_local(hi, hj):
+    """Kron of two single-site 2x2 local terms (onsite/drive), index (s,t)."""
+    eye = np.eye(2, dtype=complex)
+    return np.kron(hi, eye) + np.kron(eye, hj)
+
+
 def sweep(mps, W, LP, RP, dt_ns, chi_max=200, truncerr=1e-10,
-          krylov_dim=20, tol=1e-10, method='auto', one_site=True):
+          krylov_dim=20, tol=1e-10, method='auto', one_site=True,
+          local=None, cancel=None):
     n = len(mps.B)
     dt = float(dt_ns) * (2.0 * np.pi * 1e-3)
     for i in range(0, n - 2):
+        check_cancel(cancel=cancel)
+        h2 = _two_site_local(local[i], local[i + 1]) if local is not None else None
         two_site_step(mps, i, W, LP, RP, -0.5j * dt, chi_max, truncerr,
-                      krylov_dim, tol, method)
+                      krylov_dim, tol, method, h2)
         LP[i + 1] = update_LP(LP[i], mps.B[i], W[i])
         if one_site:
             one_site_step(mps, i + 1, W, LP, RP, +0.5j * dt,
-                          krylov_dim, tol, method)
+                          krylov_dim, tol, method,
+                          None if local is None else local[i + 1])
     for i in range(n - 2, -1, -1):
+        check_cancel(cancel=cancel)
         alpha = -1.0j * dt if i == n - 2 else -0.5j * dt
+        h2 = _two_site_local(local[i], local[i + 1]) if local is not None else None
         two_site_step(mps, i, W, LP, RP, alpha, chi_max, truncerr,
-                      krylov_dim, tol, method)
+                      krylov_dim, tol, method, h2)
         if i > 0:
             RP[i + 1] = update_RP(RP[i + 2], mps.B[i + 1], W[i + 1])
             if one_site:
                 one_site_step(mps, i, W, LP, RP, +0.5j * dt,
-                              krylov_dim, tol, method)
+                              krylov_dim, tol, method,
+                              None if local is None else local[i])
 
 
 def expectation_pops(mps, op=NMAT):
@@ -432,44 +411,6 @@ def evolve_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 max_chi=max(len(s) for s in mps.S))
 
 
-def taylor_expm(matvec, theta, alpha, tol=1e-10, max_order=24):
-    """exp(alpha*H) theta by a truncated Taylor series (small |alpha|*||H||).
-
-    Each iteration is one matvec, so this is typically much cheaper than a
-    20-step Lanczos when ``max_step_ns`` keeps the local phase small.  The loop
-    stops when the last term is below ``tol`` relative to the input norm; if it
-    does not converge within ``max_order`` the caller should fall back to
-    Lanczos.
-    """
-    norm0 = float(np.linalg.norm(theta))
-    if norm0 == 0.0:
-        return theta.copy(), 0
-    out = theta.copy()
-    term = theta.copy()
-    for k in range(1, int(max_order) + 1):
-        term = matvec(term) * (alpha / k)
-        out = out + term
-        if float(np.linalg.norm(term)) <= tol * norm0:
-            return out, k
-    return None, int(max_order)
-
-
-def local_expm(matvec, theta, alpha, krylov_dim=20, tol=1e-10,
-               method='auto', taylor_max_order=24):
-    """Apply exp(alpha*H) with either Taylor or Lanczos.
-
-    ``auto`` tries Taylor first (cheap for small local phases) and falls back
-    to Lanczos if the Taylor series does not reach ``tol``.
-    """
-    if method in ('taylor', 'auto'):
-        out, order = taylor_expm(matvec, theta, alpha, tol, taylor_max_order)
-        if out is not None:
-            return out
-        if method == 'taylor':
-            raise RuntimeError('Taylor series did not converge; increase max_order')
-    return lanczos_expm(matvec, theta, alpha, krylov_dim, tol)
-
-
 def _two_site_ops_blas(L, W_i, W_next, R):
     """Precompute BLAS-ready matrices for the two-site effective H matvec."""
     chiL = L.shape[0]
@@ -488,14 +429,20 @@ def _two_site_ops_blas(L, W_i, W_next, R):
     return LW2, RW2, (chiL, d, chiR, Dm)
 
 
-def _matvec_two_blas(ops, theta):
+def _matvec_two_blas(ops, theta, local=None):
     LW2, RW2, (chiL, d, chiR, Dm) = ops
     th1 = theta.reshape(chiL * d, d * chiR)
     tmp1 = LW2 @ th1                                  # (chiL*d*D, d*chiR)
     tmp = tmp1.reshape(chiL, d, Dm, d, chiR)
     tmp2 = tmp.reshape(chiL * d, Dm * d * chiR)
     out = tmp2 @ RW2                                  # (chiL*d, chiR*d)
-    return out.reshape(chiL, d, chiR, d).transpose(0, 1, 3, 2)
+    out = out.reshape(chiL, d, chiR, d).transpose(0, 1, 3, 2)
+    if local is not None:
+        # 时间依赖的**单体**项不进 MPO：每步只在这里加一次（控制点再密也不重建）。
+        out = out + np.einsum('ljr,ij->lir',
+                              theta.reshape(chiL, d * d, chiR), local
+                              ).reshape(chiL, d, d, chiR)
+    return out
 
 
 def _one_site_ops_blas(L, W, R):
@@ -511,31 +458,53 @@ def _one_site_ops_blas(L, W, R):
     return LW2, R2, (chiL, d, chiR, Dm)
 
 
-def _matvec_one_blas(ops, theta):
+def _matvec_one_blas(ops, theta, local=None):
     LW2, R2, (chiL, d, chiR, Dm) = ops
     th1 = theta.reshape(chiL * d, chiR)
     tmp1 = LW2 @ th1                                  # (chiL*d*D, chiR)
     tmp = tmp1.reshape(chiL * d, Dm * chiR)
     out = tmp @ R2                                    # (chiL*d, chiR)
-    return out.reshape(chiL, d, chiR)
+    out = out.reshape(chiL, d, chiR)
+    if local is not None:
+        out = out + np.einsum('ljr,ij->lir', theta, local)
+    return out
 
 
 # ---------------------------------------------------------------------------
 # Product entry point
 # ---------------------------------------------------------------------------
-from .runtime import (check_cancel, report_progress, reject_options,
-                      segment_drive, time_steps, mps_to_atom)
+from .runtime import (CancelToken, RunCancelled, StateInvariantError,  # noqa: F401
+                      check_cancel, guard_local_norms, report_progress,
+                      reject_options, segment_drive, time_steps, mps_to_atom)
 from .results import time_result
 
 
 def make_dense_state(mps, order):
-    """Serialize the finite dense MPS without converting to 2^N vectors."""
+    """Serialize the live dense MPS (raw tensors/forms/S, no 2^N materialization).
+
+    The tensors are copied **as the engine holds them**: re-canonicalising here
+    would change the mixed-canonical gauge mid-run and break bit-exact
+    continuation.  S entries are cropped to their bond (a rank-deficient bond
+    legitimately has trailing zeros) and validated by ``_load_dense_state``.
+    """
+    tensors, S = [], []
+    for i, B in enumerate(mps.B):
+        bond = int(B.shape[2]) if i + 1 < len(mps.B) else 1
+        s = np.asarray(mps.S[i + 1] if i + 1 < len(mps.S) else [1.0], float)
+        if s.size > bond:
+            if np.any(s[bond:] != 0):
+                raise ValueError('S[%d] 比 bond %d 长且尾部非零；拒绝写出不一致的原生态'
+                                 % (i + 1, bond))
+            s = s[:bond]
+        tensors.append(np.array(B, copy=True))
+        S.append(s)
+    head = np.asarray(mps.S[0] if mps.S else [1.0], float)
+    out_S = [head] + S
     return dict(
         kind='mps', backend='tdvp-dense', version=1,
         order=list(map(int, order)), local_basis=['g', 'r'],
         n_atoms=len(order), norm=float(mps.norm),
-        tensors=[np.array(B, copy=True) for B in mps.B],
-        S=[np.array(S, copy=True) for S in mps.S],
+        tensors=tensors, S=out_S,
         forms=[tuple(f) for f in mps.form])
 
 
@@ -558,6 +527,13 @@ def _load_dense_state(state, n, order):
             raise ValueError('tdvp-dense 原生态必须开链（两端 bond=1）')
         if i + 1 < n and B.shape[2] != tensors[i + 1].shape[0]:
             raise ValueError('tdvp-dense 原生态相邻 bond 不连续')
+    for i, s in enumerate(S):
+        bond = tensors[i].shape[0] if i < n else 1
+        if s.ndim != 1 or len(s) != bond:
+            raise ValueError('tdvp-dense 原生态 S[%d] 长度 %d ≠ 该键 bond %d'
+                             % (i, len(s), bond))
+        if not np.isfinite(s).all() or np.any(s < 0.0):
+            raise ValueError('tdvp-dense 原生态 S[%d] 必须是有限的非负值' % i)
     norm = float(state.get('norm', 0.0))
     if not np.isfinite(norm) or norm <= 0:
         raise ValueError('tdvp-dense 原生态 norm 必须为有限正数')
@@ -673,12 +649,14 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                       want_observables=False, want_corr=False, want_entropy=True,
                       link_pairs=None, loops=None, plan=None, return_state=False,
                       charge_sector=None, pauli_strings=None, drive_interp='left',
-                      checkpoint_out=None, **kwargs):
+                      checkpoint_out=None, checkpoint_every_ns=None, probe_steps=0,
+                      cancel=None, **kwargs):
     """Dense CPU two-site TDVP (finite open chain; no charge/corr).
 
     Supports piecewise-constant drive segments and arbitrary Pauli strings.
-    Segments rebuild only the onsite MPO at each boundary and re-initialize the
-    environments; the two-body couplings and the MPS state are kept.
+    The two-body MPO is **static**: a segment's time-dependent onsite term is
+    added to the local effective Hamiltonian at every step, so control points
+    closer than dt no longer trigger MPO/environment rebuilds.
     """
     reject_options(kwargs)
     if plan is not None and plan.get('projected'):
@@ -711,7 +689,9 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
     order, onsite, couplings, info = terms_from_calib(selected, Om, delta, gamma,
                                                       order=mps_order)
     order = list(map(int, order))
-    W = build_mpo(onsite, couplings, n)
+    use_segments = bool(segments)
+    # 有分段时 MPO 只装两体项；单体（δ/Ω）每步作为局域 2x2 加进有效 H。
+    W = build_mpo([(0.0, 0j)] * n if use_segments else onsite, couplings, n)
 
     if isinstance(psi0, dict) and psi0.get('kind') == 'mps':
         mps = _load_dense_state(psi0, n, order)
@@ -722,6 +702,14 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
         mps, psi0_conversion = dense_state_from_spec(
             psi0, n, order, chi_max=chi_max, truncerr=truncerr)
     LP, RP = init_env(mps, W)
+
+    def _local_at(mid):
+        """MPS 顺序的逐站点局域 2x2（δ/Ω），与 build_mpo 的 onsite 同一公式。"""
+        om_k, de_k = segment_drive(mid, segments, n, interp=drive_interp)
+        return np.array([complex(de_k[order[i]]) * NMAT
+                         + 0.5 * om_k[order[i]] * PMAT
+                         + 0.5 * np.conj(om_k[order[i]]) * MMAT
+                         for i in range(n)])
 
     max_step_ns = (None if max_step_ns is None or float(max_step_ns) <= 0
                    else float(max_step_ns))
@@ -764,61 +752,118 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
             from src.core.progress import set_progress
             set_progress(progress_arr, 1, (k + 1) / n_t, '记录')
 
-    check_cancel(progress_arr)
-    _record(0)
+    probe_steps = int(probe_steps or 0)
+    if probe_steps < 0:
+        raise ValueError('probe_steps 必须 >= 0')
+    checkpoint_every = (None if checkpoint_every_ns is None
+                        else float(checkpoint_every_ns))
+    if checkpoint_every is not None and checkpoint_every <= 0:
+        raise ValueError('checkpoint_every_ns 必须 > 0')
+    if checkpoint_every is not None and not checkpoint_out:
+        raise ValueError('checkpoint_every_ns 需要同时给 checkpoint_out（周期文件以它为基名）')
+    next_ckpt = checkpoint_every if checkpoint_out else None
+    periodic = []
+    last_t = 0.0
+    stopped = False
+    frames = n_t
     n_internal = 0
-    n_segment_builds = 0
-    current_seg_key = None
-    with _blas_thread_limit():
-        for k in range(1, n_t):
-            # 子步数先求出来：帧内也报进度，避免 npts 小时整条只有几个点。
-            bounds = list(time_steps(t[k - 1], t[k], segments, max_step_ns))
-            for sub, (a, b) in enumerate(bounds):
-                check_cancel(progress_arr)
-                if progress_arr is not None:
-                    from src.core.progress import set_progress
-                    set_progress(progress_arr, 1,
-                                 ((k - 1) + (sub + 1) / max(1, len(bounds)))
-                                 / max(1, n_t - 1), '传播')
-                if segments:
-                    mid = 0.5 * (float(a) + float(b))
-                    key = max([float(s['t0']) for s in segments
-                               if float(s['t0']) <= mid],
-                              default=min(float(s['t0']) for s in segments))
-                    if key != current_seg_key:
-                        Om_k, de_k = segment_drive(mid, segments, n, interp=drive_interp)
-                        _, on_k, cp_k, _ = terms_from_calib(
-                            selected, Om_k, de_k, gamma, order=order)
-                        W = build_mpo(on_k, cp_k, n)
-                        LP, RP = init_env(mps, W)
-                        current_seg_key = key
-                        n_segment_builds += 1
-                sweep(mps, W, LP, RP, float(b - a), chi_max, truncerr,
-                      krylov_dim, krylov_tol, method='auto')
-                n_internal += 1
-                check_cancel(progress_arr)
-                if log is not None:
-                    log('[tdvp-dense] t=%.6g chi=%d' % (b, max(len(s) for s in mps.S)))
-            _record(k)
+    n_segment_local_steps = 0
+    chi_series = []
+    t_start = time.perf_counter()
+
+    def _periodic(t_ns):
+        from .state import save_periodic_checkpoint
+        meta = save_periodic_checkpoint(make_dense_state(mps, order),
+                                        checkpoint_out, t_ns)
+        periodic.append(meta['file'])
+        return meta
+
+    check_cancel(progress_arr, cancel)
+    _record(0)
+    chi_series.append(int(max(len(s) for s in mps.S)))
+    try:
+        with _blas_thread_limit():
+            for k in range(1, n_t):
+                # 子步数先求出来：帧内也报进度，避免 npts 小时整条只有几个点。
+                bounds = list(time_steps(t[k - 1], t[k], segments, max_step_ns))
+                for sub, (a, b) in enumerate(bounds):
+                    check_cancel(progress_arr, cancel)
+                    if progress_arr is not None:
+                        from src.core.progress import set_progress
+                        set_progress(progress_arr, 1,
+                                     ((k - 1) + (sub + 1) / max(1, len(bounds)))
+                                     / max(1, n_t - 1), '传播')
+                    local = _local_at(0.5 * (float(a) + float(b))) if use_segments else None
+                    if local is not None:
+                        n_segment_local_steps += 1
+                    sweep(mps, W, LP, RP, float(b - a), chi_max, truncerr,
+                          krylov_dim, krylov_tol, method='auto',
+                          local=local, cancel=cancel)
+                    n_internal += 1
+                    last_t = float(b)
+                    chi = int(max(len(s) for s in mps.S))
+                    chi_series.append(chi)
+                    guard_local_norms(expectation_pops(mps, I2),
+                                      backend='tdvp-dense', t_ns=last_t,
+                                      chi=chi, tol=1e-8)
+                    if next_ckpt is not None and last_t >= next_ckpt - 1e-12:
+                        _periodic(last_t)
+                        next_ckpt = last_t + checkpoint_every
+                    check_cancel(progress_arr, cancel)
+                    if log is not None:
+                        log('[tdvp-dense] t=%.6g chi=%d' % (b, chi))
+                    if probe_steps and n_internal >= probe_steps:
+                        stopped = True
+                        break
+                if stopped:
+                    frames = k
+                    break
+                _record(k)
+    except RunCancelled:
+        if checkpoint_out and n_internal:
+            _periodic(last_t)
+        raise
+    if stopped:
+        t = t[:frames]
+        pops = pops[:frames]
+        ent = ent[:frames]
+        if obs_series is not None:
+            obs_series = {key: value[:frames] for key, value in obs_series.items()}
+        if pauli_series is not None:
+            pauli_series = pauli_series[:frames]
     if progress_arr is not None:
         from src.core.progress import set_progress
         set_progress(progress_arr, 2, 1.0)
 
     states = [{'label': 'atom%d@%s' % (a['id'], tuple(a.get('pos', ()))),
                'atom_id': a['id']} for a in calib['atoms']]
+    elapsed = time.perf_counter() - t_start
     err = dict(backend='tdvp-dense', algorithm='two-site-dense', n_atoms=n,
-               n_t=n_t, chi_max=int(chi_max), truncerr=float(truncerr),
+               n_t=len(t), chi_max=int(chi_max), truncerr=float(truncerr),
                max_chi=int(max(len(s) for s in mps.S)),
+               chi_actual_max=int(max(chi_series) if chi_series else 0),
+               chi_series=chi_series,
                max_step_ns=max_step_ns, n_internal_steps=n_internal,
+               internal_steps=n_internal,
+               seconds_per_step=(elapsed / n_internal if n_internal else None),
+               seconds_total=elapsed,
                mps_order=order, norm_end=float(mps.norm),
                local_expm='taylor/lanczos auto',
                psi0_conversion=psi0_conversion,
                blas_threads=(int(os.environ['EL_TDVP_BLAS_THREADS'])
-                             if os.environ.get('EL_TDVP_BLAS_THREADS') else None))
-    if segments:
+                             if os.environ.get('EL_TDVP_BLAS_THREADS') else None),
+               **({'partial': True, 'probe': dict(
+                   requested=probe_steps, done_steps=n_internal,
+                   t_reached=last_t, chi_series=chi_series,
+                   seconds_per_step=(elapsed / n_internal if n_internal else None))}
+                  if stopped else {}))
+    if use_segments:
         err['n_segments'] = len(segments)
-        err['segment_model_builds'] = n_segment_builds
+        err['segment_model_builds'] = 0          # 两体 MPO 固定，单体每步现加
+        err['segment_local_steps'] = n_segment_local_steps
         err['drive_interp'] = drive_interp
+    if periodic:
+        err['checkpoint_periodic'] = list(periodic)
     if pauli_specs_mps:
         err['pauli_count'] = len(pauli_specs_mps)
     obs = None
@@ -831,10 +876,13 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
         obs['pauli_string_labels'] = pauli_labels
     loss = 1.0 - float(mps.norm) if mps.norm is not None else None
     state_obj = (make_dense_state(mps, order)
-                 if (return_state or checkpoint_out) else None)
-    if checkpoint_out:
+                 if (return_state or (checkpoint_out and not stopped)) else None)
+    if checkpoint_out and not stopped:
         from .state import save_state_checkpoint
         err['checkpoint'] = save_state_checkpoint(state_obj, checkpoint_out)
+    elif checkpoint_out and stopped:
+        err['checkpoint_note'] = ('probe_steps 提前结束：不写最终 checkpoint_out，'
+                                  '只保留周期 checkpoint')
     return dict(t=t, pops=pops, pops_atom=pops, states=states,
                 method='manybody', backend='tdvp-dense',
                 S=ent if want_entropy else None, corr=None, loss=loss,

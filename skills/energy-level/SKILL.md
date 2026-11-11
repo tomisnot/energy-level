@@ -162,10 +162,13 @@ run_sim()
 - `manybody.drive_segments`：`[{t0,Om:[N],delta:[N],phase:[N]}]`；长度必须=N。
 - `manybody.drive_interp`：`left`（默认，左端点阶梯，逐位兼容）/ `midpoint`（段条目视为线性 ramp 控制点，取段中点值；仅 ED/CPU MPS/tdvp-dense，ramp 二阶）。
 - `manybody.loops` / `manybody.link_pairs`：环路/有向边；闭环边自动并入 `link_pairs`。
-- GPU `manybody.dtype="float32"` = complex64，短程实测约 2×；它是近似开关，长时窗需 float64 对拍。
+- GPU `manybody.dtype` **缺省 float32**（complex64，4050 上约快 50–100×）；它是近似开关，
+  长时窗/严格结果显式设 `float64`。平衡态 GPU 未显式设 dtype 时仍按 float64 起步。
   24 点长程 `swap-tebd` 仍是 O(pair×distance) SVD，不建议当扫描工具。
 - `manybody.pauli_strings`：见 §9。
-- `manybody.chi_max/truncerr/max_sweeps/mps_order/mps_dtype/mps_diagnostics/return_state/memory_budget_mb/dtype/device`：MPS/资源选项。
+- `manybody.chi_max/truncerr/max_sweeps/mps_order/mps_dtype/mps_diagnostics/return_state/memory_budget_mb/dtype/device/krylov_dim`：MPS/资源选项。
+- `manybody.probe_steps`：只跑前 N 个内部步，回 `error_report.probe`（真实 χ 序列与每步耗时）——
+  长跑前先量成本；摘要带 `partial=true`。`manybody.checkpoint_every_ns`：周期落盘（配 `checkpoint_out`）。
 
 ## 7. 多体平衡态与谱
 
@@ -190,6 +193,8 @@ run_sim()
 - 低激发态：`manybody.n_excited=n`（0–16）只在 `want="gs"` + `eq_backend="dmrg"` 下有效，
   返回 `evals`（含基态，升序）与 `gaps`（相对 E0，非负），`gap=gaps[0]`。逐级正交化在稠密低能谱
   上会漏态：`error_report.warnings` 会指名，`excited_converged` 为 False 的能级别当收敛值。
+- χ 收敛对照：`manybody.chi_sweep=[128,256]`（需 `n_excited>0`）→ 结果 `chi_sweep` 列表 +
+  `gaps_rel_diff`；相邻 χ 的 gaps 相对差 >10% 会写 warning。能隙的可信度不必再人肉两步跑。
 - DMRG 扫描：`return_state=True` 取 `state.kind="mps"`，下一点作为
   `manybody.psi0={kind:"mps",...}` 传入；order/charge 由 state 携带，不要手改。
 - iDMRG：`eq_backend="idmrg"` + `manybody.idmrg={cell,terms}`（不能同时给 `manybody.calib`）。
@@ -275,7 +280,8 @@ cancel_job(job_id)              // 协作式；以 read_job 终态为准
 - `run_sim` 回执 `artifact_id`/`monitor_id`；artifact 在
   `http://127.0.0.1:<.run-monitor-port>/api/runs/<id>/artifact`（pickle 的 `(meta,res)`）。
 - 运行卡片是只读投影，不能创建/重跑/删除运行；页面端口是 `.run-monitor-port`，不是 `.monitor-port`。
-- 取消后 `read_job` 的终态与部分结果以回执为准；不要假设 `cancel` 立即停。
+- 取消是协作式的：引擎在每个**两站点步**检查（N=42/χ=256 约秒级），取消时尽力落一次
+  checkpoint；`read_job` 回 `cancel_requested`，终态与部分结果以回执为准，不要假设立即停。
 
 ## 12. 单位与身份键
 

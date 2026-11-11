@@ -72,14 +72,16 @@ def main():
         checks.append(('order 不匹配被拒', False))
     except ValueError as exc:
         checks.append(('order 不匹配被拒（不重排）', 'order' in str(exc)))
+    # v4 B3：配置是持久的，残留 psi0 不该让下一跑直接失败；checkpoint 优先并告警。
     try:
-        runspec_mb.build_run_manybody(None, _params(
+        run_b3 = runspec_mb.build_run_manybody(None, _params(
             n, **{'manybody.solver': 'tdvp-dense', 'dynamic.t_max': 0.1,
                   'manybody.psi0': 'grgrgg',
                   'manybody.psi0_checkpoint': 'dense_a.h5'}))
-        checks.append(('psi0 与 checkpoint 互斥', False))
+        checks.append(('残留 psi0 不阻塞（checkpoint 优先 + warning）',
+                       any('残留的 psi0' in w for w in run_b3.get('warnings', []))))
     except ConfigConflict:
-        checks.append(('psi0 与 checkpoint 互斥', True))
+        checks.append(('残留 psi0 不阻塞（checkpoint 优先 + warning）', False))
     try:
         runspec_mb.build_run_manybody(None, _params(
             n, **{'manybody.solver': 'tdvp', 'dynamic.t_max': 0.1,

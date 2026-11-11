@@ -9,9 +9,16 @@ import numpy as np
 import torch
 
 from .tdvp_dense import build_mpo, expectation_pops as _np_pops
+from .local_expm import TAYLOR_MAX_ORDER
+
+from .runtime import check_cancel as _check_cancel
 
 _FORMS = {'A': (1.0, 0.0), 'B': (0.0, 1.0), 'Th': (1.0, 1.0),
           'G': (0.0, 0.0), 'C': (0.5, 0.5)}
+
+
+def _check(cancel):
+    _check_cancel(cancel=cancel)
 
 
 class TorchMPS:
@@ -117,12 +124,16 @@ def _two_site_ops_blas(L, W_i, W_next, R):
     return LW2, RW2, (chiL, d, chiR, Dm)
 
 
-def _matvec_two_blas(ops, theta):
+def _matvec_two_blas(ops, theta, local=None):
     LW2, RW2, (chiL, d, chiR, Dm) = ops
     tmp1 = LW2 @ theta.reshape(chiL * d, d * chiR)
     tmp = tmp1.reshape(chiL, d, Dm, d, chiR)
     out = tmp.reshape(chiL * d, Dm * d * chiR) @ RW2
-    return out.reshape(chiL, d, chiR, d).permute(0, 1, 3, 2)
+    out = out.reshape(chiL, d, chiR, d).permute(0, 1, 3, 2)
+    if local is not None:
+        add = torch.einsum('ljr,ij->lir', theta.reshape(chiL, d * d, chiR), local)
+        out = out + add.reshape(chiL, d, d, chiR)
+    return out
 
 
 def _one_site_ops_blas(L, W, R):
@@ -137,43 +148,88 @@ def _one_site_ops_blas(L, W, R):
     return LW2, R2, (chiL, d, chiR, Dm)
 
 
-def _matvec_one_blas(ops, theta):
+def _matvec_one_blas(ops, theta, local=None):
     LW2, R2, (chiL, d, chiR, Dm) = ops
     tmp1 = LW2 @ theta.reshape(chiL * d, chiR)
     tmp = tmp1.reshape(chiL * d, Dm * chiR)
-    out = tmp @ R2
-    return out.reshape(chiL, d, chiR)
+    out = (tmp @ R2).reshape(chiL, d, chiR)
+    if local is not None:
+        out = out + torch.einsum('ljr,ij->lir', theta, local)
+    return out
 
 
-def _taylor_order(alpha, hnorm, tol, max_order):
-    x = abs(alpha) * hnorm * 1.25
-    k = 1
-    fact = 1.0
-    while k < max_order:
-        fact *= (k + 1)
-        if x ** (k + 1) / fact < tol:
-            return k
-        k += 1
-    return max_order
+def taylor_expm(matvec, theta, alpha, tol=1e-6, max_order=TAYLOR_MAX_ORDER):
+    """exp(alpha*H) theta by Taylor; returns (out|None, order) like the numpy one.
 
-
-def taylor_expm(matvec, theta, alpha, tol=1e-6, max_order=12):
+    The old version predicted an order and returned the truncated sum
+    unconditionally; at |alpha|*||H|| ~ 10 the tail is ~1e4 and the state
+    silently exploded (norm ratio 263x measured).  Convergence is now checked
+    on the last term, and the caller must fall back to Lanczos otherwise.
+    """
     norm0 = torch.linalg.vector_norm(theta).item()
     if norm0 == 0.0:
-        return theta
-    w = matvec(theta)
-    hnorm = torch.linalg.vector_norm(w).item() / norm0
-    order = _taylor_order(alpha, hnorm, tol, max_order)
-    # 每阶都原地累加：`out+term` 和 `matvec()*c` 各会多分配一块 θ 大小的张量，
-    # 长任务里这些临时块正是"显存看着一直涨"（碎片）的来源。matvec 只读输入，
-    # 因此可以复用同一个 term 变量并原地缩放/累加。
+        return theta.clone(), 0
     out = theta.clone()
-    term = theta
-    for k in range(1, order + 1):
+    term = theta.clone()
+    for k in range(1, int(max_order) + 1):
         term = matvec(term)
-        term.mul_(alpha / k)
-        out.add_(term)
-    return out
+        term = term * (alpha / k)
+        out = out + term
+        if torch.linalg.vector_norm(term).item() <= tol * norm0:
+            return out, k
+    return None, int(max_order)
+
+
+def lanczos_expm(matvec, theta, alpha, krylov_dim=20, tol=1e-10):
+    """exp(alpha*H) theta for Hermitian H, full reorthogonalisation (torch)."""
+    norm0 = torch.linalg.vector_norm(theta).item()
+    if norm0 == 0.0:
+        return theta.clone()
+    v = theta.reshape(-1) / norm0
+    V = [v]
+    alphas = []
+    betas = []
+    for _ in range(int(krylov_dim)):
+        w = matvec(V[-1].reshape(theta.shape)).reshape(-1)
+        a = torch.real(torch.vdot(V[-1], w)).item()
+        w = w - a * V[-1]
+        if betas:
+            w = w - betas[-1] * V[-2]
+        for u in V:
+            w = w - torch.vdot(u, w) * u
+        b = torch.linalg.vector_norm(w).item()
+        alphas.append(a)
+        if b < tol:
+            break
+        betas.append(b)
+        V.append(w / b)
+    m = len(alphas)
+    if m == 0:
+        return theta.clone()
+    T = torch.diag(torch.tensor(alphas, dtype=torch.float64))
+    if m > 1:
+        off = torch.tensor(betas[:m - 1], dtype=torch.float64)
+        T = T + torch.diag(off, 1) + torch.diag(off, -1)
+    evals, evecs = torch.linalg.eigh(T.cpu())
+    cdt = torch.complex64 if theta.dtype == torch.complex64 else torch.complex128
+    coeff = (evecs.to(torch.complex128)
+             @ (torch.exp(alpha * evals.to(torch.complex128))
+                * evecs[0, :].to(torch.complex128))).to(cdt).to(theta.device)
+    out = torch.zeros_like(V[0])
+    for j in range(m):
+        out = out + coeff[j] * V[j]
+    return (out * norm0).reshape(theta.shape).to(theta.dtype)
+
+
+def local_expm(matvec, theta, alpha, krylov_dim=20, tol=1e-6,
+               method='auto', taylor_max_order=TAYLOR_MAX_ORDER):
+    if method in ('taylor', 'auto'):
+        out, order = taylor_expm(matvec, theta, alpha, tol, taylor_max_order)
+        if out is not None:
+            return out
+        if method == 'taylor':
+            raise RuntimeError('Taylor series did not converge; increase max_order')
+    return lanczos_expm(matvec, theta, alpha, krylov_dim, tol)
 
 
 def _svd_guarded(mat, chi_max, truncerr, res_tol=1e-9, cond_max=1e8):
@@ -196,12 +252,13 @@ def _svd_guarded(mat, chi_max, truncerr, res_tol=1e-9, cond_max=1e8):
 
 
 def two_site_step(mps, i, W, LP, RP, alpha, chi_max=200, truncerr=1e-10,
-                  taylor_tol=1e-6, taylor_order=12, svd_device='cuda',
-                  svd_driver=None, svd_method='svd', guard_stats=None):
+                  taylor_tol=1e-6, taylor_order=TAYLOR_MAX_ORDER, svd_device='cuda',
+                  svd_driver=None, svd_method='svd', guard_stats=None,
+                  krylov_dim=20, local=None):
     theta = mps.get_theta(i, 2)
     ops = _two_site_ops_blas(LP[i], W[i], W[i + 1], RP[i + 2])
-    theta = taylor_expm(lambda th: _matvec_two_blas(ops, th), theta, alpha,
-                        taylor_tol, taylor_order)
+    theta = local_expm(lambda th: _matvec_two_blas(ops, th, local), theta, alpha,
+                       krylov_dim, taylor_tol, 'auto', taylor_order)
     chiL, d, d2, chiR = theta.shape
     mat = theta.reshape(chiL * d, d2 * chiR)
     if svd_method == 'guarded':
@@ -247,35 +304,48 @@ def two_site_step(mps, i, W, LP, RP, alpha, chi_max=200, truncerr=1e-10,
     return keep
 
 
-def one_site_step(mps, j, W, LP, RP, alpha, taylor_tol=1e-6, taylor_order=12):
+def one_site_step(mps, j, W, LP, RP, alpha, taylor_tol=1e-6,
+                  taylor_order=TAYLOR_MAX_ORDER, krylov_dim=20, local=None):
     theta = mps.get_theta(j, 1)
     ops = _one_site_ops_blas(LP[j], W[j], RP[j + 1])
-    theta = taylor_expm(lambda th: _matvec_one_blas(ops, th), theta, alpha,
-                        taylor_tol, taylor_order)
+    theta = local_expm(lambda th: _matvec_one_blas(ops, th, local), theta, alpha,
+                       krylov_dim, taylor_tol, 'auto', taylor_order)
     mps.set_B(j, theta, (1.0, 1.0))
 
 
+def _two_site_local(hi, hj):
+    eye = torch.eye(2, dtype=hi.dtype, device=hi.device)
+    return torch.kron(hi, eye) + torch.kron(eye, hj)
+
+
 def sweep(mps, W, LP, RP, dt_ns, chi_max=200, truncerr=1e-10,
-          taylor_tol=1e-6, taylor_order=12, svd_device='cuda',
-          svd_driver=None, svd_method='svd', guard_stats=None):
+          taylor_tol=1e-6, taylor_order=TAYLOR_MAX_ORDER, svd_device='cuda',
+          svd_driver=None, svd_method='svd', guard_stats=None, krylov_dim=20,
+          local=None, cancel=None):
     n = len(mps.B)
     dt = float(dt_ns) * (2.0 * math.pi * 1e-3)
     for i in range(0, n - 2):
+        _check(cancel)
+        h2 = _two_site_local(local[i], local[i + 1]) if local is not None else None
         two_site_step(mps, i, W, LP, RP, -0.5j * dt, chi_max, truncerr,
                       taylor_tol, taylor_order, svd_device, svd_driver,
-                      svd_method, guard_stats)
+                      svd_method, guard_stats, krylov_dim, h2)
         LP[i + 1] = update_LP(LP[i], mps.B[i], W[i])
         one_site_step(mps, i + 1, W, LP, RP, +0.5j * dt,
-                      taylor_tol, taylor_order)
+                      taylor_tol, taylor_order, krylov_dim,
+                      None if local is None else local[i + 1])
     for i in range(n - 2, -1, -1):
+        _check(cancel)
         alpha = -1.0j * dt if i == n - 2 else -0.5j * dt
+        h2 = _two_site_local(local[i], local[i + 1]) if local is not None else None
         two_site_step(mps, i, W, LP, RP, alpha, chi_max, truncerr,
                       taylor_tol, taylor_order, svd_device, svd_driver,
-                      svd_method, guard_stats)
+                      svd_method, guard_stats, krylov_dim, h2)
         if i > 0:
             RP[i + 1] = update_RP(RP[i + 2], mps.B[i + 1], W[i + 1])
             one_site_step(mps, i, W, LP, RP, +0.5j * dt,
-                          taylor_tol, taylor_order)
+                          taylor_tol, taylor_order, krylov_dim,
+                          None if local is None else local[i])
 
 
 def expectation_pops(mps, op=None, device='cpu'):

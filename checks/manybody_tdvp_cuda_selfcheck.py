@@ -62,6 +62,22 @@ def main():
             ('schema','pops_atom' in out['data_schema']['quantities']),
             ('SVD report',out['error_report']['svd_device']=='cpu'),
             ('complex64',out['error_report']['dtype']=='complex64')],detail=f'dp={err}, dPauli={perr}')
+        # Static diagonal field must not collapse the state (v4 B1): same N24
+        # calib, delta staggered, compare against the CPU dense backend.
+        cal_static=json.loads((ROOT/'checks/fixtures/kagome_n24.json').read_text(encoding='utf-8'))
+        for i,atom in enumerate(cal_static['atoms']):
+            atom['delta_mhz']=-5.281 if i%2 else 5.281
+        ps=dict(p,**{'manybody.calib':cal_static,'manybody.dtype':'float32'})
+        sr=protocol.build_run(None,ps)
+        so_cuda=protocol.evolve_run(sr)
+        so_dense=evolve_tdvp_dense(sr['calib'],psi0=sr['psi0'],t_grid=sr['t'],
+                                   Om=sr['Om'],delta=sr['delta'],chi_max=16,max_step_ns=1.,
+                                   mps_order=p['manybody.mps_order'],want_observables=False)
+        dp=float(np.max(np.abs(so_cuda['pops_atom']-so_dense['pops_atom'])))
+        C.group('N24 static diagonal field (B1 regression)',[
+            ('pops vs CPU dense, c64 budget 2e-5',dp<2e-5),
+            ('total excitation conserved',abs(float(so_cuda['pops_atom'][-1].sum())-12.)<1e-3),
+            ('local norm holds',so_cuda['error_report']['max_local_norm_deviation']<1e-3)],detail=f'dp={dp}')
         from tenpy.tools import hdf5_io
         with tempfile.TemporaryDirectory() as folder:
             path=Path(folder)/'state.h5'
@@ -84,7 +100,8 @@ def main():
                              mps_order=p['manybody.mps_order'],want_observables=False)
         se=float(np.max(np.abs(so['pops_atom']-rf['pops_atom'])))
         C.group('N24 complex128, midpoint, phase/Omega-only drive changes',[
-            ('two changed fields',so['error_report']['segment_model_builds']==2),
+            ('no MPO rebuild on drive changes',so['error_report']['segment_model_builds']==0),
+            ('onsite applied per step',so['error_report']['segment_local_steps']>0),
             ('dtype',so['error_report']['dtype']=='complex128'),('CPU cross-check, global budget 1e-6',se<1e-6)],detail=f'dp={se}')
         # Independent N24 onsite-only oracle, including the physical phase convention.
         from scipy.linalg import expm

@@ -104,7 +104,9 @@ def main():
         seg_cross, seg_detail = True, 'TeNPy unavailable: %s' % exc
     C.group('drive_segments',
             [('n_segments 记录', out_seg['error_report'].get('n_segments') == 2),
-             ('两次模型重建', out_seg['error_report'].get('segment_model_builds') == 2),
+             ('单体项每步现加（不重建 MPO）',
+              out_seg['error_report'].get('segment_model_builds') == 0
+              and out_seg['error_report'].get('segment_local_steps', 0) > 0),
              ('布居 vs tdvp', seg_cross)],
             detail=seg_detail)
 

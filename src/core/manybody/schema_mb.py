@@ -231,8 +231,10 @@ CONFIG_SCHEMA_MB = {
         type='float', default=None, lo=1,
         desc='ED/GPU 工作区或 PEPS 中间张量内存预算（MiB，保守估计）'),
     'manybody.dtype': dict(
-        type='str', enum=['float32', 'float64'], default='float64',
-        desc='GPU 多体计算精度；tdvp-cuda 对应 complex64/complex128，float32+CPU SVD 为已测混合方案'),
+        type='str', enum=['float32', 'float64'], default='float32',
+        desc='GPU 多体计算精度；tdvp-cuda 对应 complex64/complex128。'
+             '默认 float32（complex64）是**近似开关**：RTX 4050 上快 50–100×，'
+             '但舍入更粗；需要严格结果时显式设 float64（平衡态 GPU 默认仍按 float64）。'),
     'manybody.device': dict(
         type='str', default='cuda',
         desc='GPU 多体后端设备（如 cuda、cuda:0）；CPU 后端忽略'),
@@ -241,10 +243,23 @@ CONFIG_SCHEMA_MB = {
         desc='tdvp-cuda 的 SVD 设备；默认 CPU，传播和环境收缩仍在 GPU'),
     'manybody.tdvp_taylor_tol': dict(
         type='float', default=None, lo=1e-14, hi=1e-2,
-        desc='tdvp-cuda 局域 Taylor 阶数估计容差；None 按精度选择 c64=2e-7 / c128=1e-10，需独立步长收敛检查'),
+        desc='局域传播子容差（Taylor 最后一项 / Lanczos 收敛）；None 按精度选择 c64=2e-7 / c128=1e-10。'
+             'Taylor 在最大阶数内不收敛时自动回退 Lanczos——不收敛的截断和**不会**被当作结果'),
     'manybody.tdvp_taylor_order': dict(
         type='int', default=24, lo=1, hi=100,
-        desc='tdvp-cuda 局域 Taylor 最高阶数'),
+        desc='局域 Taylor 最高阶数；超过即回退 Lanczos（不再用预估阶数）'),
+    'manybody.checkpoint_every_ns': dict(
+        type='float', default=None, lo=1e-6,
+        desc='周期性落盘间隔（ns）：与 manybody.checkpoint_out 同目录，文件名带时间点，'
+             '只保留最近 2 份；取消/异常时也会落一次。当前支持 tdvp-dense / tdvp-cuda。'),
+    'manybody.probe_steps': dict(
+        type='int', default=0, lo=0, hi=1000000,
+        desc='探测模式：只跑前 N 个内部步就返回（数组按已完成帧截断，error_report.probe '
+             '给真实 chi_series / seconds_per_step）。0=跑全程。用于先量成本再决定是否长跑。'),
+    'manybody.chi_sweep': dict(
+        type='list', default=None,
+        desc='want="gs"+eq_backend="dmrg"+n_excited>0 时的 χ 收敛对照：如 [128,256]。'
+             '逐个 χ 重跑并给 gaps 相对差；超过 10% 写 warning。不是新求解器，只是同一求解器跑两遍。'),
     'manybody.svd_driver': dict(
         type='str', enum=['auto', 'gesvdj', 'gesvd'], default='auto',
         desc='GPU MPS SVD 驱动；auto 使用 PyTorch 默认稳定路径，gesvdj 可尝试加速'),

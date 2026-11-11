@@ -68,6 +68,11 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
                 'kind=mps 的原生态），或改用含时路径' % key,
                 keys=(key,))
     n_excited = int(_mb.mb_get(p, 'manybody.n_excited') or 0)
+    chi_sweep = p.get('manybody.chi_sweep')
+    if chi_sweep and not (want == 'gs' and backend == 'dmrg' and n_excited > 0):
+        raise ConfigConflict(
+            'manybody.chi_sweep 只用于 want="gs" + eq_backend="dmrg" + n_excited>0',
+            keys=('manybody.chi_sweep', 'manybody.n_excited', 'manybody.eq_backend'))
     if n_excited:
         if want != 'gs':
             raise ConfigConflict(
@@ -194,7 +199,8 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
         'dmrg': dict(chi_max=int(_mb.mb_get(p, 'manybody.chi_max')),
                      truncerr=float(_mb.mb_get(p, 'manybody.truncerr')),
                      max_sweeps=int(_mb.mb_get(p, 'manybody.max_sweeps')),
-                     n_excited=n_excited),
+                     n_excited=n_excited,
+                     chi_sweep=([int(x) for x in chi_sweep] if chi_sweep else None)),
         'states': states, 'labels': [s['label'] for s in states],
         'warnings': warnings, 'ed_max_dim': ed_max_dim, 'dmrg_ok': dmrg_ok,
     }
@@ -259,6 +265,7 @@ def run_equilibrium(spec, log=None, progress_arr=None):
         qmc_measure_every=int((spec.get('qmc') or {}).get('measure_every', 5)),
         qmc_M=(spec.get('qmc') or {}).get('M'),
         n_excited=int(dm.get('n_excited') or 0),
+        chi_sweep=dm.get('chi_sweep'),
         memory_budget_mb=spec.get('memory_budget_mb'), dtype=spec.get('dtype', 'float64'),
         return_state=bool(spec.get('return_state', False)),
         mps_dtype=spec.get('mps_dtype','auto'),mps_diagnostics=spec.get('mps_diagnostics'),
