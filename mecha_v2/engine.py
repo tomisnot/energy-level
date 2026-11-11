@@ -149,6 +149,13 @@ class ElEngine:
             stop.set()
             watcher.join(timeout=1.0)
             context.report_progress(1.0, "evolve done")
+            # 取消/异常也必须回收显存缓存：后端里的 release 只写在"正常返回前"，
+            # 用户一取消（check_cancel 抛错）那几行就执行不到。
+            try:
+                from src.core.manybody.gpu_memory import release_all_if_cuda
+                release_all_if_cuda()
+            except Exception:                                  # noqa: BLE001
+                pass
 
     @staticmethod
     def _truncation_guard_error(exc):

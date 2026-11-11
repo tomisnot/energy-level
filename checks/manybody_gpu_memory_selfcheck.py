@@ -135,4 +135,35 @@ C.group('真机：跨运行不累积', [
      isinstance(first.get('gpu_cache_releases'), int)
      and isinstance(second.get('gpu_cache_releases'), int)),
 ])
+
+# ---- 取消/异常路径：引擎层 finally 必须兜底释放 -------------------------
+from src.core.manybody.gpu_memory import release_all_if_cuda
+
+n = 6
+_calib = dict(atoms=[dict(id=i, pos=[float(i), 0., 0.]) for i in range(n)],
+              pairs=[dict(i=i, j=i + 1, J=.4, V=0., A=0.) for i in range(n - 1)],
+              terms=['I2'])
+prog = [0.0, 1, "", ""]          # 一开跑就置取消位
+try:
+    evolve_tdvp_cuda(_calib, psi0='g' * n, t_grid=np.linspace(0, 40., 11),
+                     Om=np.full(n, .8), delta=np.linspace(-1, 1, n), chi_max=32,
+                     truncerr=1e-10, max_step_ns=.5, dtype='float32',
+                     svd_device='cuda', want_observables=True,
+                     want_entropy=True, progress_arr=prog)
+    cancelled = False
+except RuntimeError:
+    cancelled = True
+leaked = gpu_memory(torch)['reserved_mb']
+released = release_all_if_cuda()
+after = gpu_memory(torch)['reserved_mb']
+C.group('取消路径可回收（引擎 finally 调的就是它）', [
+    ('取消真的抛了 RuntimeError', cancelled),
+    ('release_all_if_cuda 报告已释放', released is True),
+    ('reserved 不升', after <= leaked + 0.5),
+])
+
+# 无 CUDA/无 torch 时必须是静默 no-op（先钉住语义，防止以后拿它抛错）
+C.check('release_all_if_cuda 幂等（连调两次不抛）',
+        release_all_if_cuda() is True and release_all_if_cuda() is True)
+
 sys.exit(0 if C.summary() else 1)

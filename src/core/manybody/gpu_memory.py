@@ -71,6 +71,28 @@ def release_all(torch, device=None):
     except Exception:                                     # noqa: BLE001
         return False
 
+def release_all_if_cuda():
+    """**不需要调用方传 ``torch``** 的兜底释放：取消/异常路径专用。
+
+    为什么要有它：后端里的 ``release_all`` 都写在"正常返回前"，一旦用户取消
+    （``check_cancel`` 抛 ``RuntimeError``）或中途异常，那几行根本执行不到，
+    分配器缓存的成百 MB 就留在显存里（实测 χ=256 的取消会留下数百 MB）。
+    引擎层在 ``finally`` 里调本函数，正常/取消/异常三条路径就都收敛。
+
+    没有 CUDA（或没装 torch）时是**静默 no-op**：这条路径不该再抛错。
+    """
+    try:
+        import torch
+    except Exception:                                     # noqa: BLE001
+        return False
+    try:
+        if not torch.cuda.is_available():
+            return False
+    except Exception:                                     # noqa: BLE001
+        return False
+    return release_all(torch)
+
 
 __all__ = ['gpu_memory', 'reset_peak', 'release_if_fragmented', 'release_all',
-           'DEFAULT_RELEASE_SLACK_MB', 'DEFAULT_RELEASE_RESERVED_FRACTION']
+           'release_all_if_cuda', 'DEFAULT_RELEASE_SLACK_MB',
+           'DEFAULT_RELEASE_RESERVED_FRACTION']
