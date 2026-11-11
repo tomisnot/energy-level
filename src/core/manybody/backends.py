@@ -35,6 +35,9 @@ class TimeBackend:
     pauli: str = ''
     native_state: str = ''
     algorithm: str = ''
+    #: psi0 表达力：'sup' 乘积分量直和 / 全空间态矢（显式声明，不靠引擎里试）。
+    sup_state: bool = False
+    vector_state: bool = False
 
 
 STEP = (('max_step_ns', 'max_step_ns'),)
@@ -48,10 +51,12 @@ GPU_MPS = TRUNCATION + STEP + (('dtype', 'dtype'), ('device', 'device'),
 TIME_BACKENDS = {
     'ed': TimeBackend('engine_ed', 'evolve_manybody',
                       options=(('memory_budget_mb', 'memory_budget_mb'),), segments=True,
-                      projected=True, gamma=True, return_state=True, pauli='full'),
+                      projected=True, gamma=True, return_state=True, pauli='full',
+                      sup_state=True, vector_state=True),
     'tebd': TimeBackend('engine_mps', 'evolve_mps', options=CPU_MPS,
                         segments=True, return_state=True, charge=True,
-                        pauli='mps', native_state='tenpy', order=True),
+                        pauli='mps', native_state='tenpy', order=True,
+                        sup_state=True, vector_state=True),
     'tebd-gpu': TimeBackend('engine_mps_gpu', 'evolve_mps_gpu',
                             aliases=('mps-gpu', 'cuda-tebd', 'tebd-cuda'), options=GPU_MPS,
                             segments=True, return_state=True, pauli='torch',
@@ -69,7 +74,8 @@ TIME_BACKENDS = {
                               segments=True, projected=False, gamma=False,
                               return_state=True, charge=False, pauli='mps',
                               native_state='tdvp-dense', order=True,
-                              algorithm='tdvp-dense'),
+                              algorithm='tdvp-dense', sup_state=True,
+                              vector_state=True),
     'tdvp-cuda': TimeBackend('tdvp_cuda', 'evolve_tdvp_cuda',
                              options=TRUNCATION + STEP + (
                                  ('dtype','dtype'), ('device','device'),
@@ -77,22 +83,26 @@ TIME_BACKENDS = {
                                  ('tdvp_taylor_tol','taylor_tol'), ('tdvp_taylor_order','taylor_order'),
                                  ('mps_order','mps_order')),
                              segments=True, return_state=True, pauli='mps',
-                             native_state='tdvp-dense', order=True, algorithm='tdvp-cuda'),
+                             native_state='tdvp-dense', order=True, algorithm='tdvp-cuda',
+                             sup_state=True, vector_state=True),
     'tdvp': TimeBackend('engine_mps', 'evolve_mps', aliases=('mps', 'mps_mpo'),
                         options=CPU_MPS, segments=True, return_state=True,
-                        charge=True, pauli='mps', native_state='tenpy', order=True),
+                        charge=True, pauli='mps', native_state='tenpy', order=True,
+                        sup_state=True, vector_state=True),
     'tdvp-single': TimeBackend('engine_mps', 'evolve_mps',
                                aliases=('tdvp-1site', 'tdvp1', 'single-site-tdvp'),
                                options=CPU_MPS, segments=True, return_state=True,
                                charge=True, pauli='mps',
-                               native_state='tenpy', order=True),
+                               native_state='tenpy', order=True,
+                               sup_state=True, vector_state=True),
     'tdvp-adaptive': TimeBackend('engine_mps', 'evolve_mps',
                                  aliases=('tdvp-hybrid', 'adaptive-tdvp'),
                                  options=CPU_MPS + (
                                      ('tdvp_adaptive_switch_chi', 'adaptive_switch_chi'),
                                      ('tdvp_adaptive_min_steps', 'adaptive_min_steps')),
                                  segments=True, return_state=True, charge=True,
-                                 pauli='mps', native_state='tenpy', order=True),
+                                 pauli='mps', native_state='tenpy', order=True,
+                                 sup_state=True, vector_state=True),
     'tdvp-trajectories': TimeBackend('engine_trajectories', 'evolve_trajectories',
                                      aliases=('trajectories', 'mcwf'), gamma=True,
                                      options=TRUNCATION + STEP + KRYLOV + (
@@ -213,13 +223,23 @@ def validate_time_capabilities(name, *, segments=None, plan=None, gamma=None,
     if isinstance(psi0, str) and psi0 == 'ground' and backend.module not in ('engine_ed', 'engine_mps'):
         raise ValueError('%s 尚不支持 ground 初态；请先准备兼容初态' % name)
     if psi0 is not None and not isinstance(psi0, (str, dict, int, np.integer)):
-        # Entangled vectors/superpositions are ED inputs. Product arrays have
-        # a separate local-state grammar and remain cheap for every backend.
+        # 叠加式/全空间态矢是**声明过的能力**（不是按后端模块名猜）：
+        # 支持的后端在 TIME_BACKENDS 里 sup_state/vector_state=True，
+        # 不支持的一律在这里点名拒绝，并把可用的后端列出来。
         is_superposition = (isinstance(psi0, (list, tuple)) and len(psi0)
                             and isinstance(psi0[0], str) and psi0[0] == 'sup')
         is_vector = isinstance(psi0, np.ndarray) and psi0.ndim == 1
-        if backend.module != 'engine_ed' and (is_superposition or is_vector):
-            raise ValueError('%s 不接收全空间纠缠向量/叠加式；请使用原生张量态' % name)
+        unsupported = ((is_superposition and not backend.sup_state)
+                       or (is_vector and not backend.vector_state))
+        if unsupported:
+            alternatives = [n for n, b in TIME_BACKENDS.items()
+                            if b.sup_state and b.vector_state]
+            raise ConfigConflict(
+                '%s 不接收叠加式/全空间态矢初态（sup_state=%r, vector_state=%r）。'
+                '可用的后端：%s；也可先落成原生 MPS'
+                % (name, backend.sup_state, backend.vector_state,
+                   ' / '.join(alternatives)),
+                keys=('manybody.psi0',))
     if isinstance(psi0, dict):
         kind = psi0.get('kind')
         if kind == 'mps' and (not backend.native_state or

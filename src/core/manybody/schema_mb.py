@@ -84,6 +84,18 @@ CONFIG_SCHEMA_MB = {
              'tdvp-adaptive=两站点到单站点自适应 TDVP / tdvp-dense=CPU 稠密两站点 TDVP（有限开链，支持 segments/Pauli/原生 MPS return_state；无 charge；与 tdvp 同阶对拍）。'
              'tdvp-cuda=CUDA 两站点 TDVP，可选 CPU/GPU SVD，支持 segments/Pauli/dense MPS 续算。'
              '平衡态不看本键，看 `manybody.eq_backend`。'),
+    'manybody.checkpoint_out': dict(
+        type='str', default=None,
+        desc='演化结束时把**原生态**写成 HDF5（相对 <cwd>/.mecha-v2/checkpoints/，'
+             '$EL_CHECKPOINT_DIR 可改根；拒绝覆盖已存在文件）。仅 tenpy 与 tdvp-dense '
+             '两种原生态可写（tdvp-dense 与 tdvp-cuda 共用该格式），其它后端明确拒绝。None=不写。'
+             '⚠ 落盘不是"分段工作流"：怎么分段、怎么验收敛属于调用方策略。'),
+    'manybody.psi0_checkpoint': dict(
+        type='str', default=None,
+        desc='从 HDF5 读**原生 MPS**作初态（与 manybody.psi0 互斥）。必须与本次运行'
+             '同 order / 同 charge_sector / 同 local_basis / 同原子数，任一不符**报错**，'
+             '不做静默重排或投影；后端须与文件里的 backend 匹配（tenpy↔tebd/tdvp，'
+             'tdvp-dense↔tdvp-dense/tdvp-cuda）。'),
     'manybody.collapse_ops': dict(type='list', default=None, desc='开放系统局部跳跃通道：[{site, rate, operator|matrix}]，供 tdvp-trajectories'),
     'manybody.n_trajectories': dict(type='int', default=32, lo=1, hi=100000, desc='量子轨迹条数'),
     'manybody.seed': dict(type='int', default=0, desc='量子轨迹、QMC 与 KPM 的随机种子'),
@@ -122,7 +134,11 @@ CONFIG_SCHEMA_MB = {
         desc='MPS/PEPS/量子轨迹最大键维 χ（越大越准越慢；键数 ~χ³）'),
     'manybody.truncerr': dict(
         type='float', default=1e-10, lo=0.0, hi=1e-2,
-        desc='MPS 截断参数；TeNPy 为丢弃权重目标，tdvp-dense/tdvp-cuda 为相对奇异值幅度阈值'),
+        desc='MPS **截断目标**（丢弃权重/相对奇异值阈值，越小越准越慢）。'
+             '⚠ 与截断**守卫**不同：守卫是 TeNPy 的 max_trunc_err，任何一次 sweep '
+             '超阈值就**中止**（默认严格，本仓不开放）。中止是正确的——放宽只会得到'
+             '"看起来正常、实际未 χ 收敛"的结果（实测：N=48 χ=128 放宽后能隙偏 36%，'
+             'N=60 出现负能隙）。被中止时请加倍 chi_max 重做。'),
     'manybody.krylov_dim': dict(
         type='int', default=20, lo=4, hi=200,
         desc='TDVP Krylov 子空间维数（越大越准越慢）'),
@@ -138,6 +154,13 @@ CONFIG_SCHEMA_MB = {
     'manybody.max_sweeps': dict(
         type='int', default=60, lo=2, hi=500,
         desc='DMRG 最大 sweep 数（TEBD/TDVP 忽略）'),
+    'manybody.n_excited': dict(
+        type='int', default=0, lo=0, hi=16,
+        desc='want="gs" 且 eq_backend="dmrg" 时额外求 n 个正交激发态（逐级正交化）。'
+             '结果多出 evals（含基态，**升序**）与 gaps（相对 E0，非负）；'
+             '每多一个态 = 一次完整 DMRG sweep 序列（耗时近线性）。'
+             '逐级正交化在稠密低能谱上会漏态：届时 error_report.warnings 会指名，'
+             'evals 虽已升序，但"第几激发态"的身份可能不对，必须增大 chi_max 重做。'),
     'manybody.mps_dtype': dict(type='str',enum=list(MPS_DTYPES),default='auto',
         desc='通用 calib DMRG 静态张量策略：auto=严格实数时 float64，否则 complex128；real 拒绝任何非零虚部；complex 保留复数'),
     'manybody.mps_order': dict(type='list',default=None,

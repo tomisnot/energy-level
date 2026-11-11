@@ -153,6 +153,9 @@ run_sim()
 
 - `manybody.solver`：含时后端；`auto` 只在 ED/TDVP 间选。`tdvp-dense` 是纯 CPU 稠密两站点 TDVP（有限开链/分段驱动/厄米/乘积初态；支持 segments、Pauli 与原生 MPS `return_state`；拒绝 charge/corr），需显式选择；环境变量 `EL_TDVP_BLAS_THREADS` 可限制其 BLAS 线程。
 - `manybody.psi0`：初态；`"ground"`、`{kind:"product"}`、`{kind:"mps"}`、`{kind:"ground_of",…}`、`{kind:"permutation_sector",…}`。
+  还支持 `["sup", [[分量, 振幅], …]]`（乘积分量直和，**任意 N**，bond=项数）与
+  `np.ndarray (2^N,)`（全空间态矢，**N≤16**）；`ed` 原生支持，`tebd/tdvp*/tdvp-dense/tdvp-cuda`
+  走同一份编译；GPU MPS 与 PEPS 明确拒绝。返回 `error_report.psi0_conversion`（mode/截断）。
 - `manybody.charge_sector`：固定激发数（ED/Lanczos/DMRG；非守恒输入会拒）。
 - `manybody.constraint`：`{kind:"none"/"blockade"/"pxp",mode:"full"/"project",threshold_mhz,edges}`；投影基当前主要给 ED。
 - `manybody.distance_cutoff_um`：可选距离截断（µm，按显式 pos 欧氏距离，不做周期最小像）；只保留 R≤cutoff 的对，丢弃项进 `calib.dropped`/warnings，属近似，需自查 ξ/χ。
@@ -184,6 +187,9 @@ run_sim()
   源态谱只支持 ED/Lanczos 类后端，DMRG/QMC/KPM 会拒。
 - 平衡态结果：`E0`、`gap`、`n_atom`、`corr`、`evals`；热态另加 `E/C/F+betas`；
   DOS `energies/rho`；谱 `spectral/energies/source_norm`。
+- 低激发态：`manybody.n_excited=n`（0–16）只在 `want="gs"` + `eq_backend="dmrg"` 下有效，
+  返回 `evals`（含基态，升序）与 `gaps`（相对 E0，非负），`gap=gaps[0]`。逐级正交化在稠密低能谱
+  上会漏态：`error_report.warnings` 会指名，`excited_converged` 为 False 的能级别当收敛值。
 - DMRG 扫描：`return_state=True` 取 `state.kind="mps"`，下一点作为
   `manybody.psi0={kind:"mps",...}` 传入；order/charge 由 state 携带，不要手改。
 - iDMRG：`eq_backend="idmrg"` + `manybody.idmrg={cell,terms}`（不能同时给 `manybody.calib`）。
@@ -260,6 +266,12 @@ cancel_job(job_id)              // 协作式；以 read_job 终态为准
 
 - `run_sim` 只回摘要，不搬大数组；摘要由 `data_schema.summary` 策略派生（标量/前几条终值），完整 `pops/t/observables` 在 artifact。
 - `want=thermal` 的摘要另外给 `corr_first_last`（首/末 β 的 n×n 矩阵）和 `n_atom` 的逐 β 行，不把二维关联拍平。
+- **分段跑 / 验步长**（原生态交接，只接含时、只支持 tenpy 与 tdvp-dense）：
+  `set_config("manybody.solver","tdvp")` → `set_config("manybody.checkpoint_out","seg_a.h5")`
+  → `set_config("dynamic.t_max",<段长>)` → `run_sim`；下一段用
+  `set_config("manybody.psi0_checkpoint","seg_a.h5")` 并从 `dynamic.t_max` 重跑同一段。
+  文件在 `<cwd>/.mecha-v2/checkpoints/`（`EL_CHECKPOINT_DIR` 可改根），**已存在拒绝覆盖**，
+  order/charge 与本次不符会报错（不重排）。"验收敛"= 同一段用两个步长各跑一遍、比较两个 checkpoint。
 - `run_sim` 回执 `artifact_id`/`monitor_id`；artifact 在
   `http://127.0.0.1:<.run-monitor-port>/api/runs/<id>/artifact`（pickle 的 `(meta,res)`）。
 - 运行卡片是只读投影，不能创建/重跑/删除运行；页面端口是 `.run-monitor-port`，不是 `.monitor-port`。
@@ -315,6 +327,8 @@ CPU MPS（`tebd`/`tdvp`/`tdvp-single`/`tdvp-adaptive`/`tdvp-mpo`/`tdvp-dense`）
 平衡态：`ed`、`lanczos`、`gpu-lanczos`、`gpu-batch`、`kpm`/`gpu-kpm`、`dmrg`、`qmc`、`free-fermion`。
 
 - `auto`（含时）只选 ED/TDVP；不会静默降级到经典。
+- 初态表达力：`ed` 原生支持 sup/态矢；CPU MPS 四档 + `tdvp-dense` + `tdvp-cuda` 同一份编译；
+  GPU MPS / PEPS 明确拒绝（要 sup 请换 `tdvp-cuda` 或 `tdvp`）。
 - `kpm/qmc/free-fermion` 没有多体态，不能给 Pauli；
 - 轨迹/经典/PEPS 是近似语义，必须看 `observables.approximation`。
 - 具体适用条件以 `preview_run`、`query_params`、`docs/引擎能力边界.md` 为准。

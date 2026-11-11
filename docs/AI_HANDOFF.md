@@ -120,6 +120,8 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<run-monitor-port>/"   # 
 | `dos` | 态密度 | `manybody.kpm_*` |
 | `spectrum` | 源态谱 | `manybody.source` + `manybody.spectrum` |
 
+`n_excited`（低激发态）只在 `gs` + `eq_backend=dmrg` 下有效；`auto`/其它后端在 build 阶段就拒。
+
 **两个后端名别搞混**：
 
 - `manybody.eq_backend`（`ed/lanczos/dmrg/kpm/qmc/free-fermion/…`）管**平衡态**；
@@ -140,6 +142,8 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<run-monitor-port>/"   # 
 | `{kind:"mps", backend:"tenpy", …}` | 原生态（Python API 返回的对象；跨会话用 HDF5 checkpoint） |
 | `{kind:"ground_of", calib:{…}}` | 初态是**另一个模型**的基态（淬火/制备态） |
 | `{kind:"permutation_sector", base:<任意 psi0>, permutation:[…], sign:±1}` | 对合站点置换的 ± 本征扇区 |
+| `["sup", [[分量, 振幅], …]]` / `np.ndarray(2**N)` | 乘积分量直和（任意 N）/ 全空间态矢（N≤16） |
+| `manybody.psi0_checkpoint` | 从 HDF5 读原生 MPS（与 `psi0` 互斥） |
 
 要点：
 
@@ -188,6 +192,8 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<run-monitor-port>/"   # 
 ## 8. 长任务
 
 - 分钟级以上的作业一律 `el_submit_job`（立刻返回 `job_id`），DSH 会把它桥成后台 job 并在终态通知里带结果。
+- 分段/验步长：`manybody.checkpoint_out` 落原生 MPS（tenpy / tdvp-dense），下一段用
+  `manybody.psi0_checkpoint` 接续；文件在 `<cwd>/.mecha-v2/checkpoints/`，order/charge 必须与本次一致。
 - EL 内部作业**串行**；`el_cancel_job` 在下一个步边界生效，已结束的取消无副作用。
 - 不要用 `run_sim` 跑长作业（会占住调用通道），也不要轮询得太密。
 

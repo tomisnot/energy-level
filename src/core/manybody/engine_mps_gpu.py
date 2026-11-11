@@ -44,6 +44,11 @@ def _gate(torch, h, dt_ns):
 
 
 def _initial_tensors(torch, psi0, n, atom_order, dtype, device):
+    if isinstance(psi0, np.ndarray) or (
+            isinstance(psi0, (list, tuple)) and len(psi0) > 1
+            and psi0 and psi0[0] == 'sup'):
+        raise ValueError('GPU MPS 不支持叠加式/全空间态矢初态（torch 布局不接）；'
+                         '请改用 tdvp-cuda / tdvp / tdvp-dense，或先落成原生 MPS')
     if isinstance(psi0, dict) and psi0.get('kind') == 'mps':
         if psi0.get('backend') == 'tenpy':
             raise ValueError('GPU MPS 需要显式 tensors；不隐式转换 TeNPy 带荷状态')

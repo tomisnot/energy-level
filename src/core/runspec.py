@@ -847,6 +847,15 @@ def _equilibrium_summary(run, res):
             entry = summ.get(path)
             if entry:
                 out[path] = entry['value']
+        # DMRG 低激发态（n_excited>0）：evals 升序、gaps 相对 E0，只给读数。
+        gaps = res.get('gaps')
+        if gaps is not None:
+            values = [r6(v) for v in np.asarray(gaps, float).reshape(-1)]
+            out['gaps'] = values[:16]
+            out['n_excited'] = len(values)
+            evals = res.get('evals')
+            if evals is not None:
+                out['evals'] = [r6(v) for v in np.asarray(evals, float).reshape(-1)][:17]
         entry = summ.get('n_atom')
         if entry:
             out['n_atom'] = entry.get('values', entry.get('rows'))

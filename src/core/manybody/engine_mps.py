@@ -14,16 +14,12 @@ import numpy as np
 from ..evolve_util import CONV
 from .dmrg import (terms_from_calib, cluster_model, dmrg_run,
                    _require_tenpy)
-from .state import product_vectors, make_mps_state, validate_mps_state
+from .state import (product_vectors, make_mps_state, validate_mps_state,
+                   mps_tensors_from_spec, save_state_checkpoint)
 from .matrix_free import check_number_conserving
 from .observables import loop_observables, link_loop_observables, PauliPlan
 
 __all__ = ['evolve_mps']
-
-
-def _product_state(n, spec):
-    """Return local vectors; arbitrary product superpositions are physical MPS input."""
-    return product_vectors(spec, n)
 
 
 _segment_for = segment_drive
@@ -144,7 +140,7 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
                max_step_ns=None,
                charge_sector=None, return_state=False, krylov_dim=20, krylov_tol=1e-10,
                adaptive_switch_chi=16, adaptive_min_steps=1, mps_order=None,
-               pauli_strings=None,
+               pauli_strings=None, checkpoint_out=None,
                **kwargs):
     """用 TeNPy 的 TEBD 或两站点 TDVP 演化多体二能级阵列。
 
@@ -244,7 +240,8 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
         model = NearestNeighborModel.from_MPOModel(model)
 
     t_state0 = time.perf_counter()
-    p0 = None if native_state else _product_state(n, psi0)
+    psi0_conversion = None
+    p0 = None
     if native_state:
         if list(psi0['order']) != order.tolist():
             raise ValueError('初态 MPS order 与当前模型不一致；不会静默重排')
@@ -253,18 +250,30 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
             old.leg.test_equal(new.leg)
             if old.state_labels != new.state_labels:
                 raise ValueError('初态与模型局部基标签不一致')
-    elif p0 is None:
-        if np.any(np.abs(gamma) > 0.0):
-            raise ValueError("psi0='ground' 与非厄米 gamma 不兼容，请给乘积初态")
-        r = dmrg_run(model, chi_max=chi_max, truncerr=truncerr,
-                     max_sweeps=max_sweeps, want_state=True,
-                     product_state=([1]*charge_sector + [0]*(n-charge_sector)
-                                    if charge_sector is not None else None))
-        psi = r.pop('psi')
+    elif (isinstance(psi0, np.ndarray)
+          or (isinstance(psi0, (list, tuple)) and len(psi0) > 1
+              and psi0 and psi0[0] == 'sup')):
+        # 叠加式 / 全空间态矢：与 dense 后端共用同一份编译（state.mps_tensors_from_spec）。
+        tensors, svals, psi0_conversion = mps_tensors_from_spec(
+            psi0, n, order, chi_max=chi_max, charge_sector=charge_sector)
+        psi = MPS.from_Bflat(model.lat.mps_sites(),
+                             [np.transpose(b, (1, 0, 2)) for b in tensors],
+                             SVs=svals, bc='finite', dtype=complex, form='A')
+        psi.canonical_form()
     else:
-        p_mps = atom_to_mps(p0, order)
-        psi = MPS.from_product_state(model.lat.mps_sites(), p_mps,
-                                     bc='finite', dtype=complex)
+        p0 = product_vectors(psi0, n)
+        if p0 is None:
+            if np.any(np.abs(gamma) > 0.0):
+               raise ValueError("psi0='ground' 与非厄米 gamma 不兼容，请给乘积初态")
+            r = dmrg_run(model, chi_max=chi_max, truncerr=truncerr,
+                         max_sweeps=max_sweeps, want_state=True,
+                         product_state=([1]*charge_sector + [0]*(n-charge_sector)
+                                        if charge_sector is not None else None))
+            psi = r.pop('psi')
+        else:
+            p_mps = atom_to_mps(p0, order)
+            psi = MPS.from_product_state(model.lat.mps_sites(), p_mps,
+                                         bc='finite', dtype=complex)
     if charge_sector is not None:
         actual = float(np.real(np.sum(psi.expectation_value('Nhat'))))
         if abs(actual-charge_sector) > 1e-8:
@@ -444,7 +453,9 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
                n_legs=int(info.get('n_legs', 0)),
                charge_sector=charge_sector, conserve=conserve,
                long_range=(alg == 'tdvp'),
-               **({'drive_interp': drive_interp} if segments else {}))
+               **({'drive_interp': drive_interp} if segments else {}),
+               **({'psi0_conversion': psi0_conversion}
+                  if psi0_conversion is not None else {}))
     lp, lw = loop_observables(xy_last, loops) if (
         want_observables and xy_last is not None and loops is not None) else ([], [])
     loop_series, loop_winding_series = link_loop_observables(
@@ -459,9 +470,14 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
     if obs is not None and pauli_series is not None:
         obs['pauli_strings'] = pauli_series
         obs['pauli_string_labels'] = pauli_labels
+    # ``checkpoint_out`` 需要同一份原生态：只复制一次，摘要里仍只给元信息。
+    state_obj = (make_mps_state(psi, order, charge_sector)
+                 if (return_state or checkpoint_out) else None)
+    if checkpoint_out:
+        err['checkpoint'] = save_state_checkpoint(state_obj, checkpoint_out)
     return dict(t=t, pops=pops_atom, states=states, method='manybody', backend=backend,
                 pops_atom=pops_atom, S=S if want_entropy else None, corr=corr_last, loss=1.0 - norms,
                 error_report=err,
-                **({'state': make_mps_state(psi, order, charge_sector)} if return_state else {}),
+                **({'state': state_obj} if return_state and state_obj is not None else {}),
                 observables=obs,
                 diag=(dict(err, terms=sorted(set(selected.get('terms') or []))) if diag else None))

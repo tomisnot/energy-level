@@ -155,6 +155,21 @@ class DenseMPS:
         S = [np.array([1.0], dtype=float)] + [np.array([1.0], dtype=float) for _ in range(n)]
         return cls(B, S, [(0.0, 1.0)] * n)
 
+    @classmethod
+    def from_tensors(cls, B, *, chi_max=None, truncerr=0.0):
+        """任意开链张量 -> canonical DenseMPS；返回 (mps, 截断误差)。
+
+        规范化只走 ``state.canonicalize_tensors``（与 TeNPy 路径同一份实现），
+        存储形式为 TeNPy A-form（左正则张量 = S_i Γ_i），与 ``make_dense_state``
+        的约定一致。
+        """
+        from .state import canonicalize_tensors
+        tensors, S, trunc = canonicalize_tensors(B, chi_max=chi_max,
+                                                  truncerr=truncerr)
+        mps = cls(tensors, S, [(1.0, 0.0)] * len(tensors))
+        mps.norm = 1.0
+        return mps, float(trunc)
+
     _FORMS = {'A': (1.0, 0.0), 'B': (0.0, 1.0), 'Th': (1.0, 1.0),
               'G': (0.0, 0.0), 'C': (0.5, 0.5)}
 
@@ -551,40 +566,31 @@ def _load_dense_state(state, n, order):
     return mps
 
 
-def _psi0_to_vectors(spec, n):
-    """Product-state spec (atom order) -> list of local 2-vectors."""
-    if spec is None:
-        return [np.array([1.0, 0.0], complex) for _ in range(n)]
-    if isinstance(spec, str):
-        if spec == 'ground':
+def dense_state_from_spec(spec, n, order, *, chi_max=None, truncerr=0.0):
+    """psi0 紧凑语法 -> (DenseMPS, info)。
+
+    乘积态走原路径（bond=1、S=1、B-form，与改前逐位一致）；叠加式/全空间态矢
+    走 state.mps_tensors_from_spec 的同一份编译（A-form + Schmidt 值）。
+    """
+    from .state import mps_tensors_from_spec, product_vectors
+    compiled = (isinstance(spec, np.ndarray)
+                or (isinstance(spec, (list, tuple)) and len(spec) > 1
+                    and spec and spec[0] == 'sup'))
+    if not compiled:
+        vectors = product_vectors(spec, n)
+        if vectors is None:
             raise ValueError('tdvp-dense 不支持 psi0=ground；请用 ed 或先给乘积初态')
-        s = spec.replace('|', '').replace('>', '').replace(' ', '')
-        if len(s) != n or any(c not in 'gr' for c in s):
-            raise ValueError('tdvp-dense 的 psi0 模式串须为长度 N 的 g/r')
-        return [np.array([1.0, 0.0], complex) if c == 'g'
-                else np.array([0.0, 1.0], complex) for c in s]
-    if isinstance(spec, (int, np.integer)) and not isinstance(spec, bool):
-        if not 0 <= int(spec) < (1 << n):
-            raise ValueError('tdvp-dense 的 psi0 产物态索引越界')
-        return [np.array([1.0, 0.0], complex) if ((int(spec) >> (n - 1 - i)) & 1) == 0
-                else np.array([0.0, 1.0], complex) for i in range(n)]
-    if isinstance(spec, dict):
-        kind = spec.get('kind', 'product')
-        if kind != 'product':
-            raise ValueError('tdvp-dense 只支持乘积初态，收到 kind=%r' % kind)
-        raw = spec.get('amplitudes', spec.get('local_states'))
-        if raw is None:
-            raise ValueError('tdvp-dense product 初态需要 amplitudes/local_states')
-        spec = raw
-    if isinstance(spec, (list, tuple)) and len(spec) == n:
-        out = []
-        for v in spec:
-            a = np.asarray(v, complex).reshape(-1)
-            if a.size != 2:
-                raise ValueError('tdvp-dense 局域向量须为长度 2')
-            out.append(a)
-        return out
-    raise ValueError('tdvp-dense 无法解析 psi0=%r' % (spec,))
+        mps = DenseMPS([np.asarray(vectors[a], complex).reshape(1, 2, 1)
+                        for a in order],
+                       [np.ones(1) for _ in range(n + 1)], [(0.0, 1.0)] * n)
+        mps.norm = 1.0
+        return mps, dict(mode='product', n_terms=1, max_bond=1, trunc_err=0.0,
+                         exact=True, order=list(map(int, order)))
+    tensors, S, info = mps_tensors_from_spec(
+        spec, n, order, chi_max=chi_max, truncerr=truncerr)
+    mps = DenseMPS(tensors, S, [(1.0, 0.0)] * n)
+    mps.norm = 1.0
+    return mps, info
 
 
 def _observables_local(mps, n):
@@ -667,7 +673,7 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                       want_observables=False, want_corr=False, want_entropy=True,
                       link_pairs=None, loops=None, plan=None, return_state=False,
                       charge_sector=None, pauli_strings=None, drive_interp='left',
-                      **kwargs):
+                      checkpoint_out=None, **kwargs):
     """Dense CPU two-site TDVP (finite open chain; no charge/corr).
 
     Supports piecewise-constant drive segments and arbitrary Pauli strings.
@@ -709,12 +715,12 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
 
     if isinstance(psi0, dict) and psi0.get('kind') == 'mps':
         mps = _load_dense_state(psi0, n, order)
+        psi0_conversion = dict(mode='native', n_terms=1,
+                               max_bond=int(max(len(s) for s in mps.S)),
+                               trunc_err=0.0, exact=True, order=list(order))
     else:
-        vecs_atom = _psi0_to_vectors(psi0, n)
-        mps = DenseMPS([vecs_atom[a].reshape(1, 2, 1) for a in order],
-                       [np.array([1.0])] + [np.array([1.0]) for _ in range(n)],
-                       [(0.0, 1.0)] * n)
-        mps.norm = 1.0
+        mps, psi0_conversion = dense_state_from_spec(
+            psi0, n, order, chi_max=chi_max, truncerr=truncerr)
     LP, RP = init_env(mps, W)
 
     max_step_ns = (None if max_step_ns is None or float(max_step_ns) <= 0
@@ -806,6 +812,7 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                max_step_ns=max_step_ns, n_internal_steps=n_internal,
                mps_order=order, norm_end=float(mps.norm),
                local_expm='taylor/lanczos auto',
+               psi0_conversion=psi0_conversion,
                blas_threads=(int(os.environ['EL_TDVP_BLAS_THREADS'])
                              if os.environ.get('EL_TDVP_BLAS_THREADS') else None))
     if segments:
@@ -823,8 +830,13 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
         obs['pauli_strings'] = pauli_series
         obs['pauli_string_labels'] = pauli_labels
     loss = 1.0 - float(mps.norm) if mps.norm is not None else None
+    state_obj = (make_dense_state(mps, order)
+                 if (return_state or checkpoint_out) else None)
+    if checkpoint_out:
+        from .state import save_state_checkpoint
+        err['checkpoint'] = save_state_checkpoint(state_obj, checkpoint_out)
     return dict(t=t, pops=pops, pops_atom=pops, states=states,
                 method='manybody', backend='tdvp-dense',
                 S=ent if want_entropy else None, corr=None, loss=loss,
                 error_report=err, observables=obs, diag=None,
-                **({'state': make_dense_state(mps, order)} if return_state else {}))
+                **({'state': state_obj} if return_state and state_obj is not None else {}))

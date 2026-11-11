@@ -390,7 +390,7 @@ _UNSET = object()     # 区分“不传（用 TeNPy 严格默认）”与“显�
 
 def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
              max_trunc_err=_UNSET, product_state=None, *, initial_state=None,
-             mps_dtype='auto', progress_arr=None):
+             mps_dtype='auto', progress_arr=None, orthogonal_to=None):
     """在任意 TeNPy 模型上跑 TwoSiteDMRG → dict(E0, chi, S_mid, truncerr, n_sites, [psi])。
 
     `max_trunc_err`：TeNPy 的可靠性守卫——它比对的是**全部 sweep 的最大**截断误差
@@ -405,6 +405,10 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
     from .mps_dtype import select_mps_dtype
     from .runtime import check_cancel, report_progress
     check_cancel(progress_arr)
+    # 构造参数（不是 opts：放进 opts 会被 TeNPy 静默忽略，返回的还是基态）。
+    # 与热启动语义冲突：一个是"从这里继续优化"，一个是对一组态正交，混用会互相污染。
+    if initial_state is not None and orthogonal_to:
+        raise ValueError('warm-start（initial_state）与 orthogonal_to 不能同时使用')
     if initial_state is None:
         psi = MPS.from_product_state(M.lat.mps_sites(),
                                      [0] * n if product_state is None else list(product_state),
@@ -429,7 +433,7 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
             # 用"已完成 sweep + 预计还要 ~6 个"做渐近估计：单调、且不会一格跳完。
             report_progress(progress_arr, min(.99, self.sweeps/(self.sweeps+6.0)))
             return result
-    eng = CancellableDMRG(psi, M, opts)
+    eng = CancellableDMRG(psi, M, opts, orthogonal_to=list(orthogonal_to or []))
     E0, psi = eng.run()
     # Sweep-limited/mixer outputs can retain a noncanonical gauge. Measure a
     # canonical copy, preserving the physical norm and the optimizer's state.
@@ -454,11 +458,54 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
     return out
 
 
+def order_excited(raw, *, overlaps=None, rtol=1e-9, dup_tol=1e-8):
+    """找到顺序的能量 -> (升序 evals, gaps, 乱序, 近简并对, 重复态, warnings)。
+
+    需求文档实测的三条硬要求（逐级正交化在稠密谱上会漏态）：
+    (a) evals 必须升序、gaps 非负——直接按找到顺序返回会出现**负能隙**；
+    (b) 找到顺序不单调 ⇒ 前面的正交化漏了态，此时"第几激发态"的身份是错的；
+    (c) 同一态被找到两次 ⇒ 正交化失效，gaps 不可信。
+
+    (c) 的判据是**重叠**而不是"能量相等"：物理简并（对称性）会给出相等的本征值，
+    但两个态仍然正交；只有重叠 ≈ 1 才说明正交化真的失效。`overlaps` 是
+    ``{(i, j): |<psi_i|psi_j>|}``（可只给近简并对）；没给就只报近简并、不报重复。
+    """
+    values = [float(x) for x in raw]
+    if not values:
+        raise ValueError('激发态能量列表为空')
+    evals = sorted(values)
+    scale = max(1.0, abs(evals[0]))
+    gaps = [float(e - evals[0]) for e in evals[1:]]
+    out_of_order = [i for i in range(len(values) - 1)
+                    if values[i + 1] < values[i] - rtol * scale]
+    degenerate = [(i, j) for i in range(len(values))
+                  for j in range(i + 1, len(values))
+                  if abs(values[i] - values[j]) <= dup_tol * scale]
+    overlaps = overlaps or {}
+    duplicates = [(i, j) for (i, j) in degenerate
+                  if abs(overlaps.get((i, j), 0.0)) >= 1.0 - 1e-6]
+    warnings = []
+    if out_of_order:
+        k = out_of_order[0]
+        warnings.append(
+            'n_excited=%d：正交化找到的第 %d 个态低于第 %d 个（未按变分顺序）。'
+            '逐级正交化在稠密低能谱上会漏态；evals 已升序返回，但第 %d 个及以后'
+            '可能不是真实的第 n 激发态。务必增大 chi_max 或减小 n_excited。'
+            % (len(values) - 1, k + 2, k + 1, k + 1))
+    if duplicates:
+        i, j = duplicates[0]
+        warnings.append(
+            'n_excited=%d：第 %d 与第 %d 个态重叠≈1（同一态被找到两次）⇒ 正交化失效，'
+            'gaps 不可信；请增大 chi_max 或减小 n_excited 重做'
+            % (len(values) - 1, i + 1, j + 1))
+    return evals, gaps, out_of_order, degenerate, duplicates, warnings
+
+
 def dmrg_cluster(calib, Om=None, delta=None, chi_max=200,
                          truncerr=1e-10, max_sweeps=60, max_trunc_err=_UNSET,
                          charge_sector=None, return_state=False, *, psi0=None, order=None,
                          mps_dtype='auto', diagnostics=None, memory_budget_mb=None,
-                         pauli_strings=None, progress_arr=None):
+                         pauli_strings=None, progress_arr=None, n_excited=0):
     """任意点云（多腿/无周期）的二能级簇 DMRG 基态 —— 直接吃引擎 calib。
 
     ``pauli_strings``：``[{'label','terms':[(原子下标, 轴),…]}]``（原子**原序**）→
@@ -510,10 +557,34 @@ def dmrg_cluster(calib, Om=None, delta=None, chi_max=200,
     if native and charge_sector is not None and abs(np.real(np.sum(initial.expectation_value('Nhat')))-charge_sector)>1e-8:
         raise ValueError('Warm-start state occupation does not match charge metadata')
     M = cluster_model(onsite, couplings, conserve=conserve,mps_dtype=mps_dtype)
-    r = dmrg_run(M, chi_max, truncerr, max_sweeps, want_state=True,
-                 max_trunc_err=max_trunc_err, product_state=product,initial_state=initial,
-                 mps_dtype=mps_dtype,progress_arr=progress_range(progress_arr,0.,.8 if diagnostic_options else 1.))
-    psi = r.pop('psi')
+    n_levels = 1 + int(n_excited or 0)
+    if n_levels > 17:
+        raise ValueError('n_excited 上限 16（每多一个态 = 一次完整 DMRG sweep 序列）')
+    outer = progress_range(progress_arr, 0., .8 if diagnostic_options else 1.)
+    found, raw, level_results = [], [], []
+    for level in range(n_levels):
+        inner = progress_range(outer, level / n_levels, (level + 1) / n_levels)
+        level_result = dmrg_run(
+            M, chi_max, truncerr, max_sweeps, want_state=True,
+            max_trunc_err=max_trunc_err, product_state=product,
+            initial_state=(initial if level == 0 else None),
+            mps_dtype=mps_dtype, orthogonal_to=found, progress_arr=inner)
+        found.append(level_result.pop('psi'))
+        raw.append(float(level_result['E0']))
+        level_results.append(level_result)
+    best = int(np.argmin(raw))
+    r = level_results[best]
+    psi = found[best]
+    # 近简并对才需要量重叠（每个重叠 O(N χ³)，只有 K≤17 个态）。
+    overlap_probe = {}
+    if n_levels > 1:
+        scale = max(1.0, abs(min(raw)))
+        for i in range(n_levels):
+            for j in range(i + 1, n_levels):
+                if abs(raw[i] - raw[j]) <= 1e-8 * scale:
+                    overlap_probe[(i, j)] = abs(found[i].overlap(found[j]))
+    (evals, gaps, out_of_order, degenerate_pairs, duplicates,
+     excited_warnings) = order_excited(raw, overlaps=overlap_probe)
     n_mps = np.asarray(psi.expectation_value('Nhat'), float)      # MPS 顺序
     n = len(order)
     n_atom = np.zeros(n)
@@ -562,12 +633,31 @@ def dmrg_cluster(calib, Om=None, delta=None, chi_max=200,
         vals = measure_pauli_strings(psi, mapped)
         pauli_out = {'pauli_strings': [complex(v) for v in vals],
                      'pauli_string_labels': [d['label'] for d in pauli_strings]}
+    # 激发态语义随结果一起走：只返回"找到顺序"会让下游把乱序当升序用。
+    # n_excited=0 时**一个字段都不加**（默认路径的结果体积逐位不变）。
+    errors = dict(r['error_report'])
+    excited_fields = {}
+    if n_excited:
+        errors['n_excited'] = int(n_excited)
+        errors['excited_found_order'] = list(raw)
+        errors['excited_converged'] = [bool((x.get('error_report') or {})
+                                            .get('solver_converged'))
+                                       for x in level_results]
+        errors['excited_out_of_order'] = list(out_of_order)
+        errors['excited_degenerate_pairs'] = [list(pair) for pair in degenerate_pairs]
+        errors['excited_duplicates'] = [list(pair) for pair in duplicates]
+        errors['excited_overlaps'] = {'%d,%d' % pair: float(value)
+                                       for pair, value in overlap_probe.items()}
+        if excited_warnings:
+            errors['warnings'] = list(errors.get('warnings') or []) + excited_warnings
+        excited_fields = dict(evals=evals, gaps=gaps, excited_raw=list(raw))
     return dict(E0=r['E0'], n_atom=n_atom, chi=r['chi'], S_mid=r['S_mid'],
                 truncerr=r['truncerr'],
                 entropy_cut=r['entropy_cut'],
+                **excited_fields,
                 **({'state': state} if return_state else {}),
                 **({'corr': analysis['corr']} if 'corr' in analysis else {}),
-                error_report=r['error_report'],charge_sector=charge_sector,
+                error_report=errors,charge_sector=charge_sector,
                 used_options=dict(mps_dtype=mps_dtype,memory_budget_mb=memory_budget_mb,diagnostics=diagnostics),
                 **({'diagnostics':analysis} if analysis else {}),
                 **{k:analysis[k] for k in ['energy_variance','permutation_overlap'] if k in analysis},

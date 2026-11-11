@@ -12,7 +12,6 @@ from .dmrg import terms_from_calib
 from .observables import normalize_pauli_strings, pauli_specs_to_mps_order
 from .results import time_result
 from .runtime import check_cancel, reject_options, segment_drive, time_steps
-from .state import product_vectors
 from .gpu_memory import (gpu_memory, release_all, release_if_fragmented,
                         reset_peak)
 
@@ -26,7 +25,8 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                      mps_order=None, return_state=False, want_observables=True,
                      want_entropy=True, want_corr=False, link_pairs=None,
                      loops=None, pauli_strings=None, plan=None,
-                     charge_sector=None, drive_interp='left', **kwargs):
+                     charge_sector=None, drive_interp='left', checkpoint_out=None,
+                     **kwargs):
     reject_options(kwargs)
     validate_time_capabilities('tdvp-cuda', segments=segments, plan=plan,
                               gamma=gamma, psi0=psi0, return_state=return_state,
@@ -89,12 +89,12 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 raise ValueError('Native MPS singular values must be positive finite bond vectors')
         if any(len(f)!=2 or not np.isfinite(f).all() for f in initial.form):
             raise ValueError('Native MPS forms must be finite pairs')
+        psi0_conversion=dict(mode='native',n_terms=1,
+                             max_bond=int(max(len(s) for s in initial.S)),
+                             trunc_err=0.0,exact=True,order=list(order))
     else:
-        vectors=product_vectors(psi0,n)
-        if vectors is None:
-            raise ValueError('Prepare a native state before using tdvp-cuda')
-        initial=dense.DenseMPS([vectors[a].reshape(1,2,1) for a in order],
-                               [np.ones(1) for _ in range(n+1)],[(0.,1.)]*n)
+        initial,psi0_conversion=dense.dense_state_from_spec(
+            psi0,n,order,chi_max=int(chi_max),truncerr=truncerr)
     real_dtype=torch.float32 if tdtype==torch.complex64 else torch.float64
     mps=kernel.TorchMPS([torch.tensor(b,dtype=tdtype,device=target) for b in initial.B],
                         [torch.tensor(s,dtype=real_dtype,device=target) for s in initial.S],initial.form)
@@ -195,8 +195,14 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 max_local_norm_deviation=max(norm_errors),mps_order=order,
                 segment_model_builds=segment_builds,drive_interp=drive_interp,
                 n_segments=len(segments or []),pauli_count=len(specs))
+    errors['psi0_conversion']=psi0_conversion
+    state_obj=(dense.make_dense_state(snapshot,order)
+               if (return_state or checkpoint_out) else None)
+    if checkpoint_out:
+        from .state import save_state_checkpoint
+        errors['checkpoint']=save_state_checkpoint(state_obj,checkpoint_out)
     states=[dict(label='atom%d'%a['id'],atom_id=a['id']) for a in calib['atoms']]
     return dict(t=t,pops=pops,pops_atom=pops,states=states,method='manybody',backend='tdvp-cuda',
                 S=entropy if want_entropy else None,corr=None,loss=None,diag=None,
                 observables=observations,error_report=errors,
-                **({'state':dense.make_dense_state(snapshot,order)} if return_state else {}))
+                **({'state':state_obj} if return_state and state_obj is not None else {}))

@@ -151,6 +151,21 @@ class ElEngine:
             context.report_progress(1.0, "evolve done")
 
     @staticmethod
+    def _truncation_guard_error(exc):
+        """TeNPy 的截断守卫中止 -> 可教学错误（不只看 traceback 摘要）。
+
+        守卫（max_trunc_err）中止是**正确行为**：放宽阈值只会产出"看起来正常、
+        实际未 χ 收敛"的结果。所以这里给出"加 χ 重做"的出路，不提供放宽开关。
+        """
+        if type(exc).__name__ != 'TenpyInconsistencyError':
+            return None
+        return InvalidSpec(
+            f"DMRG 截断守卫中止：{exc}",
+            kind='truncation_guard',
+            hint='某次 sweep 的截断误差超过守卫阈值 ⇒ 当前 chi_max 不足，结果不可信',
+            suggest='把 chi_max 加倍后重跑；本仓不开放放宽守卫（放宽会把未收敛结果当值）')
+
+    @staticmethod
     def _config_conflict(exc):
         from mecha.errors import InvalidSpec
         keys = ', '.join(getattr(exc, 'keys', ())) or '未知'
@@ -196,6 +211,9 @@ class ElEngine:
             raise self._config_conflict(exc) from None
         except Exception as exc:
             store.finish(rid,summary=summ,raw=res,error=exc)
+            mapped = self._truncation_guard_error(exc)
+            if mapped is not None:
+                raise mapped from exc
             raise
 
     @staticmethod

@@ -345,7 +345,8 @@ def solve_equilibrium(system, want='gs', *, betas=None, backend='auto',
                       truncerr=1e-10, max_sweeps=60, qmc_sweeps=2000,
                       qmc_burn_in=500, qmc_measure_every=5, qmc_M=None,
                       memory_budget_mb=None, dtype='float64', return_state=False,
-                      mps_dtype='auto', mps_diagnostics=None, progress_arr=None):
+                      mps_dtype='auto', mps_diagnostics=None, progress_arr=None,
+                      n_excited=0):
     """统一平衡态求解。
 
     system：{'calib':..,'Om':..,'delta':.., 'ladder':dict(...), 'is_ladder':bool,
@@ -446,6 +447,15 @@ def solve_equilibrium(system, want='gs', *, betas=None, backend='auto',
     # `n_sites` 进 Result：契约声明了它，所有有格点语义的分支都要给。
     # 直传 H 且无 calib 时不放——那种口径下格点数是模型侧知识，塞 None 是假装知道。
     backend = normalize_equilibrium_backend(backend, want) if want != 'ramp' else backend
+    n_excited = int(n_excited or 0)
+    if n_excited:
+        if want != 'gs':
+            raise ValueError('n_excited 只对 want="gs" 有意义（当前 %r）' % (want,))
+        if backend != 'dmrg':
+            raise ValueError('n_excited 需要 backend="dmrg"（当前 %r）；'
+                             'ed/lanczos 的 want="gs" 已返回 evals' % (backend,))
+        if n_excited < 0 or n_excited > 16:
+            raise ValueError('n_excited 必须在 0..16')
     if exact and backend == 'gpu-kpm':
         raise ValueError('gpu-kpm 不提供 exact 谱迹；请选择 CPU kpm 或 ed')
     if backend=='dmrg' and sector is not None:
@@ -478,7 +488,8 @@ def solve_equilibrium(system, want='gs', *, betas=None, backend='auto',
             truncerr=truncerr, max_sweeps=max_sweeps, betas=betas,
             qmc_options=qmc_options, memory_budget_mb=memory_budget_mb,
             dtype=dtype, return_state=return_state,mps_dtype=mps_dtype,
-            mps_diagnostics=mps_diagnostics,progress_arr=progress_arr)
+            mps_diagnostics=mps_diagnostics,progress_arr=progress_arr,
+            n_excited=n_excited)
     if want == 'spectrum':
         return _solve_spectrum(system, base, sector=sector, dense_max=dense_max,
                                memory_budget_mb=memory_budget_mb,
@@ -542,7 +553,8 @@ def _solve_ramp(system, base, ramp, v0, seed, log):
 
 def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                   seed, dense_max, truncerr, max_sweeps, betas, qmc_options,
-                  memory_budget_mb, dtype, return_state,mps_dtype,mps_diagnostics,progress_arr):
+                  memory_budget_mb, dtype, return_state,mps_dtype,mps_diagnostics,
+                  progress_arr, n_excited=0):
     backend = base['backend']
     plan = system.get('plan') or {}
     charge = system.get('charge_sector')
@@ -662,7 +674,13 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
             charge_sector=charge, return_state=return_state,psi0=system.get('psi0'),order=system.get('mps_order'),
             mps_dtype=mps_dtype,diagnostics=mps_diagnostics,memory_budget_mb=memory_budget_mb,
             pauli_strings=system.get('pauli_strings'),
-            progress_arr=progress_arr)
+            progress_arr=progress_arr, n_excited=n_excited)
+        # 低激发态是 opt-in：n_excited=0 时结果字段与改前逐位相同（不多出 evals）。
+        excited = {}
+        if n_excited:
+            excited = dict(evals=out['evals'], gaps=out['gaps'])
+            if out.get('gaps'):
+                excited['gap'] = float(out['gaps'][0])
         return dict(base, E0=out['E0'], n_atom=out['n_atom'],
                     S=out['S_mid'], chi=out['chi'], order=out['order'],
                     entropy_cut=out.get('entropy_cut'),
@@ -673,7 +691,8 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                     error_report=out.get('error_report',{}),used_options=out.get('used_options',{}),
                     **{key:out[key] for key in ['energy_variance','permutation_overlap',
                                                 'diagnostics','corr','pauli_strings',
-                                                'pauli_string_labels'] if key in out})
+                                                'pauli_string_labels'] if key in out},
+                    **excited)
     if backend == 'free-fermion':
         if plan.get('projected'):
             raise ValueError('free-fermion 后端不支持 projected HamiltonianPlan')

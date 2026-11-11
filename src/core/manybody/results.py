@@ -72,10 +72,14 @@ def describe_result(result, calib=None, *, loss_kind='norm_drift', approximation
     # 是 Ritz 节点，与 `energies` 是两条不同的坐标轴。
     add('spectral', 'spectral_function', ('energy',), '1/MHz')
     add('source_norm', 'source_state_weight', (), '1')
-    for key, quantity, unit in (('gaps','energy_gap','MHz'),
-                                 ('ns','occupation_density','1'),
-                                 ('Om_t','drive_amplitude','MHz'),
-                                 ('de_t','detuning','MHz')):
+    # 同名但不同轴：ramp 的 gaps 沿 tau 有连续坐标；gs 的低激发态 gaps 是相对 E0 的
+    # 离散序列（没有可绘制的坐标轴）——只声明 ramp 那一支，否则卡片会把
+    # "未支持此数据形状" 当成缺陷显示。gs 的 gaps 走摘要 + artifact。
+    if out.get('taus') is not None:
+        add('gaps', 'energy_gap', ('tau',), 'MHz')
+    for key, quantity, unit in (('ns', 'occupation_density', '1'),
+                                ('Om_t', 'drive_amplitude', 'MHz'),
+                                ('de_t', 'detuning', 'MHz')):
         add(key, quantity, ('tau',), unit)
     if out.get('t') is not None:
         n_atom_summary = {}

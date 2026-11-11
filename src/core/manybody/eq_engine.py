@@ -9,7 +9,7 @@ import numpy as np
 
 from . import eq_route, runspec_mb as _mb
 from .hamiltonian_plan import build_plan, plan_summary
-from .backends import normalize_equilibrium_backend
+from .backends import ConfigConflict, normalize_equilibrium_backend
 from .runtime import check_cancel, report_progress, progress_range
 
 __all__ = ['build_equilibrium', 'run_equilibrium', 'solve_equilibrium']
@@ -57,6 +57,27 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
     warnings = []
     backend = normalize_equilibrium_backend(
         method or _mb.mb_get(p, 'manybody.eq_backend'), want)
+    # 原生态交接只接了含时演化（build_run_manybody）；平衡态给了这两个键就必须
+    # 说出来，不能静默忽略一个"我设了却没生效"的初态/落盘点。
+    # 低激发态只对 DMRG 定义（逐级正交化），且只在 want=gs 时有意义；早失败，
+    # 静默改路由会让"这个 E1 是谁算的"变得不可知。
+    for key in ('manybody.psi0_checkpoint', 'manybody.checkpoint_out'):
+        if p.get(key):
+            raise ConfigConflict(
+                '%s 只用于含时演化；平衡态请用 manybody.psi0（Python API 可传 '
+                'kind=mps 的原生态），或改用含时路径' % key,
+                keys=(key,))
+    n_excited = int(_mb.mb_get(p, 'manybody.n_excited') or 0)
+    if n_excited:
+        if want != 'gs':
+            raise ConfigConflict(
+                'manybody.n_excited 只对 want="gs" 有意义（当前 want=%r）' % want,
+                keys=('manybody.n_excited', 'manybody.want'))
+        if backend != 'dmrg':
+            raise ConfigConflict(
+                'manybody.n_excited 需要 eq_backend="dmrg"（当前 %r）。'
+                'ed/lanczos 的多本征值请直接用 want="gs"（已返回 evals）' % backend,
+                keys=('manybody.n_excited', 'manybody.eq_backend'))
     if backend == 'idmrg':
         if want != 'gs':
             raise ValueError('iDMRG 只支持 want=gs（得到 %r）' % want)
@@ -121,9 +142,9 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
             psi0 = mps_state_to_vector(psi0, n)
         if (psi0 is not None and not isinstance(psi0, (dict, np.ndarray))
                 and psi0 != 'ground'):
-            from .state import state_vector
-            if n > 16:
-                raise ValueError('want=spectrum 的 psi0 物化上限为 N=16')
+            from .state import MAX_VECTOR_N, state_vector
+            if n > MAX_VECTOR_N:
+                raise ValueError('want=spectrum 的 psi0 物化上限为 N=%d' % MAX_VECTOR_N)
             psi0 = state_vector(psi0, n)
         if source is None:
             source = {'kind': 'psi0'}
@@ -172,7 +193,8 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
                     M=p.get('manybody.qmc_M'), seed=seed),
         'dmrg': dict(chi_max=int(_mb.mb_get(p, 'manybody.chi_max')),
                      truncerr=float(_mb.mb_get(p, 'manybody.truncerr')),
-                     max_sweeps=int(_mb.mb_get(p, 'manybody.max_sweeps'))),
+                     max_sweeps=int(_mb.mb_get(p, 'manybody.max_sweeps')),
+                     n_excited=n_excited),
         'states': states, 'labels': [s['label'] for s in states],
         'warnings': warnings, 'ed_max_dim': ed_max_dim, 'dmrg_ok': dmrg_ok,
     }
@@ -236,6 +258,7 @@ def run_equilibrium(spec, log=None, progress_arr=None):
         qmc_burn_in=int((spec.get('qmc') or {}).get('burn_in', 500)),
         qmc_measure_every=int((spec.get('qmc') or {}).get('measure_every', 5)),
         qmc_M=(spec.get('qmc') or {}).get('M'),
+        n_excited=int(dm.get('n_excited') or 0),
         memory_budget_mb=spec.get('memory_budget_mb'), dtype=spec.get('dtype', 'float64'),
         return_state=bool(spec.get('return_state', False)),
         mps_dtype=spec.get('mps_dtype','auto'),mps_diagnostics=spec.get('mps_diagnostics'),
