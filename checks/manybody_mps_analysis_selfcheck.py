@@ -221,7 +221,10 @@ params={'dynamic.mode':2,'manybody.want':'gs','manybody.eq_backend':'auto',
 spec=eq_engine.build_equilibrium(None,params);r=runspec.evolve_run(spec)
 schema=protocol.config_schema()
 class Progress:
+    # 三槽进度协议要求可 len()（set_progress 据此决定是否写阶段号）；
+    # 这里只需跟踪进度分数，故用两槽 + 显式长度。
     def __init__(self):self.values=[0.,0.];self.history=[]
+    def __len__(self):return len(self.values)
     def __getitem__(self,i):return self.values[i]
     def __setitem__(self,i,v):
         self.values[i]=v

@@ -33,6 +33,10 @@ def progress_range(progress_arr, start, stop):
     if progress_arr is None:
         return None
     class Range:
+        # 三槽进度协议要求 len()（set_progress 据此决定是否写阶段号/阶段名）。
+        # 少了它，任何“压进子区间”的进度视图都会在第一次上报时 TypeError。
+        def __len__(self):
+            return len(progress_arr)
         def __getitem__(self,index):
             return ((progress_arr[0]-start)/(stop-start) if index==0 else progress_arr[index])
         def __setitem__(self,index,value):
