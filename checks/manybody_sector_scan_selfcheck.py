@@ -8,7 +8,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from checks.checklib import Checker                     # noqa: E402
 from src.core.manybody.assemble import build_H_sparse   # noqa: E402
-from src.core.manybody.sector_scan import scan_ground_sectors  # noqa: E402
+from checks.helpers.sector_scan import scan_ground_sectors  # noqa: E402
 
 C = Checker('sector_scan')
 

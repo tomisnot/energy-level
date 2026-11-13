@@ -269,7 +269,6 @@ def build_H_full(L, pairs, *, Delta, t_a, t_b, w, V, Omega=0.0, delta_mu=0.0,
     # （⟨目标|H|源⟩ 与 ⟨源|H|目标⟩=conj），否则 H 只有单侧三角块——非厄米。
     # 注意 ω 项的 h.c. 是同一有向对上的共轭（ω*ᵢⱼ ↔ ωᵢⱼ），而"b_j→a_i"
     # 是另一个物理过程（a 的位置不同），两者都要有。
-    idx_of = None
     for p in pairs:
         i, j, s = p['i'], p['j'], p['shell']
         mi, mj = np.int64(1) << (2 * i), np.int64(1) << (2 * j)

@@ -7,7 +7,7 @@ the classical mean-field Hamiltonian dynamics, with optional dissipative
 Landau--Lifshitz damping. It is a separate physical approximation, never an
 implicit fallback for quantum solvers.
 """
-from .runtime import time_grid, check_cancel, report_progress, reject_options
+from .runtime import time_grid, check_cancel, reject_options
 from .backends import validate_time_capabilities
 from .results import time_result
 import numpy as np

@@ -23,10 +23,12 @@ import time
 
 import numpy as np
 
-from .cost_mb import effective_dim_from_sector
-from .equilibrium import ground_state
-from .matrix_free import (check_number_conserving, hamiltonian_linear_operator,
-                          number_sector_basis, torch_lanczos_ground_state)
+from src.core.manybody.cost_mb import effective_dim_from_sector
+from src.core.manybody.equilibrium import ground_state
+from src.core.manybody.matrix_free import (check_number_conserving,
+                                           hamiltonian_linear_operator,
+                                           number_sector_basis,
+                                           torch_lanczos_ground_state)
 
 __all__ = ['scan_ground_sectors']
 

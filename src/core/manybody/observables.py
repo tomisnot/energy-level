@@ -331,6 +331,32 @@ def eta_pattern(calib, n, explicit=None):
     return signs if np.any(signs) else None
 
 
+def _series(value):
+    a = np.asarray(value)
+    return float(a.real.reshape(-1)[0]) if a.ndim == 0 else a.real
+
+
+def attach_standard(obs, *, pops, sz=None, eta=None, entropy=None, e_xy=None):
+    """Add the制备-类标准观测量 to an observables dict (one definition).
+
+    ``E_xy`` is supplied by the backend (static exchange MPO/H); the other three
+    are pure functions of the measured occupation/spin/entropy.  Missing inputs
+    omit the key instead of filling a fake zero.
+    """
+    if obs is None:
+        return None
+    p = np.asarray(pops, float)
+    obs['n_exc'] = _series(p.sum(axis=1) if p.ndim > 1 else p.sum())
+    if e_xy is not None:
+        obs['E_xy'] = _series(e_xy)
+    if sz is not None and eta is not None:
+        eta = np.asarray(eta, float).reshape(-1)
+        obs['P_z'] = _series(np.asarray(sz) @ eta / float(eta.size))
+    if entropy is not None:
+        obs['S_ent'] = _series(entropy)
+    return obs
+
+
 def normalize_pauli_strings(spec, n_atoms=None, err=None):
     """``manybody.pauli_strings`` → ``[{'label', 'terms'}]``，**当场校验**。
 

@@ -8,7 +8,7 @@ operator string with diagonal insertion/removal and reversible off-diagonal
 pair updates.  It is intended for thermal observables and low-temperature
 ground-state estimates, not real-time evolution.
 """
-import itertools
+
 import numpy as np
 
 __all__ = ['check_stoquastic', 'sse_run']

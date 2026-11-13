@@ -8,7 +8,7 @@ import math
 import numpy as np
 import torch
 
-from .tdvp_dense import build_mpo, expectation_pops as _np_pops
+from .tdvp_dense import build_mpo
 from .local_expm import TAYLOR_MAX_ORDER
 
 #: Taylor 收敛判据每隔这么多阶查一次（每次查 = 一次全规约 + 一次 .item() 强制同步）。
@@ -25,7 +25,7 @@ def _check(cancel):
     _check_cancel(cancel=cancel)
 
 
-class TorchMPS:
+class FormTorchMPS:
     def __init__(self, B, S, form):
         self.B = list(B)
         self.S = list(S)
@@ -411,10 +411,10 @@ def evolve_torch(calib, psi0=None, t_grid=None, Om=None, delta=None,
     order = list(map(int, order))
     W_np = build_mpo(onsite, couplings, n)
     W = [torch.as_tensor(w, dtype=tdtype, device=device) for w in W_np]
-    mps = TorchMPS.product(n, psi0, device=device, dtype=tdtype)
+    mps = FormTorchMPS.product(n, psi0, device=device, dtype=tdtype)
     if order != list(range(n)):
         one = torch.ones(1, dtype=torch.float32, device=device)
-        mps = TorchMPS([mps.B[a] for a in order], [one.clone() for _ in range(n + 1)],
+        mps = FormTorchMPS([mps.B[a] for a in order], [one.clone() for _ in range(n + 1)],
                        [(0.0, 1.0)] * n)
     LP, RP = init_env(mps, W)
     pops = np.zeros((len(t), n), dtype=float)

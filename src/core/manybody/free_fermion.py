@@ -12,7 +12,6 @@ def check_applicability(calib, terms=None, Om=None):
         return False, '未知相互作用项'
     if Om is not None and np.any(np.asarray(Om, complex) != 0):
         return False, '局部翻转驱动 Omega 非零，不是数守恒二次费米子模型'
-    atoms = calib.get('atoms') or []; n = len(atoms)
     pairs = calib.get('pairs') or []
     if 'I1' in terms and any(abs(complex(p.get('V', 0))) > 1e-12 for p in pairs):
         return False, '非零 I1/V 是密度-密度相互作用，不是自由费米子'

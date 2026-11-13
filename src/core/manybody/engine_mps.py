@@ -17,8 +17,8 @@ from .dmrg import (terms_from_calib, cluster_model, dmrg_run,
 from .state import (product_vectors, make_mps_state, validate_mps_state,
                    mps_tensors_from_spec, save_state_checkpoint)
 from .matrix_free import check_number_conserving
-from .observables import (eta_pattern, loop_observables, link_loop_observables,
-                          PauliPlan)
+from .observables import (attach_standard, eta_pattern, loop_observables,
+                          link_loop_observables, PauliPlan)
 
 __all__ = ['evolve_mps']
 
@@ -93,7 +93,6 @@ def _measure(psi, order, n, cut, want_corr, want_observables=False,
     t_stage = time.perf_counter()
     obs = None
     if want_observables:
-        sz_mps = 1.0 - 2.0 * p_mps
         sp_mps = np.asarray(psi.expectation_value('P'), dtype=complex)
         sm_mps = np.asarray(psi.expectation_value('M'), dtype=complex)
         sx_mps, sy_mps = 2 * sm_mps.real, 2 * sm_mps.imag
@@ -121,15 +120,13 @@ def _measure(psi, order, n, cut, want_corr, want_observables=False,
                 links[qs] = vals[0]
         if timing is not None:
             timing['link_measure_s'] += time.perf_counter() - t_stage
-        obs = dict(sx=sx, sy=sy, sz=sz, sp=sp, sm=sm,
-            phase=phase, xy_corr=xy, link_corr=links)
-        obs['n_exc'] = float(np.sum(p_atom))
-        if eta is not None:
-            obs['P_z'] = float(np.dot(np.asarray(eta, float), sz) / n)
-        if want_entropy:
-            obs['S_ent'] = float(S)
-        if model_xy is not None:
-            obs['E_xy'] = float(np.real(model_xy.H_MPO.expectation_value(psi)))
+        e_xy = (float(np.real(model_xy.H_MPO.expectation_value(psi)))
+                if model_xy is not None else None)
+        obs = attach_standard(
+            dict(sx=sx, sy=sy, sz=sz, sp=sp, sm=sm,
+                 phase=phase, xy_corr=xy, link_corr=links),
+            pops=p_atom, sz=sz, eta=eta,
+            entropy=(S if want_entropy else None), e_xy=e_xy)
     norm = float(np.real(psi.overlap(psi)))
     if not np.isfinite(norm) or norm <= 0:
         raise RuntimeError('MPS norm measurement is non-finite or non-positive')

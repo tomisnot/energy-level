@@ -104,16 +104,8 @@ def validate_infinite_spec(spec):
 
 
 def _site(conserve=None):
-    from tenpy.networks.site import SpinHalfSite
-    site = SpinHalfSite(conserve=conserve)
-    site.add_op('Nhat', np.array([[0, 0], [0, 1]], dtype=complex))
-    site.add_op('P', np.array([[0, 0], [1, 0]], dtype=complex))
-    site.add_op('M', np.array([[0, 1], [0, 0]], dtype=complex))
-    site.add_op('SZ', np.array([[1, 0], [0, -1]], dtype=complex))
-    if conserve is None:
-        site.add_op('SX', np.array([[0, 1], [1, 0]], dtype=complex))
-        site.add_op('SY', np.array([[0, -1j], [1j, 0]], dtype=complex))
-    return site
+    from .dmrg import two_level_site
+    return two_level_site(conserve)
 
 
 def _op_name(op):
@@ -217,7 +209,8 @@ def infinite_model(spec, *, charge_sector=None, mps_dtype='complex'):
 
 def _require_tenpy():
     try:
-        import tenpy  # noqa: F401
+        import importlib
+        importlib.import_module('tenpy')
     except Exception as exc:  # noqa: BLE001
         raise RuntimeError('iDMRG 需要 TeNPy（pip install physics-tenpy）') from exc
 

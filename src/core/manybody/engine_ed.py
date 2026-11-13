@@ -35,6 +35,7 @@ from .basis import basis_bits
 from .resources import dense_limit, budget_bytes, require_workspace
 from .runtime import (time_grid, check_cancel, segment_intervals, segment_drive)
 from .assemble import build_H_sparse
+from .cost_mb import MB_DENSE_MAX_DEFAULT
 from .observables import (bit_matrix, popcount, corr_matrix, entropy_at_cut,
                           product_label, spin_observables, entropy_in_basis, loop_observables,
                           link_loop_observables)
@@ -42,7 +43,8 @@ from .observables import spin_observables_basis
 from .observables import PauliPlan
 
 # 内部数值保护（tier='internal'，默认不对 AI/GUI 露面；可经 solve.* 覆写）
-_MB_DENSE_MAX = Param(4096, 'ED 稠密 eigh 维度上限（超过走稀疏 Krylov 步进）',
+_MB_DENSE_MAX = Param(MB_DENSE_MAX_DEFAULT,
+                     'ED 稠密 eigh 维度上限（超过走稀疏 Krylov 步进）',
                       tier='internal')
 _MB_FULLPOP_MAX = Param(65536, 'ED 全联合布居物化维度上限（超过只出逐原子边缘）',
                         tier='internal')
@@ -259,7 +261,7 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
     pauli_plan = (PauliPlan(n, pauli_strings, basis_states=basis_indices)
                   if pauli_strings else None)
     xy_last = None
-    from .observables import eta_pattern
+    from .observables import attach_standard, eta_pattern
     eta_eff = eta_pattern(calib, n, eta) if want_observables else None
     H_xy = (build_H_sparse(calib, np.zeros(n, complex), np.zeros(n), ['I2'], None,
                            basis_indices=basis_indices)
@@ -359,11 +361,6 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
         link_series, link_pairs, loops) if (
             want_observables and link_series is not None and loops is not None) else (
                 np.empty((0, 0), float), np.empty((0, 0), float))
-    extra = ({} if not want_observables else
-             dict(n_exc=pops_atom.sum(axis=1),
-                  **({'E_xy': e_xy} if H_xy is not None else {}),
-                  **({'P_z': (sz @ eta_eff) / float(n)} if eta_eff is not None else {}),
-                  **({'S_ent': S_mid} if want_entropy else {})))
     obs = (dict(sx=sx, sy=sy, sz=sz, sp=spv, sm=smv, phase=phase,
                 xy_corr=xy_last, loop_phase=loop_phase,
                 loop_winding=loop_winding, loop_phase_series=loop_phase_series,
@@ -371,8 +368,11 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 link_pairs=link_pairs,
                 pauli_strings=pauli_series,
                 pauli_string_labels=([d['label'] for d in pauli_strings]
-                                     if pauli_strings else []),
-                **extra) if want_observables else None)
+                                     if pauli_strings else [])) if want_observables else None)
+    if obs is not None:
+        attach_standard(obs, pops=pops_atom, sz=sz, eta=eta_eff,
+                        entropy=(S_mid if want_entropy else None),
+                        e_xy=(e_xy if H_xy is not None else None))
     return dict(
         t=t, pops=pops, states=states, method='manybody', backend=backend,
         pops_atom=pops_atom, S=S_mid, corr=corr, loss=loss, norms=norm,

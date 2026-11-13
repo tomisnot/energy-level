@@ -17,6 +17,9 @@ from pathlib import Path
 
 import numpy as np
 
+from .dense_state import (from_h5 as _load_dense_checkpoint,
+                          to_h5 as _save_dense_checkpoint)
+
 #: Explicit full-space vectors are materialized at most up to this N (2**16
 #: amplitudes).  Both directions (MPS -> vector and vector -> MPS) use it, so
 #: the limit cannot drift between the two.
@@ -252,15 +255,6 @@ def product_vectors(spec, n):
         # local superpositions.
         return [_local_vector(x) for x in spec]
     raise ValueError('无法解析多体乘积初态')
-
-
-def product_vector(spec, n):
-    vecs = product_vectors(spec, n)
-    if vecs is None: return None
-    out = np.array([1. + 0j])
-    for a in vecs:
-        out = np.kron(out, a)
-    return out
 
 
 def validate_product_spec(spec, n):
@@ -679,46 +673,6 @@ def checkpoint_path(name, *, for_write):
     return path
 
 
-def _save_dense_checkpoint(state, path):
-    import h5py
-    n = len(state['order'])
-    with h5py.File(str(path), 'w') as handle:
-        handle.attrs['backend'] = 'tdvp-dense'
-        handle.attrs['version'] = 1
-        handle.attrs['local_basis'] = 'g,r'      # h5py 属性不支持 <U 字符串数组
-        handle.attrs['order'] = np.asarray(state['order'], int)
-        handle.attrs['n_atoms'] = int(n)
-        handle.attrs['norm'] = float(state.get('norm') or 0.0)
-        if state.get('charge_sector') is not None:
-            handle.attrs['charge_sector'] = int(state['charge_sector'])
-        for i, tensor in enumerate(state['tensors']):
-            handle.create_dataset('B%d' % i, data=np.asarray(tensor, complex))
-        for i, values in enumerate(state['S']):
-            handle.create_dataset('S%d' % i, data=np.asarray(values, float))
-        for i, form in enumerate(state['forms']):
-            handle.create_dataset('form%d' % i, data=np.asarray(form, float))
-
-
-def _load_dense_checkpoint(path):
-    import h5py
-    with h5py.File(str(path), 'r') as handle:
-        order = [int(x) for x in np.asarray(handle.attrs['order']).reshape(-1)]
-        n = len(order)
-        state = dict(kind='mps', backend='tdvp-dense', version=1,
-                     order=order, local_basis=['g', 'r'], n_atoms=int(n),
-                     norm=float(handle.attrs['norm']),
-                     tensors=[np.asarray(handle['B%d' % i], complex) for i in range(n)],
-                     S=[np.asarray(handle['S%d' % i], float) for i in range(n + 1)],
-                     forms=[tuple(float(x) for x in
-                                  np.asarray(handle['form%d' % i], float).reshape(-1))
-                            for i in range(n)])
-        if 'charge_sector' in handle.attrs:
-            state['charge_sector'] = int(handle.attrs['charge_sector'])
-    from .tdvp_dense import _load_dense_state
-    _load_dense_state(state, n, order)          # 结构校验只有这一份实现
-    return state
-
-
 def save_state_checkpoint(state, name):
     """原生态 -> HDF5（原子写；拒绝覆盖）；返回落盘元信息（进 error_report）。"""
     if not isinstance(state, dict) or state.get('kind') != 'mps':
@@ -733,8 +687,8 @@ def save_state_checkpoint(state, name):
         if backend == 'tenpy':
             save_mps_checkpoint(state, tmp)
         elif backend == 'tdvp-dense':
-            from .tdvp_dense import _load_dense_state
-            _load_dense_state(state, len(order), order)
+            from .dense_state import validate as _validate_dense
+            _validate_dense(state, len(order), order)
             _save_dense_checkpoint(state, tmp)
         else:
             raise ValueError('backend=%r 的原生态不支持 checkpoint'
@@ -791,7 +745,7 @@ def load_state_checkpoint(name):
     return load_mps_checkpoint(path)
 
 
-__all__ = ['product_vectors', 'product_vector', 'validate_product_spec',
+__all__ = ['product_vectors', 'validate_product_spec',
            'validate_psi_spec', 'make_mps_state', 'validate_mps_state',
            'save_mps_checkpoint', 'load_mps_checkpoint', 'mps_state_to_vector',
            'initial_sigma_z', 'MAX_VECTOR_N', 'product_terms',

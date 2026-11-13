@@ -16,7 +16,7 @@ from .observables import link_loop_observables, loop_observables
 from .gpu_memory import (gpu_memory, release_all, release_if_fragmented,
                         reset_peak)
 from .schema_mb import validate_drive_segments, validate_link_pairs, validate_loops
-from .mps_torch import TorchMPS
+from .mps_torch import GateTorchMPS
 
 __all__ = ['evolve_mps_gpu']
 
@@ -170,7 +170,7 @@ def evolve_mps_gpu(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=Non
         budget = min(float(memory_budget_mb)*1024**2, .85*free)
         if estimate > budget:
             raise ValueError('GPU MPS estimated tensors/SVD workspace %.1f MiB exceeds budget %.1f MiB; reduce chi_max' % (estimate/1024**2, budget/1024**2))
-    state = TorchMPS(torch, ts, chi_max, truncerr, svd_driver=svd_driver)
+    state = GateTorchMPS(torch, ts, chi_max, truncerr, svd_driver=svd_driver)
     pair_h = {}
     for c, a, op1, b, op2 in couplings:
         key = (int(a), int(b))

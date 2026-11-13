@@ -6,7 +6,7 @@ before use.  PyTorch is supplied by the caller and remains an optional import.
 """
 
 
-class TorchMPS:
+class GateTorchMPS:
     def __init__(self, torch, tensors, chi_max, truncerr, svd_driver=None):
         self.torch = torch
         self.tensors = [a.clone() for a in tensors]

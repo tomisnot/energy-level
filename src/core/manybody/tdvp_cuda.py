@@ -13,6 +13,8 @@ from .couplings import active_terms
 from .dmrg import terms_from_calib
 from .observables import normalize_pauli_strings, pauli_specs_to_mps_order
 from .results import time_result
+from .run_policy import Timeline
+from .observables import attach_standard
 from .runtime import (RunCancelled, check_cancel, guard_local_norms,
                       reject_options, segment_drive, time_steps)
 from .gpu_memory import (gpu_memory, release_all, release_if_fragmented,
@@ -115,7 +117,7 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
         initial,psi0_conversion=dense.dense_state_from_spec(
             psi0,n,order,chi_max=int(chi_max),truncerr=truncerr)
     real_dtype=torch.float32 if tdtype==torch.complex64 else torch.float64
-    mps=kernel.TorchMPS([torch.tensor(b,dtype=tdtype,device=target) for b in initial.B],
+    mps=kernel.FormTorchMPS([torch.tensor(b,dtype=tdtype,device=target) for b in initial.B],
                         [torch.tensor(s,dtype=real_dtype,device=target) for s in initial.S],initial.form)
     use_segments=bool(segments)
     # 两体 MPO 固定；时间依赖的单体项每步现加（控制点再密也不重建/重算环境）。
@@ -185,16 +187,7 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                               [s.detach().cpu().numpy().copy() for s in mps.S],
                               list(mps.form))
 
-    probe_steps=int(probe_steps or 0)
-    if probe_steps<0:
-        raise ValueError('probe_steps 必须 >= 0')
-    checkpoint_every=(None if checkpoint_every_ns is None else float(checkpoint_every_ns))
-    if checkpoint_every is not None and checkpoint_every<=0:
-        raise ValueError('checkpoint_every_ns 必须 > 0')
-    if checkpoint_every is not None and not checkpoint_out:
-        raise ValueError('checkpoint_every_ns 需要同时给 checkpoint_out（周期文件以它为基名）')
-    next_ckpt=checkpoint_every if checkpoint_out else None
-    periodic=[]
+    timeline=Timeline(probe_steps,checkpoint_every_ns,checkpoint_out)
     stopped=False
     frames=len(t)
     last_t=0.0
@@ -204,13 +197,6 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     t_start=time.perf_counter()
     norm_tol=1e-3 if tdtype==torch.complex64 else 1e-7
     eye=torch.eye(2,dtype=tdtype,device=target)
-
-    def _periodic(t_ns):
-        from .state import save_periodic_checkpoint
-        meta=save_periodic_checkpoint(dense.make_dense_state(_host_mps(),order),
-                                      checkpoint_out,t_ns)
-        periodic.append(meta['file'])
-        return meta
 
     check_cancel(progress_arr,cancel)
     try:
@@ -242,12 +228,12 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                     guard_local_norms(kernel.expectation_pops(mps,op=eye),
                                       backend='tdvp-cuda',t_ns=last_t,chi=chi,
                                       tol=norm_tol)
-                    if next_ckpt is not None and last_t>=next_ckpt-1e-12:
-                        _periodic(last_t)
-                        next_ckpt=last_t+checkpoint_every
+                    if timeline.due(last_t):
+                        timeline.save_periodic(
+                            lambda: dense.make_dense_state(_host_mps(),order),last_t)
                     check_cancel(progress_arr,cancel)
-                    if probe_steps and steps>=probe_steps:
-                        stopped=True
+                    if timeline.should_stop(steps):
+                        timeline.stopped=stopped=True
                         break
                 if stopped:
                     frames=k
@@ -256,16 +242,15 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 if log is not None:
                     log('[tdvp-cuda] t=%.6g chi=%d'%(t[k],max(len(s) for s in mps.S)))
     except RunCancelled:
-        if checkpoint_out and steps:
-            _periodic(last_t)
+        if timeline.out and steps:
+            timeline.save_periodic(
+                lambda: dense.make_dense_state(_host_mps(),order),last_t)
         torch.cuda.synchronize(target)
         release_all(torch,target)
         raise
     torch.cuda.synchronize(target)
     if stopped:
-        t=t[:frames]
-        pops=pops[:frames]
-        entropy=entropy[:frames]
+        t,pops,entropy=timeline.cut(frames,t,pops,entropy)
         if observations is not None:
             observations={key:value[:frames] for key,value in observations.items()}
         if pauli is not None:
@@ -276,24 +261,22 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     # 结果里只留 host 数组；GPU 上的 MPS/MPO/环境张量到这里已无人引用。
     memory = gpu_memory(torch, target)
     release_all(torch, target)
-    if observations is not None:
-        observations['n_exc']=pops.sum(axis=1)
-        if W_xy is not None:
-            observations['E_xy']=e_xy
-        if eta_eff is not None:
-            observations['P_z']=(observations['sz']@eta_eff)/float(n)
-        if want_entropy:
-            observations['S_ent']=entropy
+    observations=attach_standard(
+        observations,pops=pops,
+        sz=(observations['sz'] if observations is not None else None),
+        eta=eta_eff,entropy=(entropy if want_entropy else None),
+        e_xy=(e_xy if W_xy is not None else None))
     if pauli is not None:
         if observations is None:
             observations={}
         observations.update(pauli_strings=pauli,pauli_string_labels=[s['label'] for s in specs])
     elapsed=time.perf_counter()-t_start
+    seconds=(elapsed/steps if steps else None)
     errors=dict(backend='tdvp-cuda',algorithm='two-site-tdvp',n_atoms=n,
                 n_internal_steps=steps,max_chi=max(len(s) for s in mps.S),chi_max=int(chi_max),
                 chi_actual_max=int(max(chi_series) if chi_series else 0),
                 chi_series=chi_series,internal_steps=steps,
-                seconds_per_step=(elapsed/steps if steps else None),seconds_total=elapsed,
+                seconds_per_step=seconds,seconds_total=elapsed,
                 dtype=str(tdtype).split('.')[-1],device=str(target),svd_device=svd_device,
                 svd_driver=svd_driver,taylor_tol=tolerance,taylor_order=int(taylor_order),
                 krylov_dim=int(krylov_dim),
@@ -306,25 +289,19 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 max_local_norm_deviation=max(norm_errors) if norm_errors else 0.0,
                 mps_order=order,segment_model_builds=0,drive_interp=drive_interp,
                 n_segments=len(segments or []),pauli_count=len(specs),
-                **({'partial':True,'probe':dict(requested=probe_steps,done_steps=steps,
-                                                t_reached=last_t,chi_series=chi_series,
-                                                seconds_per_step=(elapsed/steps if steps else None))}
+                **({'partial':True,
+                    'probe':timeline.probe_report(steps,last_t,chi_series,seconds)}
                    if stopped else {}))
     if use_segments:
         errors['segment_local_steps']=n_segment_local_steps
-    if periodic:
-        errors['checkpoint_periodic']=list(periodic)
+    if timeline.periodic:
+        errors['checkpoint_periodic']=list(timeline.periodic)
     if memory_info is not None:
         errors.update(memory_info)
     errors['psi0_conversion']=psi0_conversion
     state_obj=(dense.make_dense_state(_host_mps(),order)
-               if (return_state or (checkpoint_out and not stopped)) else None)
-    if checkpoint_out and not stopped:
-        from .state import save_state_checkpoint
-        errors['checkpoint']=save_state_checkpoint(state_obj,checkpoint_out)
-    elif checkpoint_out and stopped:
-        errors['checkpoint_note']=('probe_steps 提前结束：不写最终 checkpoint_out，'
-                                   '只保留周期 checkpoint')
+               if (return_state or (timeline.out and not stopped)) else None)
+    timeline.finalize(errors,state_obj)
     states=[dict(label='atom%d'%a['id'],atom_id=a['id']) for a in calib['atoms']]
     return dict(t=t,pops=pops,pops_atom=pops,states=states,method='manybody',backend='tdvp-cuda',
                 S=entropy if want_entropy else None,corr=None,loss=None,diag=None,

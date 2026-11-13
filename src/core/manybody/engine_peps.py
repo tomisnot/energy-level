@@ -9,7 +9,7 @@ uses opt_einsum and therefore exposes the bond-dimension/contraction cost in
 ``error_report``.
 """
 import time
-from .runtime import time_grid, check_cancel, report_progress, reject_options
+from .runtime import time_grid, check_cancel, reject_options
 from .backends import validate_time_capabilities
 from .results import time_result
 import numpy as np
@@ -89,10 +89,10 @@ def _apply_bond(peps, a,b, gate, cutoff, chi_max):
 def _contract(peps, ops=None, site=None):
     try: import opt_einsum as oe
     except ImportError: oe=None
-    R,C=peps.shape; ket=[]; bra=[]; labels=[]; nextlab=0; horiz={}; vert={}
+    R,C=peps.shape; ket=[]; bra=[]; nextlab=0; horiz={}; vert={}
     for r in range(R):
         for c in range(C):
-            i=r*C+c; T=peps.tensors[i]
+            i=r*C+c
             if c<C-1: horiz[i]=nextlab; nextlab+=1
             if r<R-1: vert[i]=nextlab; nextlab+=1
     for r in range(R):
@@ -106,7 +106,7 @@ def _contract(peps, ops=None, site=None):
             if r==0: nextlab+=1
             vl.append(vert[i] if r<R-1 else nextlab);
             if r==R-1: nextlab+=1
-            p=100000+i; klabels=vl+[p]; blabels=[x+1000000 for x in vl]+[p]
+            p=100000+i
             X=peps.tensors[i]
             if ops is not None and site is not None:
                 if isinstance(site, (list, tuple)):

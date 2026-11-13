@@ -16,7 +16,7 @@ ExactDiag / 我们的 ED / 我们的 GPU 批量 —— 四方对齐即证明本�
 """
 import numpy as np
 
-from .observables import bit_matrix
+
 from .couplings import active_terms
 
 __all__ = ['dmrg_ising_ladder', 'ising_ladder_model', 'ising_ladder_full_hamiltonian',
@@ -26,12 +26,27 @@ __all__ = ['dmrg_ising_ladder', 'ising_ladder_model', 'ising_ladder_full_hamilto
 _HAS_TENPY = None
 
 
+def two_level_site(conserve=None):
+    """TeNPy two-level site + operator names shared by finite/iDMRG."""
+    from tenpy.networks.site import SpinHalfSite
+    site = SpinHalfSite(conserve=conserve)
+    site.add_op('Nhat', np.array([[0, 0], [0, 1]], dtype=complex))
+    site.add_op('P', np.array([[0, 0], [1, 0]], dtype=complex))
+    site.add_op('M', np.array([[0, 1], [0, 0]], dtype=complex))
+    site.add_op('SZ', np.array([[1, 0], [0, -1]], dtype=complex))
+    if conserve is None:
+        site.add_op('SX', np.array([[0, 1], [1, 0]], dtype=complex))
+        site.add_op('SY', np.array([[0, -1j], [1j, 0]], dtype=complex))
+    return site
+
+
 def _require_tenpy():
     global _HAS_TENPY
     if _HAS_TENPY is False:
         raise ImportError('需要 TeNPy（pip install tenpy）作为 2D 柱形 DMRG 后端')
     _HAS_TENPY = False   # 先置 False，成功导入后置 True
-    import tenpy  # noqa: F401
+    import importlib
+    importlib.import_module('tenpy')       # availability probe (no module ref needed)
     _HAS_TENPY = True
 
 
@@ -304,21 +319,13 @@ def cluster_model(onsite, couplings, conserve=None, extra_onsite=None, *, mps_dt
     _require_tenpy()
     from tenpy.models.model import CouplingMPOModel
     from tenpy.models.lattice import Chain
-    from tenpy.networks.site import SpinHalfSite
 
     n = len(onsite)
     if n == 0:
         raise ValueError('cluster_model：没有格点')
 
     # 与引擎逐字同的单格点算符（up=g=[1,0], down=r=[0,1]）
-    site = SpinHalfSite(conserve=conserve)
-    site.add_op('Nhat', np.array([[0, 0], [0, 1]], dtype=complex))
-    site.add_op('P', np.array([[0, 0], [1, 0]], dtype=complex))
-    site.add_op('M', np.array([[0, 1], [0, 0]], dtype=complex))
-    site.add_op('SZ', np.array([[1, 0], [0, -1]], dtype=complex))
-    if conserve is None:
-        site.add_op('SX', np.array([[0, 1], [1, 0]], dtype=complex))
-        site.add_op('SY', np.array([[0, -1j], [1j, 0]], dtype=complex))
+    site = two_level_site(conserve)
     valid = ('Nhat', 'P', 'M', 'SX')
 
     delta = np.array([complex(d) for (d, _o) in onsite], dtype=complex)

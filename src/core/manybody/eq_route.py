@@ -9,6 +9,7 @@ DOS/ramp 辅助函数执行。输入支持物理 calib/Plan 或明确的 H/H_bui
 """
 import time
 from .basis import basis_bits
+from .cost_mb import MB_DENSE_MAX_DEFAULT
 from .runtime import progress_range
 from .backends import normalize_equilibrium_backend, require_equilibrium_features
 from .results import describe_result
@@ -28,7 +29,7 @@ from .matrix_free import (hamiltonian_linear_operator, number_sector_basis,
 
 __all__ = ['route_equilibrium', 'solve_equilibrium']
 
-_DENSE_MAX = 4096          # 2^n ≤ 此 → 稠密 eigh 可接受（约 N≤12）
+_DENSE_MAX = MB_DENSE_MAX_DEFAULT   # 与 ED/成本模型同一常量
 #: 基态关联矩阵 C_ij 的计算上限（维度）：代价 ~ N²·dim，2^18 约 0.3 s。
 #: 超出就不给 corr（不是填零），需要它的调用方应改走 MPS 侧测量。
 CORR_MAX_DIM = 1 << 18
@@ -263,7 +264,6 @@ def _solve_spectrum(system, base, *, sector, dense_max, memory_budget_mb,
     """源态 Lanczos 谱（``want='spectrum'``）。"""
     from . import spectrum as _spec
     from .runtime import check_cancel, report_progress
-    want = base.get('want')
     n_sites = base.get('n_sites')
     if n_sites is None:
         raise ValueError('want=spectrum 需要 n_sites（或 calib）')

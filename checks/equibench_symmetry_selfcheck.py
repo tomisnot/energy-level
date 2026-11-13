@@ -2,7 +2,7 @@
 import os,sys
 sys.path.insert(0,os.path.dirname(os.path.dirname(__file__)))
 import numpy as np
-from src.core.manybody.symmetry import reflection_capability, reflection_projector, project_hamiltonian
+from checks.helpers.symmetry import reflection_capability, reflection_projector, project_hamiltonian
 from src.core.manybody.matrix_free import hamiltonian_linear_operator
 cal={'atoms':[{'id':i} for i in range(4)],'terms':['I2'],
      'pairs':[{'i':0,'j':1,'J':.5},{'i':1,'j':2,'J':.7},{'i':2,'j':3,'J':.5}]}

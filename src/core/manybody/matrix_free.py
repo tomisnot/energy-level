@@ -3,7 +3,6 @@
 import numpy as np
 import scipy.sparse.linalg as spla
 from .couplings import active_terms
-import math
 
 __all__ = ['hamiltonian_linear_operator', 'torch_lanczos_ground_state',
            'number_sector_basis', 'check_number_conserving']
@@ -190,7 +189,6 @@ def torch_lanczos_ground_state(calib, Om=None, delta=None, gamma=None,
     for grp in groups:
         rows = torch.as_tensor(np.concatenate([g[0] for g in grp]), device=dev)
         cols = torch.as_tensor(np.concatenate([g[1] for g in grp]), device=dev)
-        fill = float(np.real(grp[0][2])) if real_model else grp[0][2]
         amps_np = np.concatenate([np.full(g[3], float(np.real(g[2])) if real_model else g[2],
                                           dtype=np.float64 if real_model else np.complex128)
                                   for g in grp])
@@ -221,10 +219,8 @@ def torch_lanczos_ground_state(calib, Om=None, delta=None, gamma=None,
     starts = [_rand() for _ in range(nritz)]
 
     converged = False
-    restarts = 0
     values = residuals = None
     for restart in range(int(max_restarts) + 1):
-        restarts = restart
         kQ = 0
         cand = list(starts)
         used = 0                     # 已用作"下一个候选"的 H 向量数

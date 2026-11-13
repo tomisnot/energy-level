@@ -30,6 +30,12 @@ class TimeBackend:
     return_state: bool = False
     charge: bool = False
     order: bool = False
+    #: 原生态 checkpoint / 长跑策略 / 驱动规格的能力声明（runspec_mb 只查这里）。
+    checkpoint: bool = False
+    probe: bool = False
+    periodic_checkpoint: bool = False
+    interp: bool = False
+    compact_drive: bool = False
     #: Pauli 串能力：''=不支持；'full'=全空间/受限基态矢；'mps'=TeNPy MPS；
     #: 'torch'=CUDA 张量 MPS；'ensemble'=轨迹系综；'factorized'=经典因子化。
     pauli: str = ''
@@ -52,10 +58,11 @@ TIME_BACKENDS = {
     'ed': TimeBackend('engine_ed', 'evolve_manybody',
                       options=(('memory_budget_mb', 'memory_budget_mb'),), segments=True,
                       projected=True, gamma=True, return_state=True, pauli='full',
-                      sup_state=True, vector_state=True),
+                      interp=True, compact_drive=True, sup_state=True, vector_state=True),
     'tebd': TimeBackend('engine_mps', 'evolve_mps', options=CPU_MPS,
                         segments=True, return_state=True, charge=True,
                         pauli='mps', native_state='tenpy', order=True,
+                        checkpoint=True, interp=True,
                         sup_state=True, vector_state=True),
     'tebd-gpu': TimeBackend('engine_mps_gpu', 'evolve_mps_gpu',
                             aliases=('mps-gpu', 'cuda-tebd', 'tebd-cuda'), options=GPU_MPS,
@@ -76,7 +83,9 @@ TIME_BACKENDS = {
                               segments=True, projected=False, gamma=False,
                               return_state=True, charge=False, pauli='mps',
                               native_state='tdvp-dense', order=True,
-                              algorithm='tdvp-dense', sup_state=True,
+                              algorithm='tdvp-dense', checkpoint=True, probe=True,
+                              periodic_checkpoint=True, interp=True,
+                              compact_drive=True, sup_state=True,
                               vector_state=True),
     'tdvp-cuda': TimeBackend('tdvp_cuda', 'evolve_tdvp_cuda',
                              options=TRUNCATION + STEP + (
@@ -89,16 +98,20 @@ TIME_BACKENDS = {
                                  ('probe_steps','probe_steps')),
                              segments=True, return_state=True, pauli='mps',
                              native_state='tdvp-dense', order=True, algorithm='tdvp-cuda',
+                             checkpoint=True, probe=True, periodic_checkpoint=True,
+                             interp=True, compact_drive=True,
                              sup_state=True, vector_state=True),
     'tdvp': TimeBackend('engine_mps', 'evolve_mps', aliases=('mps', 'mps_mpo'),
                         options=CPU_MPS, segments=True, return_state=True,
                         charge=True, pauli='mps', native_state='tenpy', order=True,
+                        checkpoint=True, interp=True,
                         sup_state=True, vector_state=True),
     'tdvp-single': TimeBackend('engine_mps', 'evolve_mps',
                                aliases=('tdvp-1site', 'tdvp1', 'single-site-tdvp'),
                                options=CPU_MPS, segments=True, return_state=True,
                                charge=True, pauli='mps',
                                native_state='tenpy', order=True,
+                               checkpoint=True, interp=True,
                                sup_state=True, vector_state=True),
     'tdvp-adaptive': TimeBackend('engine_mps', 'evolve_mps',
                                  aliases=('tdvp-hybrid', 'adaptive-tdvp'),
@@ -107,6 +120,7 @@ TIME_BACKENDS = {
                                      ('tdvp_adaptive_min_steps', 'adaptive_min_steps')),
                                  segments=True, return_state=True, charge=True,
                                  pauli='mps', native_state='tenpy', order=True,
+                                 checkpoint=True, interp=True,
                                  sup_state=True, vector_state=True),
     'tdvp-trajectories': TimeBackend('engine_trajectories', 'evolve_trajectories',
                                      aliases=('trajectories', 'mcwf'), gamma=True,
@@ -187,6 +201,12 @@ def normalize_equilibrium_backend(name, want):
     if name != 'auto' and want not in EQ_BACKENDS.get(name, ()):
         raise ValueError('平衡态后端 %r 不支持 want=%r' % (name, want))
     return name
+
+
+def checkpoint_backends(native):
+    """能接住某一原生态（tenpy/tdvp-dense）的 solver 名单（按声明派生）。"""
+    return tuple(name for name, b in TIME_BACKENDS.items()
+                 if b.checkpoint and b.native_state == native)
 
 
 def engine_entries():

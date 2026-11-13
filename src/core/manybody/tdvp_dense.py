@@ -25,7 +25,7 @@ from contextlib import nullcontext
 
 import numpy as np
 
-from .local_expm import local_expm, taylor_expm, lanczos_expm  # noqa: F401
+from .local_expm import local_expm
 
 I2 = np.eye(2, dtype=complex)
 NMAT = np.diag([0.0, 1.0]).astype(complex)
@@ -414,7 +414,6 @@ def evolve_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                        [np.array([1.0])] + [np.array([1.0]) for _ in range(n)],
                        [(0.0, 1.0)] * n)
     LP, RP = init_env(mps, W)
-    t_total = float(t[-1] - t[0])
     max_step_ns = (None if max_step_ns is None or max_step_ns <= 0
                    else float(max_step_ns))
     pops = np.zeros((len(t), n), dtype=float)
@@ -506,73 +505,12 @@ def _matvec_one_blas(ops, theta, local=None):
 # ---------------------------------------------------------------------------
 # Product entry point
 # ---------------------------------------------------------------------------
-from .runtime import (CancelToken, RunCancelled, StateInvariantError,  # noqa: F401
-                      check_cancel, guard_local_norms, report_progress,
+from .runtime import (RunCancelled, check_cancel, guard_local_norms,
                       reject_options, segment_drive, time_steps, mps_to_atom)
 from .results import time_result
-
-
-def make_dense_state(mps, order):
-    """Serialize the live dense MPS (raw tensors/forms/S, no 2^N materialization).
-
-    The tensors are copied **as the engine holds them**: re-canonicalising here
-    would change the mixed-canonical gauge mid-run and break bit-exact
-    continuation.  S entries are cropped to their bond (a rank-deficient bond
-    legitimately has trailing zeros) and validated by ``_load_dense_state``.
-    """
-    tensors, S = [], []
-    for i, B in enumerate(mps.B):
-        bond = int(B.shape[2]) if i + 1 < len(mps.B) else 1
-        s = np.asarray(mps.S[i + 1] if i + 1 < len(mps.S) else [1.0], float)
-        if s.size > bond:
-            if np.any(s[bond:] != 0):
-                raise ValueError('S[%d] 比 bond %d 长且尾部非零；拒绝写出不一致的原生态'
-                                 % (i + 1, bond))
-            s = s[:bond]
-        tensors.append(np.array(B, copy=True))
-        S.append(s)
-    head = np.asarray(mps.S[0] if mps.S else [1.0], float)
-    out_S = [head] + S
-    return dict(
-        kind='mps', backend='tdvp-dense', version=1,
-        order=list(map(int, order)), local_basis=['g', 'r'],
-        n_atoms=len(order), norm=float(mps.norm),
-        tensors=tensors, S=out_S,
-        forms=[tuple(f) for f in mps.form])
-
-
-def _load_dense_state(state, n, order):
-    if state.get('backend') != 'tdvp-dense' or state.get('version') != 1:
-        raise ValueError('tdvp-dense 原生态需要 backend=tdvp-dense, version=1')
-    if state.get('local_basis') != ['g', 'r']:
-        raise ValueError('tdvp-dense 原生态的局部基必须是 g/r')
-    if list(map(int, state.get('order') or [])) != list(map(int, order)):
-        raise ValueError('tdvp-dense 原生态的 order 必须与本次 mps_order 一致')
-    tensors = [np.asarray(B, complex) for B in (state.get('tensors') or [])]
-    S = [np.asarray(x, float) for x in (state.get('S') or [])]
-    forms = [tuple(f) for f in (state.get('forms') or [])]
-    if len(tensors) != n or len(S) != n + 1 or len(forms) != n:
-        raise ValueError('tdvp-dense 原生态的张量/S/form 长度与 N 不匹配')
-    for i, B in enumerate(tensors):
-        if B.ndim != 3 or B.shape[1] != 2:
-            raise ValueError('tdvp-dense 原生态 B[%d] 形状必须是 (chi,2,chi)' % i)
-        if i == 0 and B.shape[0] != 1 or i == n - 1 and B.shape[2] != 1:
-            raise ValueError('tdvp-dense 原生态必须开链（两端 bond=1）')
-        if i + 1 < n and B.shape[2] != tensors[i + 1].shape[0]:
-            raise ValueError('tdvp-dense 原生态相邻 bond 不连续')
-    for i, s in enumerate(S):
-        bond = tensors[i].shape[0] if i < n else 1
-        if s.ndim != 1 or len(s) != bond:
-            raise ValueError('tdvp-dense 原生态 S[%d] 长度 %d ≠ 该键 bond %d'
-                             % (i, len(s), bond))
-        if not np.isfinite(s).all() or np.any(s < 0.0):
-            raise ValueError('tdvp-dense 原生态 S[%d] 必须是有限的非负值' % i)
-    norm = float(state.get('norm', 0.0))
-    if not np.isfinite(norm) or norm <= 0:
-        raise ValueError('tdvp-dense 原生态 norm 必须为有限正数')
-    mps = DenseMPS(tensors, S, forms)
-    mps.norm = norm
-    return mps
+from .run_policy import Timeline
+from .observables import attach_standard
+from .dense_state import from_mps as make_dense_state, validate as _load_dense_state
 
 
 def dense_state_from_spec(spec, n, order, *, chi_max=None, truncerr=0.0):
@@ -792,17 +730,7 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
             from src.core.progress import set_progress
             set_progress(progress_arr, 1, (k + 1) / n_t, '记录')
 
-    probe_steps = int(probe_steps or 0)
-    if probe_steps < 0:
-        raise ValueError('probe_steps 必须 >= 0')
-    checkpoint_every = (None if checkpoint_every_ns is None
-                        else float(checkpoint_every_ns))
-    if checkpoint_every is not None and checkpoint_every <= 0:
-        raise ValueError('checkpoint_every_ns 必须 > 0')
-    if checkpoint_every is not None and not checkpoint_out:
-        raise ValueError('checkpoint_every_ns 需要同时给 checkpoint_out（周期文件以它为基名）')
-    next_ckpt = checkpoint_every if checkpoint_out else None
-    periodic = []
+    timeline = Timeline(probe_steps, checkpoint_every_ns, checkpoint_out)
     last_t = 0.0
     stopped = False
     frames = n_t
@@ -810,13 +738,6 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
     n_segment_local_steps = 0
     chi_series = []
     t_start = time.perf_counter()
-
-    def _periodic(t_ns):
-        from .state import save_periodic_checkpoint
-        meta = save_periodic_checkpoint(make_dense_state(mps, order),
-                                        checkpoint_out, t_ns)
-        periodic.append(meta['file'])
-        return meta
 
     check_cancel(progress_arr, cancel)
     _record(0)
@@ -846,27 +767,25 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                     guard_local_norms(expectation_pops(mps, I2),
                                       backend='tdvp-dense', t_ns=last_t,
                                       chi=chi, tol=1e-8)
-                    if next_ckpt is not None and last_t >= next_ckpt - 1e-12:
-                        _periodic(last_t)
-                        next_ckpt = last_t + checkpoint_every
+                    if timeline.due(last_t):
+                        timeline.save_periodic(lambda: make_dense_state(mps, order),
+                                               last_t)
                     check_cancel(progress_arr, cancel)
                     if log is not None:
                         log('[tdvp-dense] t=%.6g chi=%d' % (b, chi))
-                    if probe_steps and n_internal >= probe_steps:
-                        stopped = True
+                    if timeline.should_stop(n_internal):
+                        timeline.stopped = stopped = True
                         break
                 if stopped:
                     frames = k
                     break
                 _record(k)
     except RunCancelled:
-        if checkpoint_out and n_internal:
-            _periodic(last_t)
+        if timeline.out and n_internal:
+            timeline.save_periodic(lambda: make_dense_state(mps, order), last_t)
         raise
     if stopped:
-        t = t[:frames]
-        pops = pops[:frames]
-        ent = ent[:frames]
+        t, pops, ent = timeline.cut(frames, t, pops, ent)
         if obs_series is not None:
             obs_series = {key: value[:frames] for key, value in obs_series.items()}
         if pauli_series is not None:
@@ -878,6 +797,7 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
     states = [{'label': 'atom%d@%s' % (a['id'], tuple(a.get('pos', ()))),
                'atom_id': a['id']} for a in calib['atoms']]
     elapsed = time.perf_counter() - t_start
+    seconds = (elapsed / n_internal if n_internal else None)
     err = dict(backend='tdvp-dense', algorithm='two-site-dense', n_atoms=n,
                n_t=len(t), chi_max=int(chi_max), truncerr=float(truncerr),
                max_chi=int(max(len(s) for s in mps.S)),
@@ -885,37 +805,31 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                chi_series=chi_series,
                max_step_ns=max_step_ns, n_internal_steps=n_internal,
                internal_steps=n_internal,
-               seconds_per_step=(elapsed / n_internal if n_internal else None),
+               seconds_per_step=seconds,
                seconds_total=elapsed,
                mps_order=order, norm_end=float(mps.norm),
                local_expm='taylor/lanczos auto',
                psi0_conversion=psi0_conversion,
                blas_threads=(int(os.environ['EL_TDVP_BLAS_THREADS'])
                              if os.environ.get('EL_TDVP_BLAS_THREADS') else None),
-               **({'partial': True, 'probe': dict(
-                   requested=probe_steps, done_steps=n_internal,
-                   t_reached=last_t, chi_series=chi_series,
-                   seconds_per_step=(elapsed / n_internal if n_internal else None))}
+               **({'partial': True,
+                   'probe': timeline.probe_report(n_internal, last_t,
+                                                  chi_series, seconds)}
                   if stopped else {}))
     if use_segments:
         err['n_segments'] = len(segments)
         err['segment_model_builds'] = 0          # 两体 MPO 固定，单体每步现加
         err['segment_local_steps'] = n_segment_local_steps
         err['drive_interp'] = drive_interp
-    if periodic:
-        err['checkpoint_periodic'] = list(periodic)
+    if timeline.periodic:
+        err['checkpoint_periodic'] = list(timeline.periodic)
     if pauli_specs_mps:
         err['pauli_count'] = len(pauli_specs_mps)
-    obs = None
-    if obs_series is not None:
-        obs = dict(obs_series)
-        obs['n_exc'] = pops.sum(axis=1)
-        if W_xy is not None:
-            obs['E_xy'] = e_xy
-        if eta_eff is not None:
-            obs['P_z'] = (obs_series['sz'] @ eta_eff) / float(n)
-        if want_entropy:
-            obs['S_ent'] = ent
+    obs = attach_standard(
+        dict(obs_series) if obs_series is not None else None, pops=pops,
+        sz=(obs_series['sz'] if obs_series is not None else None),
+        eta=eta_eff, entropy=(ent if want_entropy else None),
+        e_xy=(e_xy if W_xy is not None else None))
     if pauli_series is not None:
         if obs is None:
             obs = {}
@@ -923,13 +837,8 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
         obs['pauli_string_labels'] = pauli_labels
     loss = 1.0 - float(mps.norm) if mps.norm is not None else None
     state_obj = (make_dense_state(mps, order)
-                 if (return_state or (checkpoint_out and not stopped)) else None)
-    if checkpoint_out and not stopped:
-        from .state import save_state_checkpoint
-        err['checkpoint'] = save_state_checkpoint(state_obj, checkpoint_out)
-    elif checkpoint_out and stopped:
-        err['checkpoint_note'] = ('probe_steps 提前结束：不写最终 checkpoint_out，'
-                                  '只保留周期 checkpoint')
+                 if (return_state or (timeline.out and not stopped)) else None)
+    timeline.finalize(err, state_obj)
     return dict(t=t, pops=pops, pops_atom=pops, states=states,
                 method='manybody', backend='tdvp-dense',
                 S=ent if want_entropy else None, corr=None, loss=loss,

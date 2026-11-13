@@ -16,8 +16,8 @@ import numpy as np
 
 from .model import ManyBodyModel, TERMS
 from . import assemble as _asm
-from .backends import (TIME_BACKENDS, ConfigConflict, normalize_time_backend,
-                       validate_time_capabilities)
+from .backends import (TIME_BACKENDS, ConfigConflict, checkpoint_backends,
+                       normalize_time_backend, validate_time_capabilities)
 from .state import validate_psi_spec, load_state_checkpoint
 from .hamiltonian_plan import build_plan, plan_summary
 from .schema_mb import (mb_get, validate_drive_segments, validate_loops,
@@ -617,13 +617,13 @@ def _backend_options(p, solver, ed_max_dim):
     if backend.module in ('engine_mps', 'engine_mps_gpu'):
         options['algorithm'] = backend.algorithm or solver
         options['return_state'] = bool(mb_get(p, 'manybody.return_state'))
-    if backend.module in ('tdvp_dense', 'tdvp_cuda'):
+    if backend.native_state:
         options['return_state'] = bool(mb_get(p, 'manybody.return_state'))
     # checkpoint 需要同一份原生态：强制 return_state（摘要里仍只给元信息）。
     if mb_get(p, 'manybody.checkpoint_out'):
         options['checkpoint_out'] = str(mb_get(p, 'manybody.checkpoint_out'))
         options['return_state'] = True
-    if backend.segments and backend.module in ('engine_ed', 'engine_mps', 'tdvp_dense', 'tdvp_cuda'):
+    if backend.segments and backend.interp:
         options['drive_interp'] = mb_get(p, 'manybody.drive_interp') or 'left'
     if backend.charge:
         options['charge_sector'] = mb_get(p, 'manybody.charge_sector')
@@ -634,25 +634,18 @@ def _backend_options(p, solver, ed_max_dim):
     return options
 
 
-#: checkpoint 的原生态 backend -> 能接它的后端模块（唯一一张兼容表）。
-_CHECKPOINT_MODULES = {'tenpy': ('engine_mps',),
-                       'tdvp-dense': ('tdvp_dense', 'tdvp_cuda')}
-
-
 def _validate_checkpoint_state(state, *, n, solver, order, charge_sector=None):
     """checkpoint 原生态 -> 本次运行的一致性（不重排、不投影；任一不符报错）。"""
     backend = state.get('backend')
     module = TIME_BACKENDS[normalize_time_backend(solver)].module
-    allowed = _CHECKPOINT_MODULES.get(backend)
-    if allowed is None:
+    allowed = checkpoint_backends(backend)
+    if not allowed:
         raise ValueError('checkpoint 的 backend=%r 不是可接续的原生态'
                          '（仅 tenpy 与 tdvp-dense）' % (backend,))
-    if module not in allowed:
-        alternatives = [name for name, b in TIME_BACKENDS.items()
-                        if b.module in allowed and b.native_state == backend]
+    if module not in {TIME_BACKENDS[name].module for name in allowed}:
         raise ConfigConflict(
             'manybody.psi0_checkpoint（backend=%r）不能交给 solver=%s；请改用 %s'
-            % (backend, solver, ' / '.join(alternatives or list(allowed))),
+            % (backend, solver, ' / '.join(allowed)),
             keys=('manybody.psi0_checkpoint', 'manybody.solver'))
     if state.get('local_basis') != ['g', 'r']:
         raise ValueError('checkpoint 的 local_basis 必须是 [g, r]')
@@ -762,52 +755,45 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
             memory_budget_mb=p.get('manybody.memory_budget_mb'),
             calib=calib, terms=terms)
     segments = validate_drive_segments(p.get('manybody.drive_segments'), n)
-    if isinstance(segments, dict):
-        module = TIME_BACKENDS[solver].module
-        if module not in ('engine_ed', 'tdvp_dense', 'tdvp_cuda'):
-            raise ConfigConflict(
-                '紧凑 manybody.drive_segments（kind=exp/linear）只接 ed / tdvp-dense / '
-                'tdvp-cuda；%s 需要旧的整表规格' % solver,
-                keys=('manybody.drive_segments', 'manybody.solver'))
+    backend = TIME_BACKENDS[solver]
+    if isinstance(segments, dict) and not backend.compact_drive:
+        compact_ok = ' / '.join(name for name, b in TIME_BACKENDS.items()
+                                if b.compact_drive)
+        raise ConfigConflict(
+            '紧凑 manybody.drive_segments（kind=exp/linear）只接 %s；'
+            '%s 需要旧的整表规格' % (compact_ok, solver),
+            keys=('manybody.drive_segments', 'manybody.solver'))
     drive_interp = mb_get(p, 'manybody.drive_interp') or 'left'
     if drive_interp not in ('left', 'midpoint'):
         raise ConfigConflict('manybody.drive_interp 须为 left/midpoint，得到 %r'
                              % (drive_interp,),
                              keys=('manybody.drive_interp',))
-    if segments and drive_interp != 'left':
-        module = TIME_BACKENDS[solver].module
-        if module not in ('engine_ed', 'engine_mps', 'tdvp_dense', 'tdvp_cuda'):
-            raise ConfigConflict(
-                '%s 尚不支持 drive_interp=%s；ED/CPU MPS/tdvp-dense/tdvp-cuda 支持中点规则'
-                % (solver, drive_interp),
-                keys=('manybody.drive_interp',))
-    # ``checkpoint_out``：只有原生态 MPS 后端能落盘；路径在 build 阶段先校验
-    # （存在即拒），真正写盘仍在引擎末尾（原子写，不允许静默覆盖）。
+    if segments and drive_interp != 'left' and not backend.interp:
+        raise ConfigConflict(
+            '%s 尚不支持 drive_interp=%s（只接声明 interp 的后端）'
+            % (solver, drive_interp),
+            keys=('manybody.drive_interp',))
+    # ``checkpoint_out``：只有声明 checkpoint 的原生态后端能落盘；路径在 build 阶段
+    # 先校验（存在即拒），真正写盘仍在引擎末尾（原子写，不允许静默覆盖）。
     checkpoint_out = p.get('manybody.checkpoint_out')
+    if checkpoint_out and not backend.checkpoint:
+        alternatives = ' / '.join(name for name, b in TIME_BACKENDS.items()
+                                 if b.checkpoint)
+        raise ConfigConflict(
+            'manybody.checkpoint_out 只支持原生态 MPS 后端；当前 solver=%s。'
+            '可用的 solver：%s' % (solver, alternatives),
+            keys=('manybody.checkpoint_out', 'manybody.solver'))
     if checkpoint_out:
-        module = TIME_BACKENDS[solver].module
-        if module not in ('engine_mps', 'tdvp_dense', 'tdvp_cuda'):
-            alternatives = [name for name, b in TIME_BACKENDS.items()
-                            if b.module in ('engine_mps', 'tdvp_dense',
-                                            'tdvp_cuda')]
-            raise ConfigConflict(
-                'manybody.checkpoint_out 只支持原生态 MPS 后端（tenpy / tdvp-dense / '
-                'tdvp-cuda）；当前 solver=%s。可用的 solver：%s'
-                % (solver, ' / '.join(alternatives)),
-                keys=('manybody.checkpoint_out', 'manybody.solver'))
         from .state import checkpoint_path
         checkpoint_path(str(checkpoint_out), for_write=True)
     probe_steps = int(mb_get(p, 'manybody.probe_steps') or 0)
-    if probe_steps:
-        module = TIME_BACKENDS[solver].module
-        if module not in ('tdvp_dense', 'tdvp_cuda'):
-            raise ConfigConflict(
-                'manybody.probe_steps 当前支持 tdvp-dense / tdvp-cuda；当前 solver=%s'
-                % solver, keys=('manybody.probe_steps', 'manybody.solver'))
+    if probe_steps and not backend.probe:
+        raise ConfigConflict(
+            'manybody.probe_steps 当前支持 tdvp-dense / tdvp-cuda；当前 solver=%s'
+            % solver, keys=('manybody.probe_steps', 'manybody.solver'))
     checkpoint_every = mb_get(p, 'manybody.checkpoint_every_ns')
     if checkpoint_every is not None:
-        module = TIME_BACKENDS[solver].module
-        if module not in ('tdvp_dense', 'tdvp_cuda'):
+        if not backend.periodic_checkpoint:
             raise ConfigConflict(
                 'manybody.checkpoint_every_ns 当前支持 tdvp-dense / tdvp-cuda；'
                 '当前 solver=%s 请用 checkpoint_out + 手动分段' % solver,
