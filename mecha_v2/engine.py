@@ -418,6 +418,31 @@ def make_validator(engine: ElEngine):
         # 下游消费方（mb_get、runspec 的 `or` 回落）一律把快照里的 None 当未设。
         if value is None:
             return
+        # D7 提交前预检：序列化体积 + 可 JSON 化。6 MB 的 drive_segments 会先撞
+        # 传输层 413（框架的 body limit 不归本仓），在门前就挡掉并给出紧凑规格的出路。
+        import json as _json
+        try:
+            raw = _json.dumps(value, ensure_ascii=False).encode('utf-8')
+        except (TypeError, ValueError) as exc:
+            raise GateDenied(
+                f"{key} 不可 JSON 序列化：{exc}", kind="not_serializable",
+                hint="写进配置的值必须是 JSON 无损形态；运行时对象（Event/锁/ndarray）不要放进配置",
+            ) from None
+        limit = 1_000_000 if key == "manybody.drive_segments" else 4_000_000
+        if len(raw) > limit:
+            hint = ("改用紧凑规格 {kind:'exp',delta0_mhz,tau_ns,eta:[…]}（<1 KB，见 SKILL）"
+                    if key == "manybody.drive_segments" else "拆小该值或改用文件/引用")
+            raise GateDenied(
+                f"{key} 序列化后 {len(raw) / 1e6:.2f} MB 超过 {limit / 1e6:.1f} MB 上限",
+                kind="payload_too_large", hint=hint)
+        if key == "manybody.drive_segments":
+            from src.core.manybody.schema_mb import validate_drive_segments
+            try:
+                validate_drive_segments(value)
+            except ValueError as exc:
+                raise GateDenied(f"manybody.drive_segments 不合法：{exc}",
+                                 kind="bad_drive_segments") from None
+            return
         rec = schema.get(key) or {}
         tname = rec.get("type")
         enum = rec.get("enum")

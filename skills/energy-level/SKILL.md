@@ -54,7 +54,7 @@ whenToUse: 需要操作 Energy Level（改参数、加能级组、建驱动、�
 | `preview_run` | 干跑预览 | — | `basis_enough`, 驱动/模型摘要；多体含 `n_segments,segment_t0,max_Omega_mhz,max_delta_mhz,pauli_count` |
 | `run_sim` | 同步跑一次 | `cancel_after_sec?` | `ok,method,n_t,n_states,top_states_avg_pop,final_top_pop,summary,pauli_strings?,pauli_strings_total?,monitor_id,artifact_id?,warnings?` |
 | `submit_job` | 后台任务 | — | `job_id,state` |
-| `read_job` | 查任务 | `job_id?`（省略=列表） | `state`；done 带 `result`，failed 带 `error` |
+| `read_job` | 查任务/长轮询 | `job_id?`、`wait_s?`（省略=立即返回） | `state`、`progress_percent`、`eta_s`；done 带 `result`，failed 带 `error` |
 | `cancel_job` | 请求取消 | `job_id` | `state`（协作式，终态以 `read_job` 为准） |
 | `run_actions` | 多步编排 | `actions,spec?,spec_patch?,pick?` | `steps[{index,op,ok,detail,output}],stopped_at` |
 | `read_write_authority` | 只读自省 | — | 当前 mode/谁能写 |
@@ -157,16 +157,28 @@ run_sim()
   `np.ndarray (2^N,)`（全空间态矢，**N≤16**）；`ed` 原生支持，`tebd/tdvp*/tdvp-dense/tdvp-cuda`
   走同一份编译；GPU MPS 与 PEPS 明确拒绝。返回 `error_report.psi0_conversion`（mode/截断）。
 - `manybody.charge_sector`：固定激发数（ED/Lanczos/DMRG；非守恒输入会拒）。
+  `tdvp-cuda` **尚不支持** fixed-charge（需要 block-sparse U(1) 核，未实现）；要固定荷长时演化
+  只能用 CPU `tdvp`（TeNPy `conserve='Sz'`）或用 `chi_max` 硬扛全空间 MPS。
 - `manybody.constraint`：`{kind:"none"/"blockade"/"pxp",mode:"full"/"project",threshold_mhz,edges}`；投影基当前主要给 ED。
 - `manybody.distance_cutoff_um`：可选距离截断（µm，按显式 pos 欧氏距离，不做周期最小像）；只保留 R≤cutoff 的对，丢弃项进 `calib.dropped`/warnings，属近似，需自查 ξ/χ。
-- `manybody.drive_segments`：`[{t0,Om:[N],delta:[N],phase:[N]}]`；长度必须=N。
-- `manybody.drive_interp`：`left`（默认，左端点阶梯，逐位兼容）/ `midpoint`（段条目视为线性 ramp 控制点，取段中点值；仅 ED/CPU MPS/tdvp-dense，ramp 二阶）。
+- `manybody.drive_segments`：两种形态。旧整表 `[{t0,Om:[N],delta:[N],phase:[N]}]`；
+  **紧凑规格**（v5 D1，<1 KB，不再受 HTTP 413 限制）：
+  `{kind:"exp",delta0_mhz,tau_ns,t0_ns,eta:[±1…N],t_max_ns}` 或
+  `{kind:"linear",points:[[t_ns,delta0_mhz],…],eta:[…]}`。
+  约定 `delta_i(t)=2*delta0(t)*eta_i`，Omega 取常量标量 `omega_mhz`/`phase_rad`。
+  紧凑规格按解析函数**每步中点**求值，不会被控制点切步；当前只接 `ed`/`tdvp-dense`/`tdvp-cuda`。
+  旧整表与紧凑规格都受门上限 1 MB（超限会被 `set_config` 当场拒并提示紧凑规格）。
+- `manybody.eta`：逐原子 ±1 图案（长度=N）。给了就输出 `P_z=(1/N)Ση_i⟨σz_i⟩`；
+  不给则从 `calib.atoms[].delta_mhz` 符号推，全零时**不输出** P_z。
+- `manybody.drive_interp`：`left`（默认，左端点阶梯，逐位兼容）/ `midpoint`（段条目视为线性 ramp 控制点，取段中点值；仅 ED/CPU MPS/tdvp-dense，ramp 二阶）。紧凑规格是连续解析函数，interp 不改变值。
 - `manybody.loops` / `manybody.link_pairs`：环路/有向边；闭环边自动并入 `link_pairs`。
 - GPU `manybody.dtype` **缺省 float32**（complex64，4050 上约快 50–100×）；它是近似开关，
   长时窗/严格结果显式设 `float64`。平衡态 GPU 未显式设 dtype 时仍按 float64 起步。
   24 点长程 `swap-tebd` 仍是 O(pair×distance) SVD，不建议当扫描工具。
 - `manybody.pauli_strings`：见 §9。
 - `manybody.chi_max/truncerr/max_sweeps/mps_order/mps_dtype/mps_diagnostics/return_state/memory_budget_mb/dtype/device/krylov_dim`：MPS/资源选项。
+  `truncerr` 在 float32 下低于 1e-6 会被自动提到 1e-6（complex64 噪声底约 1e-7）并写 warning；
+  `svd_device` 缺省 **cuda**（同任务约快 4.6×），CPU 只在 complex128 大 χ 时可能更快。
 - `manybody.probe_steps`：只跑前 N 个内部步，回 `error_report.probe`（真实 χ 序列与每步耗时）——
   长跑前先量成本；摘要带 `partial=true`。`manybody.checkpoint_every_ns`：周期落盘（配 `checkpoint_out`）。
 
@@ -265,11 +277,14 @@ run_actions({
 
 ```jsonc
 submit_job()                    // 固定提交时快照
-read_job(job_id)                // 轮询；done 带 result
+read_job(job_id, wait_s=300)    // 长轮询：阻塞到终态或超时；done 带 result + eta_s
 cancel_job(job_id)              // 协作式；以 read_job 终态为准
 ```
 
 - `run_sim` 只回摘要，不搬大数组；摘要由 `data_schema.summary` 策略派生（标量/前几条终值），完整 `pops/t/observables` 在 artifact。
+- 摘要回显 `mps_order`（不是恒等就按它读，别猜）；含时 `want_observables=True` 时还回
+  `observables.E_xy/P_z/n_exc/S_ent`（≤64 点抽样 + `*_final` 终值）。
+  `E_xy=⟨H_XY⟩` 只含交换项 I2、不含驱动；`P_z` 需要 `manybody.eta` 或 delta 符号。
 - `want=thermal` 的摘要另外给 `corr_first_last`（首/末 β 的 n×n 矩阵）和 `n_atom` 的逐 β 行，不把二维关联拍平。
 - **分段跑 / 验步长**（原生态交接，只接含时、只支持 tenpy 与 tdvp-dense）：
   `set_config("manybody.solver","tdvp")` → `set_config("manybody.checkpoint_out","seg_a.h5")`

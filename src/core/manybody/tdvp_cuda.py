@@ -23,7 +23,7 @@ from .gpu_memory import (gpu_memory, release_all, release_if_fragmented,
 def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                      gamma=None, terms=None, segments=None, progress_arr=None,
                      log=None, chi_max=200, truncerr=1e-10, max_step_ns=0.1,
-                     device='cuda', dtype='float32', svd_device='cpu',
+                     device='cuda', dtype='float32', svd_device='cuda',
                      svd_driver=None, taylor_tol=None, taylor_order=24,
                      krylov_dim=20, mps_order=None, return_state=False,
                      want_observables=True,
@@ -31,6 +31,7 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                      loops=None, pauli_strings=None, plan=None,
                      charge_sector=None, drive_interp='left', checkpoint_out=None,
                      checkpoint_every_ns=None, probe_steps=0, cancel=None,
+                     memory_budget_mb=None, eta=None,
                      **kwargs):
     reject_options(kwargs)
     validate_time_capabilities('tdvp-cuda', segments=segments, plan=plan,
@@ -47,6 +48,7 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     # 峰值从本次运行重新计：进程级峰值只增不减，会把上一次的峰值当成
     # 这一次还在涨。
     reset_peak(torch, target)
+
     dtypes={'float32':torch.complex64, 'complex64':torch.complex64,
             'float64':torch.complex128, 'complex128':torch.complex128}
     if dtype not in dtypes:
@@ -69,6 +71,20 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
         raise ValueError('taylor_tol must be finite and positive')
     if max_step_ns is not None and (not np.isfinite(max_step_ns) or max_step_ns<=0):
         raise ValueError('max_step_ns must be finite and positive')
+    # 把 manybody.memory_budget_mb 真正兑现成**分配器上限**。
+    # 为什么必须做：缓存分配器的 reserved 会远大于 allocated 的峰值——实测 χ=256
+    # 时 allocated 峰值 1.85 GB、reserved 却涨到 6.47 GB（超过 6 GB 显存），
+    # 于是溢出到共享显存，每步 14.7 s；给上限后 reserved 3.93 GB、每步 7.6 s。
+    # 注意：这是**进程级**设置，EL 同一时刻只跑一个 GPU 作业，所以可以接受；
+    # 不给 budget 时（None）恢复成 1.0，保证"不设键 = 与改动前逐位一致"。
+    budget_mb=None if memory_budget_mb is None else float(memory_budget_mb)
+    if budget_mb is not None and (not np.isfinite(budget_mb) or budget_mb<=0):
+        raise ValueError('memory_budget_mb 必须是正的有限数（MiB）')
+    device_mb=torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory/2**20
+    memory_fraction=1.0 if budget_mb is None else min(1.0,budget_mb/device_mb)
+    torch.cuda.set_per_process_memory_fraction(memory_fraction)
+    memory_info=(dict(memory_budget_mb=budget_mb, fraction=memory_fraction,
+                      device_total_mb=device_mb) if budget_mb is not None else None)
     n=len(calib.get('atoms') or [])
     t=np.asarray(t_grid,float)
     if n<2 or t.ndim!=1 or len(t)<2 or not np.isfinite(t).all() or np.any(np.diff(t)<0):
@@ -106,9 +122,22 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     matrices=dense.build_mpo([(0.0,0j)]*n if use_segments else onsite,couplings,n)
     mpo=[torch.as_tensor(w,dtype=tdtype,device=target) for w in matrices]
     lp,rp=kernel.init_env(mps,mpo)
+    from .observables import eta_pattern
+    eta_eff=eta_pattern(calib,n,eta) if want_observables else None
+    W_xy=(dense.exchange_mpo(calib,n,order=order) if want_observables else None)
 
     def _local_at(mid):
         om_k,de_k=segment_drive(mid,segments,n,interp=drive_interp)
+        if not np.any(np.asarray(om_k)):
+            # 纯对角（Ω=0，只有光移位）：只把两个对角元交下去，matvec 里退化成一次
+            # 广播乘。旧的 2×2 写法每个 Taylor 阶要多 4 次算子派发（reshape/einsum/
+            # reshape/add），161 次局域传播 × 约 4 阶就是每步上千次多余调用。
+            # ⚠ 对角元必须由 NMAT 自己取（n = |r><r| ⟹ diag = [0, 1]），不能写死 [de, 0]。
+            de=np.asarray(de_k,float)[order]
+            diag_n=np.diag(dense.NMAT).real
+            return torch.as_tensor(np.stack([de*diag_n[0],de*diag_n[1]],axis=1),
+                                   dtype=torch.float32 if tdtype==torch.complex64 else torch.float64,
+                                   device=target)
         return torch.as_tensor(
             np.array([complex(de_k[order[i]])*dense.NMAT
                       +0.5*om_k[order[i]]*dense.PMAT
@@ -123,6 +152,7 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     if observations is not None:
         observations['phase']=np.full((len(t),n),np.nan)
     pauli=np.zeros((len(t),len(specs)),complex) if specs else None
+    e_xy=np.zeros(len(t))
     snapshot=None
     releases=0
 
@@ -135,6 +165,8 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
             raise RuntimeError('Nonfinite CUDA TDVP state, reduce the step or increase precision')
         entropy[k]=dense.entropy_mid(snapshot) if want_entropy else 0.
         norm_errors.append(float(np.max(np.abs(dense.expectation_pops(snapshot,op=dense.I2)-1.))))
+        if W_xy is not None:
+            e_xy[k]=float(np.real(dense.expect_mpo(snapshot,W_xy)))
         if observations is not None:
             values=dense._observables_local(snapshot,n)
             for key in observations:
@@ -244,6 +276,14 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     # 结果里只留 host 数组；GPU 上的 MPS/MPO/环境张量到这里已无人引用。
     memory = gpu_memory(torch, target)
     release_all(torch, target)
+    if observations is not None:
+        observations['n_exc']=pops.sum(axis=1)
+        if W_xy is not None:
+            observations['E_xy']=e_xy
+        if eta_eff is not None:
+            observations['P_z']=(observations['sz']@eta_eff)/float(n)
+        if want_entropy:
+            observations['S_ent']=entropy
     if pauli is not None:
         if observations is None:
             observations={}
@@ -259,6 +299,8 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 krylov_dim=int(krylov_dim),
                 local_expm='Taylor, Lanczos fallback',max_step_ns=max_step_ns,
                 gpu_memory=memory,gpu_cache_releases=releases,
+                memory_budget_mb=budget_mb,memory_fraction=memory_fraction,
+                device_total_mb=device_mb,
                 tf32_matmul_allowed=bool(torch.backends.cuda.matmul.allow_tf32),
                 truncerr=truncerr,truncation_semantics='relative singular-value amplitude cutoff',
                 max_local_norm_deviation=max(norm_errors) if norm_errors else 0.0,
@@ -272,6 +314,8 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
         errors['segment_local_steps']=n_segment_local_steps
     if periodic:
         errors['checkpoint_periodic']=list(periodic)
+    if memory_info is not None:
+        errors.update(memory_info)
     errors['psi0_conversion']=psi0_conversion
     state_obj=(dense.make_dense_state(_host_mps(),order)
                if (return_state or (checkpoint_out and not stopped)) else None)

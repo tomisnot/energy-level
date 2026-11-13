@@ -25,6 +25,8 @@ LABELS = {
     'observables.loop_phase_series': '闭环关联相位',
     'observables.loop_winding_series': '闭环绕数',
     'observables.pauli_strings': 'Pauli 串期望',
+    'observables.E_xy': '交换能 ⟨H_XY⟩', 'observables.P_z': '交错极化 P_z',
+    'observables.n_exc': '激发数 Σ⟨nᵢ⟩', 'observables.S_ent': '中点纠缠熵 S',
     'physical_loss': '物理损失', 'norm_drift': '数值范数漂移',
     'no_jump_weight_deficit': '无跳跃权重亏损', 'survival_weight': '无跳跃存活权重',
     'spins': '局部自旋向量', 'gaps': '能隙', 'ns': '平均激发密度',

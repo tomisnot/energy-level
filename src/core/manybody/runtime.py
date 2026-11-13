@@ -119,11 +119,60 @@ def mps_to_atom(values, order):
     return out
 
 
+def is_compact_drive(segments):
+    """紧凑驱动规格（dict）与旧整表（list）的判别。"""
+    return isinstance(segments, dict)
+
+
 def segment_intervals(a, b, segments):
-    """Split an output interval at every piecewise-constant drive boundary."""
+    """Split an output interval at every piecewise-constant drive boundary.
+
+    Compact analytic specs are **continuous**: they must not be split at
+    control points, otherwise the control-point density re-couples to the
+    integrator step (the v5 D1 failure mode).
+    """
+    if is_compact_drive(segments):
+        return [(float(a), float(b))]
     boundaries = [float(a)] + sorted({float(s['t0']) for s in segments or []
                                      if a < float(s['t0']) < b}) + [float(b)]
     return zip(boundaries[:-1], boundaries[1:])
+
+
+def _linear_value(points, t):
+    pts = sorted((float(x), float(y)) for x, y in points)
+    if t <= pts[0][0]:
+        return pts[0][1]
+    if t >= pts[-1][0]:
+        return pts[-1][1]
+    for (t0, v0), (t1, v1) in zip(pts, pts[1:]):
+        if t0 <= t <= t1:
+            if t1 == t0:
+                return v1
+            return v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+    return pts[-1][1]
+
+
+def compact_drive(t, spec, n):
+    """Evaluate a compact spec at time t -> (complex Om[N], delta[N]).
+
+    Contract (v5 D1): ``delta_i(t) = 2 * delta0(t) * eta[i]``; Omega is a
+    constant scalar shared by all atoms (the CSL ramp only needs delta).
+    """
+    kind = spec.get('kind')
+    eta = np.asarray(spec['eta'], float).reshape(-1)
+    if kind == 'exp':
+        tau = float(spec['tau_ns'])
+        t0 = float(spec.get('t0_ns') or 0.0)
+        dt = max(float(t) - t0, 0.0)
+        d0 = float(spec['delta0_mhz']) * (np.exp(-dt / tau) if tau > 0 else 1.0)
+    elif kind == 'linear':
+        d0 = _linear_value(spec['points'], float(t))
+    else:
+        raise ValueError('compact drive 的 kind 只支持 exp/linear，得到 %r' % (kind,))
+    om0 = complex(spec.get('omega_mhz') or 0.0)
+    phase = float(spec.get('phase_rad') or 0.0)
+    om = np.full(n, om0 * np.exp(1j * phase), complex)
+    return om, 2.0 * d0 * eta
 
 
 def _segment_arrays(segment, n):
@@ -167,6 +216,8 @@ def segment_drive(t, segments, n, *, interp='left'):
         return None
     if interp not in ('left', 'midpoint'):
         raise ValueError('drive_interp 须为 left/midpoint，得到 %r' % (interp,))
+    if is_compact_drive(segments):
+        return compact_drive(t, segments, n)
     ordered = sorted(segments, key=lambda s: float(s['t0']))
     index = 0
     for k, s in enumerate(ordered):
@@ -203,11 +254,25 @@ def describe_drive(segments, Om, delta, n, t_max, *, n_trace=160, max_traces=3,
              else np.asarray(delta, float).reshape(-1))
     if Om.size != n or delta.size != n:
         raise ValueError('describe_drive: Om/delta 长度必须等于 n')
-    segments = list(segments or [])
-    out = {'kind': 'segments' if segments else 'static',
-           'n_segments': len(segments), 'interp': interp,
-           'segments': [], 'traces': []}
-    if segments:
+    compact = is_compact_drive(segments)
+    if compact:
+        eta = np.asarray(segments.get('eta'), float).reshape(-1)
+        if eta.size != n:
+            raise ValueError('describe_drive: compact eta 长度必须等于 n')
+        out = {'kind': 'compact:%s' % (segments.get('kind'),),
+               'n_segments': 1, 'interp': 'analytic',
+               'segments': [{'t0': float(segments.get('t0_ns') or 0.0),
+                             'delta0_mhz': segments.get('delta0_mhz'),
+                             'tau_ns': segments.get('tau_ns'),
+                             't_max_ns': segments.get('t_max_ns'),
+                             'eta_nonzero': int(np.count_nonzero(eta))}],
+               'traces': []}
+    else:
+        segments = list(segments or [])
+        out = {'kind': 'segments' if segments else 'static',
+               'n_segments': len(segments), 'interp': interp,
+               'segments': [], 'traces': []}
+    if segments and not compact:
         for s in sorted(segments, key=lambda x: float(x['t0'])):
             om = np.asarray(s.get('Om', np.zeros(n)), float).reshape(-1)
             de = np.asarray(s.get('delta', np.zeros(n)), float).reshape(-1)

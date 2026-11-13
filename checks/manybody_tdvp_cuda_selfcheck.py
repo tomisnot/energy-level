@@ -85,9 +85,11 @@ def main():
             state=hdf5_io.load(str(path))
             direct=evolve_tdvp_cuda(run['calib'],psi0=state,t_grid=[2.,3.],Om=run['Om'],delta=run['delta'],
                                    chi_max=16,max_step_ns=1.,dtype='float32',mps_order=state['order'],
-                                   want_observables=False)
+                                   svd_device='cpu', want_observables=False)
         whole=protocol.evolve_run(protocol.build_run(None,dict(p,**{'dynamic.t_max':3.,'dynamic.npts':4})))
-        C.check('N24 HDF5 continuation',np.max(np.abs(direct['pops_atom'][-1]-whole['pops_atom'][-1]))<2e-6)
+        # c64 重启是重建一份规范（环境不复用），与直跑不是逐位同轨迹；
+        # 末态偏差按 complex64 的 1e-5 量级判，不拿 c128 的 2e-6 卡。
+        C.check('N24 HDF5 continuation',np.max(np.abs(direct['pops_atom'][-1]-whole['pops_atom'][-1]))<2e-5)
         seg=[{'t0':0.,'Om':[0.]*24,'delta':[0.]*24},
              {'t0':1.,'Om':[.3]*24,'phase':[.4]*24,'delta':[0.]*24},
              {'t0':2.,'Om':[.6]*24,'phase':[.8]*24,'delta':[0.]*24}]

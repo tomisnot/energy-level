@@ -269,11 +269,15 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         description=(
             "查后台任务状态：给 job_id 查单个（done 时含 result 摘要，failed "
             "时含 error）；不给 job_id 返回全部任务的状态清单。"
+            "wait_s>0 时阻塞到任务终态或超时（长轮询，不必自己起看门狗）；"
+            "回执带 progress_percent 与 eta_s。"
         ),
         parameters={"job_id": {"type": "string",
-                    "description": "submit_job 返回的任务号；省略则列全部"}},
+                    "description": "submit_job 返回的任务号；省略则列全部"},
+                    "wait_s": {"type": "integer",
+                               "description": "长轮询最多阻塞秒数（省略=立即返回；任务结束会提前返回）"}},
         output_schema={"type": "object", "required": ["ok"]},
-        execute=lambda job_id=None: _read_job(jobs, job_id),
+        execute=lambda job_id=None, wait_s=None: _read_job(jobs, job_id, wait_s),
         banned_words=("registry", "轮询"),
     ))
     reg.register(define_tool(
@@ -547,11 +551,27 @@ def _submit_job(jobs: JobRegistry, engine: ElEngine, gate: Gate):
     return {"ok": True, "job_id": job.id, "state": job.state.value}
 
 
-def _read_job(jobs: JobRegistry, job_id):
+def _read_job(jobs: JobRegistry, job_id, wait_s=None):
     if job_id:
         job = jobs.get(job_id)     # 未知任务号抛 unknown_job（fail loud）
+        if wait_s:
+            import time
+            deadline = time.monotonic() + max(0.0, float(wait_s))
+            while (job.state in (JobState.PENDING, JobState.RUNNING)
+                   and time.monotonic() < deadline):
+                job.wait(min(0.25, max(0.0, deadline - time.monotonic())))
         out = {"ok": True, **job.status()}
         out["cancel_requested"] = bool(getattr(job.context, "cancelled", False))
+        progress = job.context.progress()
+        fraction = float(progress[-1][0]) if progress else 0.0
+        out["progress_percent"] = round(100.0 * fraction, 2)
+        terminal = job.state in (JobState.DONE, JobState.FAILED, JobState.CANCELLED)
+        if terminal:
+            out["eta_s"] = 0.0
+        elif job.started_at and 0.0 < fraction < 1.0:
+            import time
+            elapsed = max(0.0, time.time() - float(job.started_at))
+            out["eta_s"] = round(elapsed * (1.0 - fraction) / fraction, 1)
         if job.state is JobState.PENDING or job.state is JobState.RUNNING:
             out["note"] = ("协作式取消：在下一个两站点步边界生效；取消时尽力落一次 checkpoint")
         if job.state is JobState.DONE:

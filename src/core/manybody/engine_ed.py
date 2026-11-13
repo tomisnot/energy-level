@@ -164,7 +164,7 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
                     max_dim=None, entropy_cut=None, record_psi=False,
                     diag=False, plan=None, want_observables=True, loops=None,
                     want_xy_corr=True, link_pairs=None, pauli_strings=None,
-                    memory_budget_mb=None, drive_interp='left'):
+                    memory_budget_mb=None, drive_interp='left', eta=None):
     """多体 ED 含时演化 → 统一 Result 契约 dict。
 
     calib   ：`assemble.calibrate` 产物（atoms/pairs[V,J,A]/terms/single_basis）。
@@ -259,6 +259,12 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
     pauli_plan = (PauliPlan(n, pauli_strings, basis_states=basis_indices)
                   if pauli_strings else None)
     xy_last = None
+    from .observables import eta_pattern
+    eta_eff = eta_pattern(calib, n, eta) if want_observables else None
+    H_xy = (build_H_sparse(calib, np.zeros(n, complex), np.zeros(n), ['I2'], None,
+                           basis_indices=basis_indices)
+            if (want_observables and hermitian and 'I2' in use) else None)
+    e_xy = np.zeros(n_t)
     joint = np.zeros((n_t, dim)) if dim <= fullpop_max else None
     holder = {'p': None, 'psi': None}
 
@@ -279,6 +285,8 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
             ob = spin_observables_basis(psi, basis_indices, n) if projected else spin_observables(psi, n)
             sx[k], sy[k], sz[k] = ob['sx'], ob['sy'], ob['sz']
             spv[k], smv[k], phase[k] = ob['sp'], ob['sm'], ob['phase']
+            if H_xy is not None:
+                e_xy[k] = float(np.real(np.vdot(psi, H_xy @ psi)))
             if link_pairs is not None:
                 link_series[k] = [ob['xy_corr'][a, b] for a, b in link_pairs]
             if k == n_t - 1 and want_xy_corr:
@@ -351,6 +359,11 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
         link_series, link_pairs, loops) if (
             want_observables and link_series is not None and loops is not None) else (
                 np.empty((0, 0), float), np.empty((0, 0), float))
+    extra = ({} if not want_observables else
+             dict(n_exc=pops_atom.sum(axis=1),
+                  **({'E_xy': e_xy} if H_xy is not None else {}),
+                  **({'P_z': (sz @ eta_eff) / float(n)} if eta_eff is not None else {}),
+                  **({'S_ent': S_mid} if want_entropy else {})))
     obs = (dict(sx=sx, sy=sy, sz=sz, sp=spv, sm=smv, phase=phase,
                 xy_corr=xy_last, loop_phase=loop_phase,
                 loop_winding=loop_winding, loop_phase_series=loop_phase_series,
@@ -358,7 +371,8 @@ def evolve_manybody(calib, psi0=None, t_grid=None, Om=None, delta=None,
                 link_pairs=link_pairs,
                 pauli_strings=pauli_series,
                 pauli_string_labels=([d['label'] for d in pauli_strings]
-                                     if pauli_strings else [])) if want_observables else None)
+                                     if pauli_strings else []),
+                **extra) if want_observables else None)
     return dict(
         t=t, pops=pops, states=states, method='manybody', backend=backend,
         pops_atom=pops_atom, S=S_mid, corr=corr, loss=loss, norms=norm,

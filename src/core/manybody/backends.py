@@ -84,6 +84,7 @@ TIME_BACKENDS = {
                                  ('svd_device','svd_device'), ('svd_driver','svd_driver'),
                                  ('tdvp_taylor_tol','taylor_tol'), ('tdvp_taylor_order','taylor_order'),
                                  ('krylov_dim','krylov_dim'), ('mps_order','mps_order'),
+                                 ('memory_budget_mb','memory_budget_mb'),
                                  ('checkpoint_every_ns','checkpoint_every_ns'),
                                  ('probe_steps','probe_steps')),
                              segments=True, return_state=True, pauli='mps',

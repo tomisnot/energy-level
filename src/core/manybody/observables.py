@@ -312,6 +312,25 @@ def _axis_name(raw):
     return axis
 
 
+def eta_pattern(calib, n, explicit=None):
+    """逐原子 ±1 图案：显式给优先，否则用 atoms[].delta_mhz 的符号。
+
+    全零（没有可用的静态失谐）时返回 None——P_z 没有定义，**不填 0 冒充**。
+    """
+    n = int(n)
+    if explicit is not None:
+        eta = np.asarray(explicit, float).reshape(-1)
+        if eta.size != n:
+            raise ValueError('manybody.eta 长度 %d ≠ 原子数 %d' % (eta.size, n))
+        return eta
+    atoms = (calib or {}).get('atoms') or []
+    if len(atoms) != n:
+        return None
+    signs = np.sign(np.asarray([float(a.get('delta_mhz', 0.0) or 0.0)
+                                for a in atoms], float))
+    return signs if np.any(signs) else None
+
+
 def normalize_pauli_strings(spec, n_atoms=None, err=None):
     """``manybody.pauli_strings`` → ``[{'label', 'terms'}]``，**当场校验**。
 

@@ -11,6 +11,10 @@ import torch
 from .tdvp_dense import build_mpo, expectation_pops as _np_pops
 from .local_expm import TAYLOR_MAX_ORDER
 
+#: Taylor 收敛判据每隔这么多阶查一次（每次查 = 一次全规约 + 一次 .item() 强制同步）。
+#: 少查只意味着多算两阶（更准），不会漏判；见 taylor_expm 里的注释。
+_TAYLOR_CHECK_EVERY = 4
+
 from .runtime import check_cancel as _check_cancel
 
 _FORMS = {'A': (1.0, 0.0), 'B': (0.0, 1.0), 'Th': (1.0, 1.0),
@@ -131,8 +135,12 @@ def _matvec_two_blas(ops, theta, local=None):
     out = tmp.reshape(chiL * d, Dm * d * chiR) @ RW2
     out = out.reshape(chiL, d, chiR, d).permute(0, 1, 3, 2)
     if local is not None:
-        add = torch.einsum('ljr,ij->lir', theta.reshape(chiL, d * d, chiR), local)
-        out = out + add.reshape(chiL, d, d, chiR)
+        if local.dim() == 1:
+            # 对角情形（Ω=0 的纯光移位）：一次广播乘就够，省掉 reshape+einsum+reshape+add 四次派发
+            out = out + theta * local.reshape(1, d, d, 1)
+        else:
+            add = torch.einsum('ljr,ij->lir', theta.reshape(chiL, d * d, chiR), local)
+            out = out + add.reshape(chiL, d, d, chiR)
     return out
 
 
@@ -154,7 +162,10 @@ def _matvec_one_blas(ops, theta, local=None):
     tmp = tmp1.reshape(chiL * d, Dm * chiR)
     out = (tmp @ R2).reshape(chiL, d, chiR)
     if local is not None:
-        out = out + torch.einsum('ljr,ij->lir', theta, local)
+        if local.dim() == 1:
+            out = out + theta * local.reshape(1, d, 1)
+        else:
+            out = out + torch.einsum('ljr,ij->lir', theta, local)
     return out
 
 
@@ -171,13 +182,21 @@ def taylor_expm(matvec, theta, alpha, tol=1e-6, max_order=TAYLOR_MAX_ORDER):
         return theta.clone(), 0
     out = theta.clone()
     term = theta.clone()
-    for k in range(1, int(max_order) + 1):
+    last = int(max_order)
+    for k in range(1, last + 1):
+        # 原地累加：``out + term`` / ``term * (a/k)`` 每阶各多开一块 θ 大小的临时量，
+        # 每步 161 次局域传播 × 约 8 阶 = 上千次多余分配/kernel 启动。matvec 返回新张量，
+        # 所以 next(term) 可以安全地原地缩放与累加（数学完全一致）。
         term = matvec(term)
-        term = term * (alpha / k)
-        out = out + term
-        if torch.linalg.vector_norm(term).item() <= tol * norm0:
-            return out, k
-    return None, int(max_order)
+        term.mul_(alpha / k)
+        out.add_(term)
+        # 收敛判据每 _TAYLOR_CHECK_EVERY 阶查一次：每次查要一次全规约 + 一次 .item()
+        # 的强制同步（实测约 6 个 kernel + 73 µs 同步），逐步查是这里最大的 CPU 开销之一。
+        # 少查几次只是多算几阶（更准），不会漏判。
+        if k % _TAYLOR_CHECK_EVERY == 0 or k == last:
+            if torch.linalg.vector_norm(term).item() <= tol * norm0:
+                return out, k
+    return None, last
 
 
 def lanczos_expm(matvec, theta, alpha, krylov_dim=20, tol=1e-10):
@@ -289,9 +308,11 @@ def two_site_step(mps, i, W, LP, RP, alpha, chi_max=200, truncerr=1e-10,
                                         driver=svd_driver)
         else:
             U, S, Vh = torch.linalg.svd(mat, full_matrices=False)
-        S_np = S.detach().cpu().numpy()
-        keep = int(np.sum(S_np > max(truncerr * S_np[0], 1e-12)))
-        keep = max(1, min(int(chi_max), keep, len(S_np)))
+        # keep 在 device 上数：旧写法 ``S.detach().cpu().numpy()`` 每步把 240 个 float
+        # 拉回主机再做 numpy 求和（81 次/步），换成一个标量的 .item()。
+        thr = torch.clamp(truncerr * S[0], min=1e-12)
+        keep = int(torch.count_nonzero(S > thr).item())
+        keep = max(1, min(int(chi_max), keep, int(S.numel())))
         U = U[:, :keep]
         S = S[:keep]
         Vh = Vh[:keep, :]
@@ -314,6 +335,9 @@ def one_site_step(mps, j, W, LP, RP, alpha, taylor_tol=1e-6,
 
 
 def _two_site_local(hi, hj):
+    if hi.dim() == 1 and hj.dim() == 1:
+        # 对角：两站点空间的 4 个对角元就是 h_i[s] + h_j[s']，直接拼，不用 kron
+        return (hi.reshape(2, 1) + hj.reshape(1, 2)).reshape(4)
     eye = torch.eye(2, dtype=hi.dtype, device=hi.device)
     return torch.kron(hi, eye) + torch.kron(eye, hj)
 

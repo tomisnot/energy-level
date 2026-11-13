@@ -135,6 +135,8 @@ CONFIG_SCHEMA_MB = {
     'manybody.truncerr': dict(
         type='float', default=1e-10, lo=0.0, hi=1e-2,
         desc='MPS **截断目标**（丢弃权重/相对奇异值阈值，越小越准越慢）。'
+             '⚠ float32/complex64 的噪声底约 1e-7：构建设置低于 1e-6 会自动提到 1e-6 '
+             '并写 warning（保留 1e-10 只会在键里留下纯噪声态）。'
              '⚠ 与截断**守卫**不同：守卫是 TeNPy 的 max_trunc_err，任何一次 sweep '
              '超阈值就**中止**（默认严格，本仓不开放）。中止是正确的——放宽只会得到'
              '"看起来正常、实际未 χ 收敛"的结果（实测：N=48 χ=128 放宽后能隙偏 36%，'
@@ -184,9 +186,15 @@ CONFIG_SCHEMA_MB = {
         desc='ED 维度上限（solver=auto 据此在 ED 与 TDVP 间路由）'),
     'manybody.drive_segments': dict(
         type='list', default=None,
-        desc='分段常数驱动 [{t0,Om:[…],phase:[…],delta:[…]},…]（缺省=静态，用 atoms 的 Ω/δ）。'
-             '结构在 build 阶段当场校验（schema_mb.validate_drive_segments）：'
-             'Om 为幅值、phase 为弧度，Om/delta/phase 为长度=原子数的数值序列'),
+        desc='驱动规格。旧整表：[{t0,Om:[…],phase:[…],delta:[…]},…]；'
+             '紧凑规格（v5 D1，<1 KB）：{kind:"exp",delta0_mhz,tau_ns,t0_ns,eta:[±1…],t_max_ns} '
+             '或 {kind:"linear",points:[[t_ns,delta0_mhz],…],eta:[…]}；'
+             '逐原子 delta_i(t)=2*delta0(t)*eta_i，Omega 为常数标量。'
+             '紧凑规格只接 ed/tdvp-dense/tdvp-cuda，且不再按控制点切步。'),
+    'manybody.eta': dict(
+        type='list', default=None,
+        desc='逐原子 ±1 图案（长度=原子数），用于把逐原子 ⟨σz_i⟩ 合成 P_z=(1/N)Ση_i⟨σz_i⟩。'
+             '缺省时从 calib.atoms[].delta_mhz 的符号推（全零则不输出 P_z）'),
     'manybody.drive_interp': dict(
         type='str', enum=['left', 'midpoint'], default='left',
         desc='分段驱动取值规则：left=每段左端点常数值（默认，逐位兼容旧结果）；'
@@ -239,8 +247,9 @@ CONFIG_SCHEMA_MB = {
         type='str', default='cuda',
         desc='GPU 多体后端设备（如 cuda、cuda:0）；CPU 后端忽略'),
     'manybody.svd_device': dict(
-        type='str', enum=['cpu','cuda'], default='cpu',
-        desc='tdvp-cuda 的 SVD 设备；默认 CPU，传播和环境收缩仍在 GPU'),
+        type='str', enum=['cpu','cuda'], default='cuda',
+        desc='tdvp-cuda 的 SVD 设备；默认 cuda（同任务约快 4.6×）。'
+             'CPU SVD 只在 complex128 大 χ 时可能更快，需实测'),
     'manybody.tdvp_taylor_tol': dict(
         type='float', default=None, lo=1e-14, hi=1e-2,
         desc='局域传播子容差（Taylor 最后一项 / Lanczos 收敛）；None 按精度选择 c64=2e-7 / c128=1e-10。'
@@ -292,13 +301,51 @@ def validate_drive_segments(segments, n_atoms=None, err=None):
         err = ValueError
     if segments is None:
         return None
+    n = None if n_atoms is None else int(n_atoms)
+    if isinstance(segments, dict):
+        # v5 D1 紧凑规格：eta 共享一个标量时间函数，载荷 <1 KB。
+        spec = dict(segments)
+        kind = spec.get('kind')
+        if kind not in ('exp', 'linear'):
+            raise err('紧凑 drive_segments 的 kind 只支持 exp/linear，得到 %r' % (kind,))
+        eta = spec.get('eta')
+        if not isinstance(eta, (list, tuple)):
+            raise err('紧凑规格需要 eta 列表（长度=原子数，逐原子 ±1 符号）')
+        if n is not None and len(eta) != n:
+            raise err('紧凑规格 eta 长度 %d ≠ 原子数 %d' % (len(eta), n))
+        if not all(_num(x) for x in eta):
+            raise err('紧凑规格 eta 须全为数值')
+        if kind == 'exp':
+            if not _num(spec.get('delta0_mhz')):
+                raise err('紧凑 exp 需要数值 delta0_mhz')
+            if not _num(spec.get('tau_ns')) or float(spec['tau_ns']) <= 0:
+                raise err('紧凑 exp 需要正数 tau_ns')
+            if spec.get('t0_ns') is not None and (not _num(spec['t0_ns'])
+                                                  or float(spec['t0_ns']) < 0):
+                raise err('紧凑 exp 的 t0_ns 须为 ≥0 数值')
+        else:
+            pts = spec.get('points')
+            if not isinstance(pts, (list, tuple)) or len(pts) < 2:
+                raise err('紧凑 linear 需要至少两个 [t_ns, delta0_mhz] 控制点')
+            prev = -1.0
+            for p in pts:
+                if (not isinstance(p, (list, tuple)) or len(p) != 2
+                        or not _num(p[0]) or not _num(p[1]) or float(p[0]) < prev):
+                    raise err('紧凑 linear 的控制点须按 t 单调：[[t_ns, delta0_mhz], …]')
+                prev = float(p[0])
+        for key in ('omega_mhz', 'phase_rad'):
+            if spec.get(key) is not None and not _num(spec[key]):
+                raise err('紧凑规格 %s 须为数值' % key)
+        if spec.get('t_max_ns') is not None and (not _num(spec['t_max_ns'])
+                                                 or float(spec['t_max_ns']) < 0):
+            raise err('紧凑规格 t_max_ns 须为 ≥0 数值')
+        return spec
     if not isinstance(segments, (list, tuple)):
-        raise err('manybody.drive_segments 须是 list（得到 %s）'
+        raise err('manybody.drive_segments 须是 list（旧整表）或 dict（紧凑规格），得到 %s'
                   % type(segments).__name__)
     if not segments:
         raise err('manybody.drive_segments 不能是空 list'
                   '（要静态驱动请设为 None / 不设）')
-    n = None if n_atoms is None else int(n_atoms)
     for i, s in enumerate(segments):
         tag = 'segment[%d]' % i
         if not isinstance(s, dict):

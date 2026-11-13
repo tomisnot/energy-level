@@ -32,6 +32,17 @@ def make_mps_state(psi, order, charge_sector=None):
     snapshot = psi.copy()
     if snapshot.L > 1:
         snapshot.canonical_form(renormalize=False, cutoff=0.)
+    # 收敛/正交化后的优化器态可能带 1e-1 量级的范数偏差（v5 D8）。返回的原生态
+    # 必须是可当态矢用的归一态：偏差超出数值容差就在**副本**上重新归一，
+    # 不动调用方的优化器状态。
+    norm2 = float(np.real(snapshot.overlap(snapshot)))
+    if not np.isfinite(norm2) or norm2 <= 0.0:
+        raise ValueError('make_mps_state：态零范数或非有限（不会静默丢弃）')
+    if abs(norm2 - 1.0) > 1e-8:
+        # TeNPy 的 renormalize=True 只把范数变化记进 .norm，**不重置**为 1；
+        # 必须显式 .norm=1.0，重叠才会是 1。
+        snapshot.canonical_form(renormalize=True, cutoff=0.)
+        snapshot.norm = 1.0
     state = dict(kind='mps', backend='tenpy', version=1, psi=snapshot,
                  order=list(map(int, order)), local_basis=['g', 'r'],
                  charge_sector=charge_sector)

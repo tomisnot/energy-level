@@ -334,6 +334,39 @@ def sweep(mps, W, LP, RP, dt_ns, chi_max=200, truncerr=1e-10,
                               None if local is None else local[i])
 
 
+def exchange_mpo(calib, n, order=None):
+    """静态交换项（I2）的 MPO：E_xy 是「不含驱动场」的 ⟨H_XY⟩。
+
+    calib 没开 I2 时返回空耦合的 W（期望值恒 0）；调用方据此决定是否输出。
+    """
+    from .couplings import active_terms
+    from .dmrg import terms_from_calib
+    if 'I2' not in active_terms(calib):
+        return None          # 没有交换项：不输出 E_xy（不填 0 冒充物理量）
+    selected = dict(calib, terms=['I2'])
+    _order, onsite0, couplings, _info = terms_from_calib(
+        selected, np.zeros(int(n), complex), np.zeros(int(n)), np.zeros(int(n)),
+        order=order)
+    return build_mpo(onsite0, couplings, int(n))
+
+
+def expect_mpo(mps, W):
+    """<ψ|H_MPO|ψ>（归一 MPS；W 与 mps 同序）。"""
+    n = len(mps.B)
+    if n == 0:
+        return 0.0 + 0.0j
+    # 左环境 L[ket_bond, bra_bond, mpo_bond]：归一 MPS 的 bra/ket 虚拟键不同，
+    # 不能用单键环境（会少乘一次基变换）。逐站点收缩是 O(N χ³ W)。
+    L = np.zeros((1, 1, W[0].shape[0]), complex)
+    L[0, 0, 0] = 1.0
+    for i in range(n):
+        B = np.asarray(mps.get_B(i, 'A'), complex)
+        T = np.einsum('abu,asr->bsur', L, B)
+        T = np.einsum('bsur,btq->sturq', T, B.conj())
+        L = np.einsum('sturq,uvst->rqv', T, W[i])
+    return complex(L[0, 0, 0])
+
+
 def expectation_pops(mps, op=NMAT):
     n = len(mps.B)
     out = np.zeros(n, dtype=float)
@@ -650,7 +683,7 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
                       link_pairs=None, loops=None, plan=None, return_state=False,
                       charge_sector=None, pauli_strings=None, drive_interp='left',
                       checkpoint_out=None, checkpoint_every_ns=None, probe_steps=0,
-                      cancel=None, **kwargs):
+                      cancel=None, eta=None, **kwargs):
     """Dense CPU two-site TDVP (finite open chain; no charge/corr).
 
     Supports piecewise-constant drive segments and arbitrary Pauli strings.
@@ -702,6 +735,10 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
         mps, psi0_conversion = dense_state_from_spec(
             psi0, n, order, chi_max=chi_max, truncerr=truncerr)
     LP, RP = init_env(mps, W)
+    from .observables import eta_pattern
+    eta_eff = eta_pattern(calib, n, eta) if want_observables else None
+    # E_xy = 不含驱动场的交换项 ⟨H_XY⟩（与驱动/失谐无关）。
+    W_xy = exchange_mpo(calib, n, order=order) if want_observables else None
 
     def _local_at(mid):
         """MPS 顺序的逐站点局域 2x2（δ/Ω），与 build_mpo 的 onsite 同一公式。"""
@@ -716,6 +753,7 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
     n_t = len(t)
     pops = np.zeros((n_t, n), float)
     ent = np.zeros(n_t, float)
+    e_xy = np.zeros(n_t, float)
     obs_series = None
     if want_observables:
         obs_series = {k: np.zeros((n_t, n), complex)
@@ -740,6 +778,8 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
     def _record(k):
         pops[k] = _pops_atom()
         ent[k] = entropy_mid(mps) if want_entropy else 0.0
+        if W_xy is not None:
+            e_xy[k] = float(np.real(expect_mpo(mps, W_xy)))
         if obs_series is not None:
             o = _observables_local(mps, n)
             for key in ('sx', 'sy', 'sz', 'sp', 'sm', 'phase'):
@@ -869,6 +909,13 @@ def evolve_tdvp_dense(calib, psi0=None, t_grid=None, Om=None, delta=None,
     obs = None
     if obs_series is not None:
         obs = dict(obs_series)
+        obs['n_exc'] = pops.sum(axis=1)
+        if W_xy is not None:
+            obs['E_xy'] = e_xy
+        if eta_eff is not None:
+            obs['P_z'] = (obs_series['sz'] @ eta_eff) / float(n)
+        if want_entropy:
+            obs['S_ent'] = ent
     if pauli_series is not None:
         if obs is None:
             obs = {}

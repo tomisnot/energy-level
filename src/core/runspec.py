@@ -685,6 +685,11 @@ def evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
             return fn(run, progress_arr=progress_arr, log=log)
         # 多体含时：唯一分派表取 engine_fn(meth,'many')；分支只备料（透传 calib/驱动/psi0）
         fn = engine_fn(meth, 'many')
+        # 取消令牌是**调用期参数**，不是选项：它内部持有 threading.Event（带 Lock），
+        # 一旦随 used_options 进结果，artifact 落盘的 pickle 就会失败
+        # （实测报 "cannot pickle '_thread.lock' object"，一次成功的演化被记成 failed）。
+        # 所以 ck 只进本次调用的 kwargs，不进 used_options。
+        ck = {}
         if cancel is not None:
             ck, _dropped = _filter_kw(fn, {'cancel': cancel})
             ek.update(ck)
@@ -696,7 +701,7 @@ def evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
                   plan=run.get('hamiltonian_plan'), **ek)
         result['requested_backend'] = run.get('method_in', meth)
         result['resolved_backend'] = meth
-        result['used_options'] = dict(ek)
+        result['used_options'] = {k: v for k, v in ek.items() if k not in ck}
         return result
     tb = bool(run['two_body'])
     # 引擎函数来自**唯一分派表**；下面的分支只负责"给这个引擎备料"
@@ -841,6 +846,24 @@ def result_summary(run, res, top_n=8, want_labels=None):
         out['probe'] = probe
     if err.get('checkpoint'):
         out['checkpoint'] = err['checkpoint'].get('file')
+    # D4：mps_order 必须随摘要回显，别让调用方默认它是恒等排列。
+    if err.get('mps_order') is not None:
+        out['mps_order'] = list(err['mps_order'])
+    # D3：逐帧 E_xy/P_z/n_exc/S_ent（少量帧，按 64 点抽样，另给终值）。
+    manifest = res.get('observables') or {}
+    series = {}
+    for key in ('E_xy', 'P_z', 'n_exc', 'S_ent'):
+        values = manifest.get(key)
+        if values is None:
+            continue
+        arr = np.real(np.asarray(values)).reshape(-1).astype(float)
+        if not arr.size:
+            continue
+        step = max(1, arr.size // 64)
+        series[key] = [round(float(v), 6) for v in arr[::step]]
+        series[key + '_final'] = round(float(arr[-1]), 6)
+    if series:
+        out['observables'] = series
     if want_labels:
         sel = {}
         for frag in want_labels:

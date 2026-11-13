@@ -17,7 +17,8 @@ from .dmrg import (terms_from_calib, cluster_model, dmrg_run,
 from .state import (product_vectors, make_mps_state, validate_mps_state,
                    mps_tensors_from_spec, save_state_checkpoint)
 from .matrix_free import check_number_conserving
-from .observables import loop_observables, link_loop_observables, PauliPlan
+from .observables import (eta_pattern, loop_observables, link_loop_observables,
+                          PauliPlan)
 
 __all__ = ['evolve_mps']
 
@@ -61,7 +62,7 @@ def _compile_link_groups(order, link_pairs):
 
 def _measure(psi, order, n, cut, want_corr, want_observables=False,
              want_xy=False, link_pairs=None, link_groups=None, timing=None,
-             want_entropy=True):
+             want_entropy=True, model_xy=None, eta=None):
     """MPS 顺序测量并映射回原子顺序。"""
     # Local MPS contractions assume canonical tensors.  Finite precision in
     # TDVP can invalidate that assumption even with an exact U(1) charge.
@@ -122,6 +123,13 @@ def _measure(psi, order, n, cut, want_corr, want_observables=False,
             timing['link_measure_s'] += time.perf_counter() - t_stage
         obs = dict(sx=sx, sy=sy, sz=sz, sp=sp, sm=sm,
             phase=phase, xy_corr=xy, link_corr=links)
+        obs['n_exc'] = float(np.sum(p_atom))
+        if eta is not None:
+            obs['P_z'] = float(np.dot(np.asarray(eta, float), sz) / n)
+        if want_entropy:
+            obs['S_ent'] = float(S)
+        if model_xy is not None:
+            obs['E_xy'] = float(np.real(model_xy.H_MPO.expectation_value(psi)))
     norm = float(np.real(psi.overlap(psi)))
     if not np.isfinite(norm) or norm <= 0:
         raise RuntimeError('MPS norm measurement is non-finite or non-positive')
@@ -140,7 +148,7 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
                max_step_ns=None,
                charge_sector=None, return_state=False, krylov_dim=20, krylov_tol=1e-10,
                adaptive_switch_chi=16, adaptive_min_steps=1, mps_order=None,
-               pauli_strings=None, checkpoint_out=None,
+               pauli_strings=None, checkpoint_out=None, eta=None,
                **kwargs):
     """用 TeNPy 的 TEBD 或两站点 TDVP 演化多体二能级阵列。
 
@@ -231,6 +239,14 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
         pauli_plan = PauliPlan(n, mapped, kind='mps')
     conserve = 'Sz' if charge_sector is not None else None
     model = cluster_model(onsite, couplings, conserve=conserve)
+    # E_xy：静态交换项（I2），与驱动/失谐无关；没有 I2 时不给（不填 0 冒充）。
+    eta_eff = eta_pattern(calib, n, eta) if want_observables else None
+    model_xy = None
+    if want_observables and 'I2' in active_terms(selected):
+        _, onsite_xy, couplings_xy, _ = terms_from_calib(
+            dict(selected, terms=['I2']), np.zeros(n, complex), np.zeros(n),
+            np.zeros(n), order=order)
+        model_xy = cluster_model(onsite_xy, couplings_xy, conserve=conserve)
     model_build_s = time.perf_counter() - t_model0
     if alg == 'tebd':
         max_range = max((b - a for _c, a, _oa, b, _ob in couplings), default=1)
@@ -296,7 +312,14 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
         obs_series = dict(sx=np.zeros((len(t), n)), sy=np.zeros((len(t), n)),
                           sz=np.zeros((len(t), n)), sp=np.zeros((len(t), n), complex),
                           sm=np.zeros((len(t), n), complex),
-                          phase=np.full((len(t), n), np.nan))
+                          phase=np.full((len(t), n), np.nan),
+                          n_exc=np.zeros(len(t)))
+        if model_xy is not None:
+            obs_series['E_xy'] = np.zeros(len(t))
+        if eta_eff is not None:
+            obs_series['P_z'] = np.zeros(len(t))
+        if want_entropy:
+            obs_series['S_ent'] = np.zeros(len(t))
     link_series = (np.full((len(t), len(link_pairs)), np.nan + 0j, complex)
                    if link_pairs is not None else None)
     pauli_series = (np.zeros((len(t), len(pauli_strings)), complex)
@@ -314,15 +337,17 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
             want_observables, want_xy=(want_observables and want_xy_corr
                                        and k == len(t) - 1),
             link_pairs=link_pairs, link_groups=link_groups, timing=timing,
-            want_entropy=want_entropy)
+            want_entropy=want_entropy, model_xy=model_xy, eta=eta_eff)
         pops_atom[k] = pa
         S[k] = ss if want_entropy else 0.0
         norms[k] = nn
         if cc is not None:
             corr_last = cc
         if oo is not None:
-            for key in ('sx', 'sy', 'sz', 'sp', 'sm', 'phase'):
-                obs_series[key][k] = oo[key]
+            for key in ('sx', 'sy', 'sz', 'sp', 'sm', 'phase',
+                        'E_xy', 'P_z', 'n_exc', 'S_ent'):
+                if key in oo and oo[key] is not None:
+                    obs_series[key][k] = oo[key]
             if oo['xy_corr'] is not None:
                 xy_last = oo['xy_corr']
             if oo.get('link_corr') is not None:

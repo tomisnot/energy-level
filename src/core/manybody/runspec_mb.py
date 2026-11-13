@@ -762,6 +762,13 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
             memory_budget_mb=p.get('manybody.memory_budget_mb'),
             calib=calib, terms=terms)
     segments = validate_drive_segments(p.get('manybody.drive_segments'), n)
+    if isinstance(segments, dict):
+        module = TIME_BACKENDS[solver].module
+        if module not in ('engine_ed', 'tdvp_dense', 'tdvp_cuda'):
+            raise ConfigConflict(
+                '紧凑 manybody.drive_segments（kind=exp/linear）只接 ed / tdvp-dense / '
+                'tdvp-cuda；%s 需要旧的整表规格' % solver,
+                keys=('manybody.drive_segments', 'manybody.solver'))
     drive_interp = mb_get(p, 'manybody.drive_interp') or 'left'
     if drive_interp not in ('left', 'midpoint'):
         raise ConfigConflict('manybody.drive_interp 须为 left/midpoint，得到 %r'
@@ -824,6 +831,13 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
         warnings.append('[多体装配] %s：dim %d → %d' %
                         (plan['constraint']['kind'], plan['full_dim'], plan['dim']))
     ek = _backend_options(p, solver, ed_max_dim)
+    # float32 的 SVD 噪声底约 1e-7；1e-10 的截断会把纯噪声态留在键里。
+    dtype_eff = str(ek.get('dtype') or '')
+    if dtype_eff == 'float32' and float(ek.get('truncerr', 1e-10)) < 1e-6:
+        warnings.append('[精度] dtype=float32 时 truncerr 从 %g 提到 1e-6'
+                        '（complex64 的噪声底约 1e-7；模型默认仍记 1e-10）'
+                        % float(ek.get('truncerr')))
+        ek['truncerr'] = 1e-6
     if pauli_specs:
         # 规范化后的 [{'label','terms'}] 才是引擎要的形状（原始快照里可能是
         # 纯列表/带 label 的 dict 混写），所以在这里覆盖，不走 options 直通。
@@ -864,6 +878,16 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
         for pair in required:
             if pair not in link_pairs and (pair[1], pair[0]) not in link_pairs:
                 link_pairs.append(pair)
+    eta = p.get('manybody.eta')
+    if eta is not None:
+        eta = [float(x) for x in eta]
+        if len(eta) != n:
+            raise ConfigConflict('manybody.eta 长度 %d ≠ 原子数 %d' % (len(eta), n),
+                                 keys=('manybody.eta',))
+        eta_kw, eta_dropped = _filter_kw(engine_fn(solver, 'many'), {'eta': eta})
+        ek.update(eta_kw)
+        if eta_dropped:
+            warnings.append('[观测量] %s 不接收 eta：P_z 不会输出' % solver)
     if 'manybody.want_observables' in p:
         ek['want_observables'] = bool(p.get('manybody.want_observables'))
     if loops is not None:
@@ -881,6 +905,7 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
         'build_receipt': calib_receipt(calib),
         'hamiltonian_plan': plan, 'plan_summary': plan_summary(plan),
         'n_atoms': n, 'dim': plan['dim'], 'full_dim': 1 << n,
+        'eta': ([float(x) for x in eta] if eta is not None else None),
         'psi0': psi0, 'Om': Om, 'delta': delta, 'gamma': gamma,
         'quench': quench_meta,
         'segments': segments,

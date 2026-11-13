@@ -109,6 +109,11 @@ def describe_result(result, calib=None, *, loss_kind='norm_drift', approximation
            if time_pauli else {}))
     add('pauli_strings', 'pauli_string_expectation', ('string',), '1',
         summary=dict(mode='head', n=12, labels='pauli_string_labels'))
+    # 制备类实验的标准观测量（v5 D3）：交换能、交错极化、激发数、中点熵。
+    add('observables.E_xy', 'exchange_energy', ('time',), 'MHz')
+    add('observables.P_z', 'staggered_polarization', ('time',), '1')
+    add('observables.n_exc', 'excitation_number', ('time',), '1')
+    add('observables.S_ent', 'entanglement_entropy', ('time',), 'nat')
     add('observables.loop_phase', 'loop_phase', ('loop',), 'rad')
     add('observables.loop_winding', 'loop_winding', ('loop',))
     if out.get('loss') is not None:
