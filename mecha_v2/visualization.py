@@ -77,6 +77,113 @@ def project_drives(run, config):
     return traces
 
 
+#: Per-algorithm card fields: (label, source, key, unit).  Declarations live
+#: here, not in the frontend, so a new backend only adds one row.
+_ALGORITHM_CARD = {
+    'tdvp-dense': (('步长', 'ek', 'max_step_ns', 'ns'),
+                   ('χ', 'ek', 'chi_max', None),
+                   ('截断', 'ek', 'truncerr', None),
+                   ('Krylov', 'ek', 'krylov_dim', None)),
+    'tdvp-cuda': (('步长', 'ek', 'max_step_ns', 'ns'),
+                  ('χ', 'ek', 'chi_max', None),
+                  ('截断', 'ek', 'truncerr', None),
+                  ('dtype', 'ek', 'dtype', None),
+                  ('SVD', 'ek', 'svd_device', None),
+                  ('Krylov', 'ek', 'krylov_dim', None)),
+    'tebd': (('步长', 'ek', 'max_step_ns', 'ns'),
+             ('χ', 'ek', 'chi_max', None),
+             ('截断', 'ek', 'truncerr', None),
+             ('sweeps', 'ek', 'max_sweeps', None)),
+    'tdvp': (('步长', 'ek', 'max_step_ns', 'ns'),
+             ('χ', 'ek', 'chi_max', None),
+             ('截断', 'ek', 'truncerr', None),
+             ('Krylov', 'ek', 'krylov_dim', None)),
+    'tdvp-single': (('步长', 'ek', 'max_step_ns', 'ns'),
+                    ('χ', 'ek', 'chi_max', None),
+                    ('截断', 'ek', 'truncerr', None)),
+    'tdvp-adaptive': (('步长', 'ek', 'max_step_ns', 'ns'),
+                      ('χ', 'ek', 'chi_max', None),
+                      ('切单站点 χ', 'ek', 'adaptive_switch_chi', None),
+                      ('截断', 'ek', 'truncerr', None)),
+    'tdvp-mpo': (('步长', 'ek', 'max_step_ns', 'ns'),
+                 ('χ', 'ek', 'chi_max', None),
+                 ('截断', 'ek', 'truncerr', None),
+                 ('Krylov', 'ek', 'krylov_dim', None)),
+    'tdvp-trajectories': (('步长', 'ek', 'max_step_ns', 'ns'),
+                          ('χ', 'ek', 'chi_max', None),
+                          ('截断', 'ek', 'truncerr', None),
+                          ('轨迹数', 'ek', 'n_trajectories', None)),
+    'peps-real-time': (('步长', 'ek', 'max_step_ns', 'ns'),
+                       ('χ', 'ek', 'chi_max', None),
+                       ('截断', 'ek', 'truncerr', None)),
+    'ed': (('ED 维度上限', 'ek', 'max_dim', None),
+           ('记录态矢', 'ek', 'record_psi', None)),
+    'classical-spin': (('步长', 'ek', 'max_step_ns', 'ns'),
+                       ('阻尼', 'ek', 'damping', None)),
+    'dmrg': (('χ', 'dmrg', 'chi_max', None),
+             ('sweeps', 'dmrg', 'max_sweeps', None),
+             ('截断', 'dmrg', 'truncerr', None),
+             ('dtype', 'run', 'mps_dtype', None),
+             ('激发态', 'dmrg', 'n_excited', None),
+             ('χ 对照', 'dmrg', 'chi_sweep', None)),
+    'idmrg': (('χ', 'run', 'chi_max', None),
+              ('sweeps', 'run', 'max_sweeps', None),
+              ('截断', 'run', 'truncerr', None),
+              ('dtype', 'run', 'mps_dtype', None)),
+}
+
+_ALGORITHM_NAME = {
+    'tdvp-dense': 'TDVP · CPU 稠密', 'tdvp-cuda': 'TDVP · CUDA',
+    'tdvp': 'TDVP · TeNPy', 'tebd': 'TEBD · TeNPy',
+    'tdvp-single': '单站点 TDVP', 'tdvp-adaptive': '自适应 TDVP',
+    'tdvp-mpo': 'MPO-TDVP', 'tdvp-trajectories': '量子轨迹',
+    'peps-real-time': 'PEPS 实时演化', 'ed': 'ED 精确传播',
+    'dmrg': '有限 DMRG', 'idmrg': '无限 iDMRG',
+    'classical-spin': '经典自旋',
+}
+
+
+def _card_number(value):
+    if isinstance(value, bool):
+        return '开' if value else '关'
+    if isinstance(value, (list, tuple)):
+        return '[' + ', '.join(_card_number(x) for x in value) + ']'
+    if isinstance(value, float):
+        if value != 0.0 and (abs(value) < 1e-3 or abs(value) >= 1e5):
+            return '%.2e' % value
+        return '%g' % value
+    return str(value)
+
+
+def algorithm_view(run, config):
+    """Declared key parameters of the algorithm that actually ran (card)."""
+    run = run or {}
+    method = str(run.get('method') or '')
+    table = _ALGORITHM_CARD.get(method)
+    if table is None and run.get('nbody') == 'many' and not run.get('equilibrium'):
+        table = _ALGORITHM_CARD['tdvp']
+    if not table:
+        return None
+    ek = dict(run.get('engine_kwargs') or {})
+    for key, value in (config or {}).items():
+        if key.startswith('manybody.'):
+            suffix = key.split('.', 1)[1]
+            if suffix not in ek:
+                ek[suffix] = value
+    sources = {'ek': ek, 'dmrg': run.get('dmrg') or {}, 'run': run}
+    from src.core.manybody.schema_mb import mb_get
+    params = []
+    for label, source, key, unit in table:
+        value = (sources.get(source) or {}).get(key)
+        if value is None:
+            value = mb_get(config, 'manybody.' + key)
+        if value is None:
+            continue
+        params.append(dict(label=label, value=_card_number(value), unit=unit))
+    return dict(name=method, label=_ALGORITHM_NAME.get(method, method),
+                params=params) if params else None
+
+
 def project_input_view(run, config):
     """Declared input view shared by the run card and MCP-side summaries.
 
@@ -110,6 +217,7 @@ def project_input_view(run, config):
         },
         'drives_preview': (drive['traces'] if drive is not None
                            else project_drives(run or {}, config or {})),
+        'algorithm': algorithm_view(run, config),
     }
 
 
