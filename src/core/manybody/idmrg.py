@@ -21,6 +21,8 @@ Spec (JSON-friendly)::
 direction is periodic by construction.  A circumference is encoded by the
 intra-cell terms (present = periodic cylinder, absent = open strip).
 """
+import os
+
 import numpy as np
 
 __all__ = ['validate_infinite_spec', 'infinite_model', 'idmrg_ground_state',
@@ -272,7 +274,8 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
                            mps_dtype=mps_dtype)
     from tenpy.networks.mps import MPS
     from tenpy.algorithms.dmrg import TwoSiteDMRGEngine
-    from .runtime import check_cancel, report_progress
+    from tenpy.tools.optimization import temporary_level
+    from .runtime import blas_thread_limit, check_cancel, report_progress
     check_cancel(progress_arr)
     p_state = ([1] * charge_sector + [0] * (n - charge_sector)
                if charge_sector is not None else [0] * n)
@@ -289,10 +292,16 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
             return out
 
     opts = dict(max_sweeps=int(max_sweeps), min_sweeps=2, mixer=bool(mixer),
+                combine=True,
                 trunc_params=dict(chi_max=int(chi_max),
                                   trunc_cut=float(truncerr)))
-    eng = CancellableDMRG(psi, model, opts)
-    E, psi = eng.run()
+    try:
+        opt_level = int(os.environ.get('EL_DMRG_OPT_LEVEL', '2'))
+    except ValueError:
+        opt_level = 2
+    with temporary_level(opt_level), blas_thread_limit('EL_DMRG_BLAS_THREADS'):
+        eng = CancellableDMRG(psi, model, opts)
+        E, psi = eng.run()
     psi = psi.copy()
     psi.canonical_form(renormalize=False)
     pauli_vals, pauli_labels = _pauli_expectation(

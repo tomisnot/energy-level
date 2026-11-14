@@ -62,6 +62,27 @@ def guard_local_norms(site_norms, *, backend, t_ns, chi, tol):
     return dev
 
 
+def blas_thread_limit(env_name='EL_DMRG_BLAS_THREADS'):
+    """Opt-in BLAS thread cap (process-global; no env = unchanged).
+
+    Small tensor-network matrices are often faster with 1 thread; large ones
+    with more.  The caller owns the policy through the environment variable.
+    """
+    import os
+    from contextlib import nullcontext
+    raw = os.environ.get(env_name)
+    if not raw:
+        return nullcontext()
+    try:
+        from threadpoolctl import threadpool_limits
+        n = int(raw)
+        if n <= 0:
+            return nullcontext()
+        return threadpool_limits(limits=n)
+    except Exception:                                     # noqa: BLE001
+        return nullcontext()
+
+
 def check_cancel(progress_arr=None, cancel=None):
     """任一通道请求取消就抛出 RunCancelled（协作式，在安全点调用）。"""
     if progress_arr is not None and float(progress_arr[1]) != 0:

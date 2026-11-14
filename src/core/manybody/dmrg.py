@@ -14,6 +14,8 @@ SSE-QMC 并列）。吃 TeNPy 的 `CouplingMPOModel`+`TwoSiteDMRGEngine`，专�
 判据 `checks/equibench_dmrg_selfcheck.py` 把 `full_H`（稠密 2^N）同时喂 DMRG / TeNPy
 ExactDiag / 我们的 ED / 我们的 GPU 批量 —— 四方对齐即证明本后端正确（与约定映射无关）。
 """
+import os
+
 import numpy as np
 
 
@@ -357,10 +359,12 @@ def cluster_model(onsite, couplings, conserve=None, extra_onsite=None, *, mps_dt
             self.add_onsite(delta, 0, 'Nhat')
             for coeff, op in (extra_onsite or []):
                 self.add_onsite(np.asarray(coeff, complex), 0, op)
-            # Keep zero-valued P/M channels in the MPO graph.  TeNPy cannot infer the
-            # terminal charge leg for a pure diagonal one-site model otherwise.
-            self.add_onsite(om2, 0, 'P')
-            self.add_onsite(np.conj(om2), 0, 'M')
+            # Ω=0 时 P/M 通道全零；保留它们只为给“全零 H”一个终端电荷腿。
+            # 有 δ/耦合时 MPO 自己能定终端腿，删掉零通道可把 MPO 键维从 4 降到 3
+            # （两站点 matvec 直接受益）；全零 H 已用 delta[0]=1e-15 兜底。
+            if np.any(om2):
+                self.add_onsite(om2, 0, 'P')
+                self.add_onsite(np.conj(om2), 0, 'M')
             for (opA, opB, m), arr in groups.items():
                 if np.any(arr):
                     self.add_coupling(arr, 0, opA, 0, opB, m)
@@ -408,9 +412,10 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
     """
     from tenpy.networks.mps import MPS
     from tenpy.algorithms.dmrg import TwoSiteDMRGEngine
+    from tenpy.tools.optimization import temporary_level
     n = M.lat.N_sites
     from .mps_dtype import select_mps_dtype
-    from .runtime import check_cancel, report_progress
+    from .runtime import blas_thread_limit, check_cancel, report_progress
     check_cancel(progress_arr)
     # 构造参数（不是 opts：放进 opts 会被 TeNPy 静默忽略，返回的还是基态）。
     # 与热启动语义冲突：一个是"从这里继续优化"，一个是对一组态正交，混用会互相污染。
@@ -426,22 +431,45 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
             raise ValueError('Warm-start MPS physical bases/charges do not match model')
         psi = initial_state
     psi = select_mps_dtype(psi,mps_dtype,complex_required=np.issubdtype(M.H_MPO.dtype,np.complexfloating))
-    opts = dict(max_sweeps=max_sweeps, min_sweeps=2, mixer=True,
+    # combine=True：TeNPy 把虚拟腿并成 pipe，块稀疏收缩的 Python/charge 组合
+    # 开销显著下降；表示等价，能量/键维不变。
+    # mixer 只在最前两个 sweep 用来长键维/出局部极小；之后关掉，省掉每步的
+    # mix+SVD 额外开销（收敛能量不变，见 DMRG 基准）。
+    opts = dict(max_sweeps=max_sweeps, min_sweeps=2, mixer=True, combine=True,
                 trunc_params=dict(chi_max=chi_max, trunc_cut=truncerr))
     if max_trunc_err is not _UNSET:
         opts['max_trunc_err'] = (None if max_trunc_err is None
                                  else float(max_trunc_err))
+    try:
+        mixer_off_after = int(os.environ.get('EL_DMRG_MIXER_OFF_AFTER', '2'))
+    except ValueError:
+        mixer_off_after = 2
+
     class CancellableDMRG(TwoSiteDMRGEngine):
+        def update_local(self, theta, optimize=True):
+            # 与 TDVP 的两站点步边界检查对齐：取消不用等整条 sweep。
+            check_cancel(progress_arr)
+            return super().update_local(theta, optimize)
+
         def run_iteration(self):
             check_cancel(progress_arr)
             result = super().run_iteration()
+            if (self.sweeps >= mixer_off_after
+                    and getattr(self, 'mixer', None) is not None):
+                self.mixer_deactivate()
             check_cancel(progress_arr)
             # 按 max_sweeps 做分母会在收敛早停时严重低报（sweep 5/60 → 8%）。
             # 用"已完成 sweep + 预计还要 ~6 个"做渐近估计：单调、且不会一格跳完。
             report_progress(progress_arr, min(.99, self.sweeps/(self.sweeps+6.0)))
             return result
-    eng = CancellableDMRG(psi, M, opts, orthogonal_to=list(orthogonal_to or []))
-    E0, psi = eng.run()
+    try:
+        opt_level = int(os.environ.get('EL_DMRG_OPT_LEVEL', '2'))
+    except ValueError:
+        opt_level = 2
+    with temporary_level(opt_level), blas_thread_limit('EL_DMRG_BLAS_THREADS'):
+        eng = CancellableDMRG(psi, M, opts,
+                              orthogonal_to=list(orthogonal_to or []))
+        E0, psi = eng.run()
     # Sweep-limited/mixer outputs can retain a noncanonical gauge. Measure a
     # canonical copy, preserving the physical norm and the optimizer's state.
     psi = psi.copy()
@@ -457,6 +485,9 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
                truncerr=terr, entropy_cut=(cut if n >= 2 else None),
                error_report=dict(solver_converged=bool(eng.is_converged()),sweeps=int(eng.sweeps),
                    max_trunc_err=terr,final_trunc_err=float(eng.sweep_stats['max_trunc_err'][-1]),
+                   # 每 sweep 的累计墙钟与两站点更新数：定位“哪一步慢”用。
+                   sweep_seconds=[float(x) for x in eng.sweep_stats['time']],
+                   sweep_updates=[int(x) for x in eng.sweep_stats['N_updates']],
                    tensor_dtype=str(psi.dtype),mpo_dtype=str(M.H_MPO.dtype),
                    canonical_measurement_copy=True))
     if want_state:

@@ -21,7 +21,6 @@ Conventions
 """
 import os
 import time
-from contextlib import nullcontext
 
 import numpy as np
 
@@ -559,22 +558,9 @@ def _observables_local(mps, n):
 
 
 def _blas_thread_limit():
-    """Opt-in BLAS thread cap for this run (EL_TDVP_BLAS_THREADS).
-
-    BLAS threads are process-global; the backend does not choose them by
-    default.  Small systems are faster with 1 thread, larger ones with ~8.
-    """
-    raw = os.environ.get('EL_TDVP_BLAS_THREADS')
-    if not raw:
-        return nullcontext()
-    try:
-        from threadpoolctl import threadpool_limits
-        n = int(raw)
-        if n <= 0:
-            return nullcontext()
-        return threadpool_limits(limits=n)
-    except Exception:
-        return nullcontext()
+    """Opt-in BLAS thread cap for this run (EL_TDVP_BLAS_THREADS)."""
+    from .runtime import blas_thread_limit
+    return blas_thread_limit('EL_TDVP_BLAS_THREADS')
 
 
 _PAULI_DENSE = {
