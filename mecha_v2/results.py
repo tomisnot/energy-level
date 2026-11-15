@@ -38,6 +38,7 @@ def bind_results(software, bridge):
     store = bridge.run_monitor
     store.configure(software.layout.data_dir / 'run-cards')
     monitor = getattr(software, 'monitor', None)
+    store.configure_runs(getattr(software, 'runs', None))
     if monitor is not None and hasattr(monitor, 'query_operation'):
         store.configure_operation_query(monitor.query_operation)
     provider = ArtifactResultProvider(software.artifacts)

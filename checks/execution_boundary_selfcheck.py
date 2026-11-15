@@ -96,7 +96,8 @@ class ExecutionTests(unittest.TestCase):
             self.bridge.write("manybody.calib", changed)
             release.set()
             blocker.result(timeout=10)
-            job = self.bridge.jobs.get(submitted["job_id"])
+            job_id = self.engine.runs.get(submitted["run_id"]).job_id
+            job = self.bridge.jobs.get(job_id)
             self.assertTrue(job.wait(20))
             self.assertTrue(job.result["ok"], job.result)
             self.assertIsNotNone(job.result_ref)

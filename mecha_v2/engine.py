@@ -224,8 +224,9 @@ class ElEngine:
         store = self.run_monitor
         op = current_operation()
         runs = getattr(self, "runs", None)
-        run_id = ""
-        if runs is not None:
+        external_run = str(getattr(context, "run_id", "") or "") if context is not None else ""
+        run_id = external_run
+        if runs is not None and not run_id:
             run_id = runs.begin(operation_id=op.id if op else "", capability="el.run")
         rid = store.begin(config=snap, actor=op.actor if op else "ai", reason=reason,
                           operation_id=op.id if op else "", call_id=op.call_id if op else "",
@@ -280,7 +281,7 @@ class ElEngine:
                 if context is not None:
                     for reference in refs:
                         context.publish_result(reference)
-            if run_id:
+            if run_id and not external_run:
                 refs = []
                 result_ref = summ.get('result_ref') or {}
                 refs = list(result_ref.get('items') or [])
@@ -290,13 +291,13 @@ class ElEngine:
             return summ
         except ConfigConflict as exc:
             store.finish(rid,summary=summ,raw=res,error=exc)
-            if run_id:
+            if run_id and not external_run:
                 runs.finish(run_id, "failed", error=str(exc))
             raise self._config_conflict(exc) from None
         except Exception as exc:
             store.finish(rid,summary=summ,raw=res,error=exc)
             from .run_monitor import cancellation_confirmed
-            if run_id:
+            if run_id and not external_run:
                 runs.finish(run_id, "cancelled" if cancellation_confirmed(exc) else "failed",
                             error=str(exc))
             if context is not None and cancellation_confirmed(exc):

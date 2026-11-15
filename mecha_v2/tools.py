@@ -35,19 +35,17 @@ from __future__ import annotations
 
 from copy import deepcopy
 from mecha.execution import ExecutionBoundary
-from mecha.operations import operation, current_operation
+from mecha.operations import operation
 
 from collections.abc import Mapping
-from typing import Callable
 
 from mecha.authority import Authority, Mode
 from mecha.errors import MechaError, UnknownOp
 from mecha.gate import Channel, Gate
-from mecha.history import History
 from mecha.providers.codeact import Action, CodeAct
-from mecha.providers.jobs import JobRegistry, JobState, JobOutcome, TERMINAL_STATES
+from mecha.providers.jobs import JobRegistry
 from mecha.surface import EntryKind, ExecutionContext, Surface
-from mecha.tools import CURRENT_CALL_ID, ToolRegistry, define_tool
+from mecha.tools import CURRENT_CALL_ID, ToolRegistry
 
 from .engine import ElEngine
 
@@ -70,78 +68,54 @@ _WAVE_KEY = {"single": "dynamic.waves_single",
 def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                         authority: Authority, channel: Channel,
                         jobs: JobRegistry) -> ToolRegistry:
-    """装配 EL 的工具面。channel 决定 actor（AI 侧恒为 'ai'，改不了）。
+    """Declare EL capabilities once and project them to AI tools.
 
-    jobs 必填（显式装配，不默认建）——**单一注册表实例**由宿主在装配点建好
-    传进来（消 D-21：两处各建 runner 会互相误翻 interrupted）。
+    The domain handlers stay here; lifecycle, operation identity, run records,
+    job mode, result references and execution checks are mecha's.
     """
+    from mecha.commands import CommandSpec
+    from mecha.projection import project
+    from mecha.surface import ExecutionContext
+
     execution = getattr(engine, "execution", None) or ExecutionBoundary(gate)
     engine.execution = execution
-
-    def execute_run(name, fn, *, outcome="returned", reason=""):
-        call_id = CURRENT_CALL_ID.get()
-        checked = execution.check(name, channel=channel)
-        with execution.scope(name, channel=checked, source="el.tools",
-                             call_id=call_id, reason=reason) as result:
-            try:
-                value = fn()
-                result.value = value
-                result.outcome = (outcome(value) if callable(outcome) else outcome)
-                result.result_ref = (value.get("result_ref")
-                                     if isinstance(value, Mapping) else None)
-            except BaseException:
-                result.outcome = "effect_unknown"
-                raise
-        value = dict(result.value)
-        value["operation_id"] = result.operation_id
-        if result.error is not None:
-            value.update(ok=False, record_error=result.error.to_failure(),
-                         execution_outcome=result.outcome)
-        return value
+    commands = surface.commands
+    commands.execution = execution
+    commands.runs = getattr(engine, "runs", None)
+    commands.jobs = jobs
 
     reg = ToolRegistry()
     schema = engine.schema()
     settable = list(schema["settable_keys"])
+    # submit_job must freeze the configuration at acceptance, before the job
+    # thread runs; the command-job wrapper itself starts after this point.
+    submit_snapshot: dict = {}
 
     def _coerce(rec: dict, value):
-        """数值/整型键：把数字字符串收编回数值（使用者 AI 坑 1 的根治）。
-
-        dsh 宿主对**未声明 type 的参数**（set_config 的 value 是任意 JSON 形态）
-        会把标量数值统一转成 str ⇒ 引擎严格校验当场拒。这里在过门**之前**按该键
-        的 schema 类型把"看起来是数字的字符串"转回 int/float——**只收编数字串**，
-        真·字符串键（str 类型）绝不误伤。非数字串原样交给 validate（仍会拒且教学）。
-        """
         tname = (rec or {}).get("type")
         if isinstance(value, str) and tname in ("int", "float"):
             s = value.strip()
             try:
                 return int(s) if tname == "int" else float(s)
             except ValueError:
-                return value          # 非纯数字串：交 validate 如实拒（不猜）
+                return value
         return value
 
     def _set(key: str, value, reason: str = "ai tool"):
-        # call_id 从请求作用域读（审查 2.7）：hub 的 MCP 层在 execute 前 set，
-        # 把这次工具调用与 dsh 行为史钉在一起（总纲 §5.2②互引）。
         rec = dict(schema["config"]).get(key) or dict(schema["solve"]).get(key) or {}
-        before = gate.snapshot.get(key)          # 写前旧值（回读对照用）
+        before = gate.snapshot.get(key)
         ev = gate.set(channel, key, _coerce(rec, value), reason=reason,
                       call_id=CURRENT_CALL_ID.get())
-        # 实测报告 P1-4（v1 有、v2 退化的"写一次就自证"）：回执自带回读——
-        # resolved=引擎实际落地的值、readback=从快照读回的值、before=写前旧值。
-        # AI 不用二次查询即可核对"我声称写的"与"域里真存的"是否一致。
         return {"ok": True, "key": key, "applied": True,
                 "before": before, "resolved": ev.after,
                 "readback": gate.snapshot.get(key)}
 
-    # ---- build_calib（RunSpec 之前的转换：文件/ARC → 行内 calib）----
-    def _build_calib(build=None, file=None, atoms=None, arc=None, reason="ai build_calib"):
-        # 不给任何参数 ⇒ 复用快照里的装配入参（与它是同一份数据）
+    def _build_calib(build=None, file=None, atoms=None, arc=None,
+                     reason="ai build_calib"):
         if not build and not (file or atoms or arc):
             build = dict(gate.snapshot.get('manybody.build') or {})
         out = engine.build_calib({'build': build, 'file': file,
                                   'atoms': atoms, 'arc': arc})
-        # 快照里存的就是这次**真正用掉**的那份入参（与构造器同一份，不存副本）
         with gate.history.transaction():
             gate.set_batch(channel, {'manybody.build': out['build'],
                                      'manybody.calib': out['calib']}, reason=reason,
@@ -149,303 +123,208 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         return {'ok': True, 'calib_summary': out['summary'],
                 'build_receipt': out['receipt'], 'build': out['build']}
 
-    reg.register(define_tool(
-        name="build_calib",
-        description=(
-            "把外部模型**转换成 calib**：写出 manybody.calib，并把这次真正用掉的入参写进 "
-            "manybody.build（同一份数据，不存副本）。两种来源："
-            "build={source:\"file\", file:\"x.json\"}（读 <EL>/.mecha-v2/calib/ 下的 JSON）或 "
-            "build={source:\"arc\", atoms:[…g/r 原子…], arc:{B_gauss,n_window,r_cut_um,"
-            "second_order,guard_mhz,periods_um}}；也可以直接给 file / atoms+arc 参数。"
-            "不传任何参数时读已有的 manybody.build 重跑一次装配。返回 calib 摘要与回执。"
-        ),
-        parameters={"build": {"description": "装配入参：{source:'file',file} 或 {source:'arc',atoms,arc}"},
-                    "file": {"type": "string", "description": "calib JSON 文件名（相对 calib 目录）"},
-                    "atoms": {"description": "ARC 路的原子表：[{g,r,pos,…}]"},
-                    "arc": {"description": "ARC 参数：{B_gauss,n_window,r_cut_um,second_order,guard_mhz,periods_um}"},
-                    "reason": {"type": "string", "default": "ai build_calib",
-                               "description": "一句话说明这次转换的目的（进留痕）"}},
-        output_schema={"type": "object", "required": ["ok", "calib_summary"]},
-        execute=lambda build=None, file=None, atoms=None, arc=None, reason="ai build_calib": execute_run(
-            "el.build_calib", lambda: _build_calib(build, file, atoms, arc, reason),
-            reason=reason),
-        banned_words=("gate", "choke", "journal", "channel"),
-    ))
+    def _add(name, description, properties, required, output_required, handler,
+             *, side_effect, execution="inline", overrides=None):
+        spec = CommandSpec(
+            name=name, description=description,
+            parameters={"type": "object", "properties": properties,
+                        "required": list(required)},
+            output_schema={"type": "object", "required": list(output_required)},
+            side_effect=side_effect, execution=execution,
+            recording="minimal", input=True)
+        commands.register(spec, handler)
 
-    # ---- set_config ----
-    reg.register(define_tool(
-        name="set_config",
-        description=(
-            "设置一个配置键的值。键必须是可写配置键（见 query_params 的清单）。"
-            "改引擎内部常量会被拒。设置后立即可被 estimate_run/preview_run/run_sim 读到。"
-            "reason 用一句中文写清这次改动的目的（会进操作留痕、供人监控）。"
-        ),
-        parameters={"key": {"type": "string", "description": "可写配置键，如 dynamic.t_max"},
-                    "value": {"description": "新值（任意 JSON 形态），类型须匹配该键（见 query_params）"},
-                    "reason": {"type": "string", "default": "ai tool",
-                               "description": "一句话中文说明改动目的（进留痕，如'把演化时长拉到 200ns 看完整拉比振荡'）"}},
-        output_schema={"type": "object", "required": ["ok", "key"]},
-        execute=lambda key, value, reason="ai tool": execute_run(
-            "el.set_config", lambda: _set(key, value, reason), reason=reason),
-        banned_words=("gate", "choke", "读回面", "session", "channel"),
-    ))
+        def tool_execute(**kwargs):
+            if name == "submit_job":
+                submit_snapshot["value"] = dict(gate.snapshot)
+            out = commands.invoke(name, kwargs, context=ExecutionContext(),
+                                  gate=gate, channel=channel)
+            if out.get("is_error"):
+                error = out.get("error") or {}
+                info = error.get("info") or {}
+                raise MechaError(error.get("message", f"{name} failed"),
+                                 kind=info.get("kind", "tool_error"))
+            value = dict(out.get("value") or {})
+            if out.get("operation_id"):
+                value.setdefault("operation_id", out["operation_id"])
+            return value
 
-    # ---- read_config ----
-    reg.register(define_tool(
-        name="read_config",
-        description="读取当前所有已设置的配置键与其值（快照）。用于确认改动是否生效。",
-        parameters={},
-        output_schema={"type": "object", "required": ["ok", "config"]},
-        execute=lambda: {"ok": True, "config": gate.snapshot},
-        banned_words=("gate", "snapshot 内部", "journal"),
-    ))
+        reg.register(project(spec, execute=tool_execute, overrides=overrides))
 
-    # ---- query_params ----
-    reg.register(define_tool(
-        name="query_params",
-        description=(
-            "列出所有可写配置键的元数据：类型、单位、值域、枚举、说明。"
-            "写 set_config 前先查这里，避免类型/枚举错。"
-        ),
-        parameters={},
-        output_schema={"type": "object", "required": ["ok", "keys"]},
-        execute=lambda: {
-            "ok": True,
-            "keys": {k: {kk: vv for kk, vv in v.items()
-                         if kk in ("type", "unit", "lo", "hi", "enum", "desc", "default")}
-                     for k, v in dict(schema["config"]).items()
-                     if k in settable}
-            | {k: {kk: vv for kk, vv in v.items()
-                   if kk in ("type", "unit", "lo", "hi", "desc")}
-               for k, v in dict(schema["solve"]).items()},
-        },
-        banned_words=("registry", "scan", "AST"),
-    ))
+    def _call(fn):
+        def handler(*, context, **kwargs):
+            return fn(**kwargs)
+        return handler
 
-    # ---- estimate_run ----
-    reg.register(define_tool(
-        name="estimate_run",
-        description=(
-            "预估按当前配置跑一次要花多久、规模多大（不真正演化）。"
-            "先看它决定要不要调小基组或时长。"
-        ),
-        parameters={},
-        output_schema={"type": "object", "required": ["ok", "est_sec"]},
-        execute=lambda: {"ok": True, **engine.estimate(gate.snapshot)},
-        banned_words=("cost.py", "标定", "backend"),
-    ))
+    _add("build_calib",
+         "把外部模型**转换成 calib**：写出 manybody.calib，并把这次真正用掉的入参写进 "
+         "manybody.build（同一份数据，不存副本）。两种来源："
+         "build={source:\"file\", file:\"x.json\"}（读 <EL>/.mecha-v2/calib/ 下的 JSON）或 "
+         "build={source:\"arc\", atoms:[…g/r 原子…], arc:{B_gauss,n_window,r_cut_um,"
+         "second_order,guard_mhz,periods_um}}；也可以直接给 file / atoms+arc 参数。"
+         "不传任何参数时读已有的 manybody.build 重跑一次装配。返回 calib 摘要与回执。",
+         {"build": {"description": "装配入参：{source:'file',file} 或 {source:'arc',atoms,arc}"},
+          "file": {"type": "string", "description": "calib JSON 文件名（相对 calib 目录）"},
+          "atoms": {"description": "ARC 路的原子表：[{g,r,pos,…}]"},
+          "arc": {"description": "ARC 参数：{B_gauss,n_window,r_cut_um,second_order,guard_mhz,periods_um}"},
+          "reason": {"type": "string", "default": "ai build_calib",
+                     "description": "一句话说明这次转换的目的（进留痕）"}},
+         [], ["ok", "calib_summary"], _call(_build_calib), side_effect=True)
 
-    # ---- preview_run ----
-    reg.register(define_tool(
-        name="preview_run",
-        description=(
-            "预览当前配置会驱动哪些跃迁、基组够不够（不演化）。"
-            "多体时含分段驱动的段数/t0 与 Pauli 串计数；若报缺组，先补 groups.list "
-            "再 run_sim，否则结果失真。"
-        ),
-        parameters={},
-        output_schema={"type": "object", "required": ["ok", "basis_enough"]},
-        execute=lambda: {"ok": True, **engine.preview(gate.snapshot)},
-        banned_words=("collect_transitions", "build_states"),
-    ))
+    _add("set_config",
+         "设置一个配置键的值。键必须是可写配置键（见 query_params 的清单）。"
+         "改引擎内部常量会被拒。设置后立即可被 estimate_run/preview_run/run_sim 读到。"
+         "reason 用一句中文写清这次改动的目的（会进操作留痕、供人监控）。",
+         {"key": {"type": "string", "description": "可写配置键，如 dynamic.t_max"},
+          "value": {"description": "新值（任意 JSON 形态），类型须匹配该键（见 query_params）"},
+          "reason": {"type": "string", "default": "ai tool",
+                     "description": "一句话中文说明改动目的（进留痕，如'把演化时长拉到 200ns 看完整拉比振荡'）"}},
+         ["key", "value"], ["ok", "key"], _call(_set), side_effect=True)
 
-    # ---- run_sim ----
-    reg.register(define_tool(
-        name="run_sim",
-        description=(
-            "按当前配置真正跑一次演化，返回终态布居摘要（top 态 + 平均布居）。"
-            "data_schema 声明了 summary 策略的量（如 Pauli 串）会给前若干条终值；"
-            "跑前建议先 estimate_run 看耗时、preview_run 看基组/分段/Pauli。"
-        ),
-        parameters={"cancel_after_sec": {"type": "number",
-                    "description": "可选：超过此秒数自动请求取消"}},
-        output_schema={"type": "object", "required": ["ok", "method"]},
-        execute=lambda cancel_after_sec=None: execute_run(
-            "el.run", lambda: _run_sim(engine, gate, cancel_after_sec),
-            outcome=lambda value: "returned" if value.get("ok") else "business_failed"),
-        banned_words=("evolve_run", "progress_arr", "engine_kwargs"),
-    ))
+    _add("read_config",
+         "读取当前所有已设置的配置键与其值（快照）。用于确认改动是否生效。",
+         {}, [], ["ok", "config"], _call(lambda: {"ok": True, "config": gate.snapshot}),
+         side_effect=False)
 
-    # ---- query_levels ----
-    reg.register(define_tool(
-        name="query_levels",
-        description=(
-            "列出当前基组解析出的量子态（label + 身份键 + 能量 MHz）。"
-            "设初态 dynamic.psi_single 用的身份键就从这里取，别猜索引。"
-        ),
-        parameters={},
-        output_schema={"type": "object", "required": ["ok", "n_states", "states"]},
-        execute=lambda: {"ok": True, **engine.list_levels(gate.snapshot)},
-        banned_words=("base_sublevels", "make_levels"),
-    ))
+    _add("query_params",
+         "列出所有可写配置键的元数据：类型、单位、值域、枚举、说明。"
+         "写 set_config 前先查这里，避免类型/枚举错。",
+         {}, [], ["ok", "keys"], _call(lambda: {
+             "ok": True,
+             "keys": {k: {kk: vv for kk, vv in v.items()
+                          if kk in ("type", "unit", "lo", "hi", "enum", "desc", "default")}
+                      for k, v in dict(schema["config"]).items() if k in settable}
+             | {k: {kk: vv for kk, vv in v.items()
+                    if kk in ("type", "unit", "lo", "hi", "desc")}
+                for k, v in dict(schema["solve"]).items()},
+         }), side_effect=False)
 
-    # ---- submit_job / read_job / cancel_job（异步长任务，审查 §1.2①）----
-    # 单一注册表实例由宿主传入（消 D-21）；read_job 合一"查单个/列全部"
-    # ——枚举是投影不是工具（命名守卫禁 list_/get_ 前缀）。
-    reg.register(define_tool(
-        name="submit_job",
-        description=(
-            "把当前配置提交为后台演化任务，立即返回任务号。长任务（两体/多体、"
-            "大基组）用它代替 run_sim——不必让调用方干等。用 read_job 轮询进度，"
-            "done 后 result 即 run_sim 同款摘要。提交时刻的配置被固定，之后的"
-            "改动不影响在飞任务。"
-        ),
-        parameters={},
-        output_schema={"type": "object", "required": ["ok", "job_id"]},
-        execute=lambda: execute_run("el.submit", lambda: _submit_job(jobs, engine, gate),
-                                    outcome="accepted"),
-        banned_words=("evolve_run", "队列", "worker"),
-    ))
-    reg.register(define_tool(
-        name="read_job",
-        description=(
-            "查后台任务状态：给 job_id 查单个（done 时含 result 摘要，failed "
-            "时含 error）；不给 job_id 返回全部任务的状态清单。"
-            "wait_s>0 时等待任务终态或超时，不必自己启动观察进程；"
-            "回执带 progress_percent 与 eta_s。"
-        ),
-        parameters={"job_id": {"type": "string",
-                    "description": "submit_job 返回的任务号；省略则列全部"},
-                    "wait_s": {"type": "integer",
-                               "description": "长轮询最多阻塞秒数（省略=立即返回；任务结束会提前返回）"}},
-        output_schema={"type": "object", "required": ["ok"]},
-        execute=lambda job_id=None, wait_s=None: _read_job(jobs, job_id, wait_s),
-        banned_words=("registry", "轮询"),
-    ))
-    reg.register(define_tool(
-        name="cancel_job",
-        description=(
-            "请求取消后台任务（在下一个计算步边界生效；已结束的取消无效果但"
-            "不报错，状态如实返回）。任务号不存在会被拒。"
-        ),
-        parameters={"job_id": {"type": "string", "description": "要取消的任务号"}},
-        output_schema={"type": "object", "required": ["ok", "job_id"]},
-        execute=lambda job_id: execute_run("el.cancel", lambda: _cancel_job(jobs, job_id)),
-        banned_words=("线程", "interrupt"),
-    ))
+    _add("estimate_run",
+         "预估按当前配置跑一次要花多久、规模多大（不真正演化）。"
+         "先看它决定要不要调小基组或时长。",
+         {}, [], ["ok", "est_sec"], _call(lambda: {"ok": True, **engine.estimate(gate.snapshot)}),
+         side_effect=False)
 
-    # ---- set_drive（②b：驱动手感，ADR 2026-09-23-EL驱动手感）----
-    # 换算在 ElEngine.drive_wave（引擎线程，cache 亲和）；这里只"读现有波 →
-    # 追加/替换 → 经 gate.set 写回单键"——门不旁路，与其余写工具同一条路。
-    reg.register(define_tool(
-        name="set_drive",
-        description=(
-            "给一对量子态之间加一个驱动场（比手搓波形清单省事）。src/tgt 用 "
-            "query_levels 返回的身份键。强度二选一：rabi_mhz（拉比频率，物理"
-            "自然语言，会自动换算成光强）或 intensity_mwcm2（直接给光强）。"
-            "时长用 pulse='pi'/'pi2'（按拉比频率自动定时长）或 duration_ns 显式"
-            "给。偏振 pol 取 π/σ+/σ-。默认追加到现有驱动清单，mode='replace' "
-            "则整组替换。两体演化用 atom='A'/'B' 分别设两侧驱动。设完可 run_sim 演化。"
-            "reason 用一句中文写清这条驱动的目的（进操作留痕）。"
-        ),
-        parameters={
-            "src": {"description": "源态身份键（query_levels 的 key）"},
-            "tgt": {"description": "目标态身份键（query_levels 的 key）"},
-            # 可选数值参数**不声明 type**（坑 2 根治）：宿主对声明了 type:number
-            # 的可选参数在缺省时 float(null) 崩（到达 execute 之前）。下游 drive_wave
-            # 一律 float() 兜底，null/数字/数字串都安全，故不声明 type 更稳。
-            "rabi_mhz": {"description": "拉比频率 MHz（与 intensity_mwcm2 二选一）"},
-            "intensity_mwcm2": {"description": "光强 mW/cm²（与 rabi_mhz 二选一）"},
-            # ↓ 真默认非 None ⇒ **必须**声明 default（框架的 null 垫片只读声明，
-            #   不读闭包签名）：否则客户端送显式 null 会以 None 到达工具体。
-            "pol": {"type": "string", "default": "π",
-                    "description": "偏振：π / σ+ / σ-（默认 π）"},
-            "pulse": {"type": "string", "default": "",
-                      "description": "脉冲形状 pi / pi2（自动定时长）；省略则用 duration_ns"},
-            "duration_ns": {"description": "脉冲时长 ns（pulse 省略时必填）"},
-            "detuning_mhz": {"default": 0.0, "description": "相对共振的失谐 MHz（默认 0）"},
-            "mode": {"type": "string", "default": "append",
-                     "description": "append（默认追加）/ replace（整组替换）"},
-            "atom": {"type": "string", "default": "single",
-                     "description": "单体 single（默认）；两体 A / B"},
-            "name": {"type": "string", "default": "drive",
-                     "description": "波形名（默认 drive；多条波时用可辨的名字）"},
-            "reason": {"type": "string", "default": "ai set_drive",
-                       "description": "一句话中文说明这条驱动的目的（进留痕）"},
-        },
-        output_schema={"type": "object", "required": ["ok", "key", "wave"]},
-        execute=lambda src, tgt, rabi_mhz=None, intensity_mwcm2=None,
-        pol="π", pulse="", duration_ns=None, detuning_mhz=0.0,
-        mode="append", atom="single", name="drive", reason="ai set_drive": _set_drive(
-            engine, gate, channel, src, tgt, pol=pol, rabi_mhz=rabi_mhz,
-            intensity_mwcm2=intensity_mwcm2, pulse=pulse,
-            duration_ns=duration_ns, detuning_mhz=detuning_mhz, mode=mode,
-            atom=atom, name=name, reason=reason),
-        banned_words=("gate", "dipole", "dme", "serialize", "wave_list 结构"),
-    ))
+    _add("preview_run",
+         "预览当前配置会驱动哪些跃迁、基组够不够（不演化）。"
+         "多体时含分段驱动的段数/t0 与 Pauli 串计数；若报缺组，先补 groups.list "
+         "再 run_sim，否则结果失真。",
+         {}, [], ["ok", "basis_enough"], _call(lambda: {"ok": True, **engine.preview(gate.snapshot)}),
+         side_effect=False)
 
-    # ---- read_waves（实测报告 P1-7：常见查询升顶层，一步问到）----
-    # 命名守卫禁 get_ 前缀（架构不让步）⇒ 用 read_ 动词，与 read_config 同族。
-    reg.register(define_tool(
-        name="read_waves",
-        description=(
-            "看当前挂了哪些驱动波（逐波摘要：名字/频率 MHz/光强/偏振/包络形状/"
-            "时长/起始时刻），不内联大数组。确认驱动配置、排查遗留驱动用它。"
-            "两体演化 atom 取 A / B 分别看，单体默认 single。"
-        ),
-        parameters={"atom": {"type": "string", "default": "single",
-                             "description": "single（默认）/ A / B"}},
-        output_schema={"type": "object", "required": ["ok", "atom", "waves"]},
-        execute=lambda atom="single": _read_waves(gate, atom),
-        banned_words=("gate", "wave_list 结构", "snapshot"),
-    ))
+    _add("run_sim",
+         "按当前配置真正跑一次演化，返回终态布居摘要（top 态 + 平均布居）。"
+         "data_schema 声明了 summary 策略的量（如 Pauli 串）会给前若干条终值；"
+         "跑前建议先 estimate_run 看耗时、preview_run 看基组/分段/Pauli。",
+         {"cancel_after_sec": {"type": "number",
+                               "description": "可选：超过此秒数自动请求取消"}},
+         [], ["ok", "method"],
+         lambda *, context, cancel_after_sec=None:
+         _run_sim(engine, gate, context, cancel_after_sec),
+         side_effect=True)
 
-    # ---- reset_config（实测报告 P1-5：上手前先能"收拾台面"）----
-    # 清空 = 对当前快照每个已写键写回 None（validate 已放行 None=清空回默认，
-    # 与 GUI"留空=默认"同一语义、同一条门）——不另造第二条落地路径。
-    reg.register(define_tool(
-        name="reset_config",
-        description=(
-            "把当前所有已设置的配置键清空回默认（含驱动波形清单）。开始一轮新"
-            "实验前用它收拾台面，不必逐键清。清空同样留痕可追溯；回执列出清了"
-            "哪些键。reason 用一句中文说明目的。"
-        ),
-        parameters={"reason": {"type": "string", "default": "ai reset_config",
-                               "description": "一句话中文说明清空目的（进留痕）"}},
-        output_schema={"type": "object", "required": ["ok", "cleared", "n"]},
-        execute=lambda reason="ai reset_config": _reset(
-            gate, channel, reason),
-        banned_words=("gate", "snapshot 内部", "journal"),
-    ))
+    _add("query_levels",
+         "列出当前基组解析出的量子态（label + 身份键 + 能量 MHz）。"
+         "设初态 dynamic.psi_single 的身份键就从这里取，别猜索引。",
+         {}, [], ["ok", "n_states", "states"], _call(lambda: {"ok": True, **engine.list_levels(gate.snapshot)}),
+         side_effect=False)
 
-    # ---- run_actions（CodeAct 编排，审查 §1.2②：机制已建、消费方接上）----
-    # 只读查询 op 的真身 = Surface 的 QUERY 注册项（审查②a：description 里
-    # "或已注册的只读查询名"必须为真）。注册驱动自 DOMAIN_QUERY_OPS 单一来源，
-    # 分派直接复用上面各工具已注册的 execute（一份实现两处用，不造第二真值）。
+    def _submit(*, context):
+        return _run_sim(engine, gate, context, spec=submit_snapshot.get("value"))
+
+    _add("submit_job",
+         "把当前配置提交为后台演化任务，立即返回 accep ted + run_id。"
+         "长任务用它代替 run_sim；用 read_job 查 run_id 的状态。",
+         {}, [], ["ok", "run_id"], _submit, side_effect=True, execution="job")
+
+    def _read(*, context, job_id=None, wait_s=None):
+        if not job_id:
+            return {"ok": True, "runs": commands.runs.list(limit=50)}
+        import time
+        deadline = time.monotonic() + max(0.0, float(wait_s or 0))
+        while True:
+            try:
+                value = commands.read_run(job_id)
+            except FileNotFoundError as exc:
+                raise MechaError(str(exc), kind="unknown_run") from exc
+            if value.get("status") in ("succeeded", "failed", "cancelled", "unknown"):
+                return {"ok": True, **value}
+            if time.monotonic() >= deadline:
+                return {"ok": True, **value}
+            time.sleep(0.1)
+
+    _add("read_job",
+         "查后台运行状态：给 run_id 查单个；不给则列最近运行。"
+         "wait_s>0 时等待终态或超时。",
+         {"job_id": {"type": "string", "description": "submit_job 返回的 run_id；省略则列最近运行"},
+          "wait_s": {"type": "integer", "description": "最多阻塞秒数"}},
+         [], ["ok"], _read, side_effect=False)
+
+    def _cancel(*, context, job_id):
+        return {"ok": True, **commands.cancel_run(job_id)}
+
+    _add("cancel_job",
+         "请求取消后台运行（下一个计算步边界生效；已结束的取消不报错）。",
+         {"job_id": {"type": "string", "description": "submit_job 返回的 run_id"}},
+         ["job_id"], ["ok", "run_id"], _cancel, side_effect=True)
+
+    _add("set_drive",
+         "给一对量子态之间加一个驱动场。src/tgt 用 query_levels 的身份键。"
+         "强度二选一：rabi_mhz 或 intensity_mwcm2；时长 pulse='pi'/'pi2' 或 duration_ns；"
+         "偏振 pol=π/σ+/σ-；默认追加，mode='replace' 整组替换。",
+         {"src": {"description": "源态身份键"}, "tgt": {"description": "目标态身份键"},
+          "rabi_mhz": {"description": "拉比频率 MHz"}, "intensity_mwcm2": {"description": "光强 mW/cm²"},
+          "pol": {"type": "string", "default": "π", "description": "偏振 π/σ+/σ-"},
+          "pulse": {"type": "string", "default": "", "description": "pi / pi2；省略用 duration_ns"},
+          "duration_ns": {"description": "脉冲时长 ns"},
+          "detuning_mhz": {"default": 0.0, "description": "失谐 MHz"},
+          "mode": {"type": "string", "default": "append", "description": "append / replace"},
+          "atom": {"type": "string", "default": "single", "description": "single / A / B"},
+          "name": {"type": "string", "default": "drive", "description": "波形名"},
+          "reason": {"type": "string", "default": "ai set_drive", "description": "目的说明"}},
+         ["src", "tgt"], ["ok", "key", "wave"],
+         _call(lambda src, tgt, rabi_mhz=None, intensity_mwcm2=None,
+               pol="π", pulse="", duration_ns=None, detuning_mhz=0.0,
+               mode="append", atom="single", name="drive", reason="ai set_drive":
+               _set_drive(engine, gate, channel, src, tgt, pol=pol,
+                          rabi_mhz=rabi_mhz, intensity_mwcm2=intensity_mwcm2,
+                          pulse=pulse, duration_ns=duration_ns,
+                          detuning_mhz=detuning_mhz, mode=mode, atom=atom,
+                          name=name, reason=reason)),
+         side_effect=True)
+
+    _add("read_waves",
+         "看当前挂了哪些驱动波（名字/频率/光强/偏振/包络/时长/起始时刻）。"
+         "两体演化 atom 取 A / B；单体默认 single。",
+         {"atom": {"type": "string", "default": "single", "description": "single / A / B"}},
+         [], ["ok", "atom", "waves"], _call(lambda atom="single": _read_waves(gate, atom)),
+         side_effect=False)
+
+    _add("reset_config",
+         "把当前所有已设置的配置键清空回默认（含驱动波形清单）。"
+         "reason 用一句中文说明目的。",
+         {"reason": {"type": "string", "default": "ai reset_config",
+                     "description": "一句话中文说明清空目的（进留痕）"}},
+         [], ["ok", "cleared", "n"], _call(lambda reason="ai reset_config": _reset(gate, channel, reason)),
+         side_effect=True)
+
     for _qn in DOMAIN_QUERY_OPS:
         _tool = reg.get(_qn)
         surface.register(EntryKind.QUERY, _qn, _tool.execute,
                          called_by="framework:CodeAct.run_actions")
 
-    reg.register(define_tool(
-        name="run_actions",
-        description=(
-            "一次提交一串动作按序执行（省往返）。每步是 {op, args}：op 可为 "
-            "estimate（探规模）、summary（读引擎概况）、run（跑一次演化）、"
-            "schema，或只读查询名（" + " / ".join(DOMAIN_QUERY_OPS) + "）。"
-            "estimate/run 也接受顶层工具名 estimate_run/run_sim 作别名。"
-            "run/estimate 的配置三种给法：args.spec 整表替换；args.spec_patch "
-            "只改列出的键、其余沿用当前配置（扫描首选，顶层 spec_patch 同义）；"
-            "都不给=当前配置。pick=只回关注量（键路径列表，如 "
-            "[\"final_top_pop.60P_{3/2} m_J=-0.5\"]），投影每步 output 控体积。"
-            "任一步失败即停在该步并如实返回失败原因，之前的步不回滚。"
-            "每步都留可追溯记录。"
-        ),
-        parameters={"actions": {"type": "array",
-                    "description": "动作列表，每项 {\"op\": 名称, \"args\": 对象}"},
-                    "spec": {"type": "object",
-                             "description": "run/estimate 缺省 spec 时用的整表配置"},
-                    "spec_patch": {"type": "object",
-                                   "description": "run/estimate 缺省 spec 时在现有配置上覆写这几键（扫描只写变化量）"},
-                    "pick": {"type": "array",
-                             "description": "只回这些键路径（点分层；整键优先匹配），投影每步 output"}},
-        output_schema={"type": "object", "required": ["ok", "steps", "stopped_at"]},
-        execute=lambda actions, spec=None, spec_patch=None, pick=None: execute_run(
-            "el.run_actions", lambda: _run_actions(
-                engine, surface, gate, channel, actions, spec, spec_patch, pick),
-            reason="el.run_actions"),
-        banned_words=("eval", "解释器", "dispatch"),
-    ))
+    _add("run_actions",
+         "一次提交一串动作按序执行。每步 {op,args}：op 可为 estimate/summary/"
+         "run/schema，或 " + " / ".join(DOMAIN_QUERY_OPS) + "。"
+         "run/estimate 支持 spec、spec_patch；pick 只回关注量；失败即停。",
+         {"actions": {"type": "array", "description": "动作列表"},
+          "spec": {"type": "object", "description": "run/estimate 的整表配置"},
+          "spec_patch": {"type": "object", "description": "在现有配置上覆写"},
+          "pick": {"type": "array", "description": "只回这些键路径"}},
+         ["actions"], ["ok", "steps", "stopped_at"],
+         _call(lambda actions, spec=None, spec_patch=None, pick=None:
+               _run_actions(engine, surface, gate, channel, actions, spec, spec_patch, pick)),
+         side_effect=True)
 
     return reg
 
@@ -602,65 +481,18 @@ def _step_digest(out) -> str:
     return "ok" if out is not None else ""
 
 
-def _submit_job(jobs: JobRegistry, engine: ElEngine, gate: Gate):
-    snap = deepcopy(gate.snapshot)  # Freeze nested waves/build/calib at acceptance.
-
-    def _work(ctx: ExecutionContext):
-        return engine.run(snap, context=ctx)
-
-    def outcome(value):
-        return JobOutcome(JobState.DONE if value.get("ok") else JobState.FAILED,
-                          "" if value.get("ok") else str(value.get("hint") or "EL run failed"),
-                          value.get("result_ref"))
-    job = jobs.submit(_work, command="el.run", result_adapter=outcome)
-    return {"ok": True, "job_id": job.id, "state": job.state.value}
 
 
-def _read_job(jobs: JobRegistry, job_id, wait_s=None):
-    if job_id:
-        job = jobs.get(job_id)     # 未知任务号抛 unknown_job（fail loud）
-        if wait_s:
-            job.wait(max(0.0, float(wait_s)))
-        out = {"ok": True, **job.status()}
-        out["cancel_requested"] = bool(getattr(job.context, "cancelled", False))
-        progress = job.context.progress()
-        fraction = float(progress[-1][0]) if progress else 0.0
-        out["progress_percent"] = round(100.0 * fraction, 2)
-        terminal = job.state in TERMINAL_STATES
-        if terminal:
-            out["eta_s"] = 0.0
-        elif job.started_at and 0.0 < fraction < 1.0:
-            import time
-            elapsed = max(0.0, time.time() - float(job.started_at))
-            out["eta_s"] = round(elapsed * (1.0 - fraction) / fraction, 1)
-        if job.state is JobState.PENDING or job.state is JobState.RUNNING:
-            out["note"] = ("协作式取消：在下一个两站点步边界生效；取消时尽力落一次 checkpoint")
-        if terminal and job.result is not None:
-            out["result"] = job.result
-        if job.state is JobState.FAILED:
-            out["error"] = job.error
-        return out
-    return {"ok": True, "jobs": jobs.list()}
-
-
-def _cancel_job(jobs: JobRegistry, job_id):
-    receipt = jobs.cancel(job_id)   # 未知任务号抛 unknown_job
-    return {"ok": True, "job_id": job_id,
-            "state": jobs.get(job_id).state.value,
-            "cancel_requested": bool(receipt.get("cancel_requested")),
-            "state_before": receipt.get("state_before"),
-            "note": "协作式：下一个两站点步边界生效；已结束/排队中的任务见 read_job"}
-
-
-def _run_sim(engine: ElEngine, gate: Gate, cancel_after_sec):
-    ctx = ExecutionContext()
+def _run_sim(engine: ElEngine, gate: Gate, context=None, cancel_after_sec=None,
+             spec=None):
+    ctx = context or ExecutionContext()
     timer = None
     if cancel_after_sec:
         import threading
         timer = threading.Timer(float(cancel_after_sec), ctx.request_cancel)
         timer.start()
     try:
-        result = engine.run(gate.snapshot, context=ctx)
+        result = engine.run(spec if spec is not None else gate.snapshot, context=ctx)
     finally:
         if timer is not None:
             timer.cancel()

@@ -181,6 +181,7 @@ class RunMonitorStore:
         self._view_bytes = 0
         self._tick = 0
         self._operation_query = None
+        self._runs = None
         if self._card_dir is not None:
             self.configure(self._card_dir)
 
@@ -197,6 +198,10 @@ class RunMonitorStore:
             self._card_dir.mkdir(parents=True, exist_ok=True)
             self._load()
             self._prune_disk()                     # 启动时按磁盘预算清一次
+        return self
+
+    def configure_runs(self, runs):
+        self._runs = runs
         return self
 
     def configure_operation_query(self, query):
@@ -497,6 +502,23 @@ class RunMonitorStore:
                         item["elapsed"] = f"{time.monotonic() - rec['_started']:.1f}s"
                     except Exception:
                         pass
+                if self._runs is not None:
+                    try:
+                        run = self._runs.public(rec["id"])
+                    except FileNotFoundError:
+                        run = None
+                    if run is not None:
+                        status = run.get("status")
+                        item["status"] = ("completed" if status == "succeeded"
+                                          else "running" if status in ("accepted", "running")
+                                          else status)
+                        if run.get("stage"):
+                            item["stage"] = run["stage"]
+                        progress = run.get("progress") or {}
+                        if progress.get("fraction") is not None:
+                            item["progress"] = round(100.0 * float(progress["fraction"]), 1)
+                        if run.get("finished_at") and run.get("created_at"):
+                            item["elapsed"] = f"{run['finished_at'] - run['created_at']:.1f}s"
                 out.append(item)
             return {"ok": True, "runs": list(reversed(out)), "config": {}}
 
