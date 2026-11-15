@@ -107,8 +107,18 @@ def bind_results(software, bridge):
             rid, value = card_meta(record.get('view_ref') or {})
             value = value or {}
             out = _card_summary(value)
-            for key in ('status', 'stage', 'progress'):
-                out.pop(key, None)          # RunRegistry is the status authority
+            # Map the neutral run status to the page vocabulary; stage/progress
+            # remain from RunRegistry.
+            status = record.get('status')
+            out['status'] = ('completed' if status == 'succeeded'
+                             else 'running' if status in ('accepted', 'running')
+                             else status)
+            out['stage'] = record.get('stage') or out.get('stage', '')
+            progress = record.get('progress') or {}
+            if progress.get('fraction') is not None:
+                out['progress'] = round(100.0 * float(progress['fraction']), 1)
+            else:
+                out.pop('progress', None)
             for key in ('run', 'result', 'summary', 'createdAt', 'reason',
                         'elapsed', 'operation_id'):
                 if key in value:
