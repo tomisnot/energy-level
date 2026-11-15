@@ -25,6 +25,9 @@ from __future__ import annotations
 
 import json
 import threading
+from copy import deepcopy
+from mecha.execution import ExecutionBoundary
+from mecha.operations import capture_operation, restore_operation, current_operation
 from pathlib import Path
 
 from mecha.authority import Authority, Mode, register_authority_read
@@ -120,6 +123,7 @@ class V2Bridge:
         self._history = history
         self._authority = authority
         self._engine = engine
+        self.execution = ExecutionBoundary(gate)
         # 装配点建好的 Surface（带角色表）——serve_mcp 复用它，不再另建裸的
         # （审查缺口 B：运行时图必须 = 声明表）。测试注入缺省 None → 工具面自建。
         self._surface = surface
@@ -137,6 +141,7 @@ class V2Bridge:
         self.jobs = jobs or JobRegistry()
         self.run_monitor = getattr(engine,'run_monitor',None) or RunMonitorStore()
         if engine is not None and hasattr(engine,'_run_on_engine'):
+            engine.execution = self.execution
             engine.run_monitor = self.run_monitor
             engine.artifact_writer = self.ops._land
 
@@ -154,9 +159,19 @@ class V2Bridge:
                       summarizer=el_summarizer,
                       validate=make_validator(engine), mode=mode,
                       project="energy-level")
-        return cls(sw.gate, sw.history, sw.authority, engine=engine, cache=cache,
+        bridge = cls(sw.gate, sw.history, sw.authority, engine=engine, cache=cache,
                    artifact_root=sw.layout.data_dir / "artifacts",
                    monitor=sw.monitor, jobs=sw.jobs, surface=sw.surface)
+        bridge.execution = sw.execution
+        engine.execution = sw.execution
+        bridge.bind_software(sw)
+        return bridge
+
+    def bind_software(self, software):
+        self._software = software
+        self.results = software.results
+        from .results import bind_results
+        bind_results(software, self)
 
     @classmethod
     def for_gui(cls, *, el_root: str | Path, data_root: str | Path,
@@ -229,7 +244,12 @@ class V2Bridge:
     def write(self, key, value, *, reason="", actor="gui", call_id=""):
         chan = self._channel_for(actor)
         with self._lock:
-            ev = self._gate.set(chan, key, value, reason=reason, call_id=call_id)
+            result = self.execution.execute("el.write", lambda: self._gate.set(
+                chan, key, value, reason=reason, call_id=call_id),
+                channel=chan, reason=reason, call_id=call_id, source="el.gui")
+            ev = result.value
+            if result.error:
+                raise result.error
         # v1 AppBridge.write 的回执形状（GUI 多数忽略，这里如实提供）
         return {"ok": True, "resolved": ev.after, "readback": self.read(key),
                 "seq": ev.seq}
@@ -237,8 +257,15 @@ class V2Bridge:
     def write_many(self, items, *, reason="", actor="gui", call_id=""):
         """原子批量写（GUI 运行前同步配置用）。任一键非法 ⇒ 一个都不写。"""
         chan = self._channel_for(actor)
+        def apply():
+            with self._history.transaction():
+                return self._gate.set_batch(chan, dict(items), reason=reason, call_id=call_id)
         with self._lock:
-            return self._gate.set_batch(chan, dict(items), reason=reason, call_id=call_id)
+            result = self.execution.execute("el.write_many", apply, channel=chan,
+                                            reason=reason, call_id=call_id, source="el.gui")
+            if result.error:
+                raise result.error
+            return result.value
 
     @property
     def authority(self):
@@ -301,7 +328,11 @@ class V2Bridge:
                 endpoint.stop()
             except Exception:
                 pass
-        self._history.close()
+        if hasattr(self, '_software'):
+            self._software.close()
+        else:
+            self.jobs.close()
+            self._history.close()
 
     @property
     def snapshot(self) -> dict:
@@ -352,11 +383,14 @@ class V2Bridge:
         """
         return [{"kind": "set", "actor": e.actor, "target": e.target,
                  "value": e.after, "seq": e.seq, "call_id": e.call_id}
-                for e in self._history.events() if e.seq >= since]
+                for e in self._history.events()
+                if e.seq >= since and not e.op.startswith("execution.")]
 
     def subscribe(self, callback):
         """把 v2 Event 适配成 v1 事件 dict（{kind,actor,target,value,seq,call_id}）。"""
         def _ev(e: Event) -> None:
+            if e.op.startswith("execution."):
+                return
             callback({"kind": "set", "actor": e.actor, "target": e.target,
                       "value": e.after, "seq": e.seq, "call_id": e.call_id})
         return self._history.subscribe(_ev)
@@ -375,8 +409,7 @@ class V2Bridge:
             raise MechaError("存档格式非法（顶层须是对象）", kind="bad_archive",
                              hint="save 写出的是 {键:值} 快照")
         chan = self._channel_for(actor)
-        with self._lock:
-            self._gate.set_batch(chan, data, reason=reason)   # 原子：坏一键全不写
+        self.write_many(data, reason=reason, actor=actor)
         return len(data)
 
     # ---- v1 AppBridge 兼容面（GUI 消费配置所需的其余口）----
@@ -438,26 +471,78 @@ class ElOps:
 
     def prepare(self, *, actor: str = "gui", reason: str = "",
                 diag: bool = False, pump=None, vdd: bool = True) -> dict:
+        result = self._b.execution.execute(
+            "el.prepare", lambda: self._prepare(actor=actor, reason=reason,
+                                                diag=diag, pump=pump, vdd=vdd),
+            channel=self._b._channel_for(actor), source="el.gui", reason=reason,
+            outcome="accepted")
+        if result.error is not None:
+            raise result.error
+        return result.value
+
+    def _prepare(self, *, actor, reason, diag, pump, vdd):
         p = self._b._engine._protocol
-        snap = self._b.effective()
-        monitor_id = self._b.run_monitor.begin(config=snap,actor=actor,reason=reason)
+        snap = deepcopy(self._b.effective())
+        op = current_operation()
+        monitor_id = self._b.run_monitor.begin(config=snap,actor=actor,reason=reason,
+                                               operation_id=op.id, call_id=op.call_id,
+                                               source=op.source)
         try:
             run = p.build_run(self._b.cache,snap,pump=pump,vdd=vdd,diag=diag)
             problems = p.check_run(run)
             self._b.run_monitor.update_run(monitor_id,run,snap)
-            return dict(run=run,problems=problems,actor=actor,reason=reason,monitor_id=monitor_id)
+            return dict(run=run,problems=problems,actor=actor,reason=reason,monitor_id=monitor_id,
+                        operation_id=op.id, _operation=capture_operation())
         except Exception as exc:
             self._b.run_monitor.finish(monitor_id,error=exc)
             raise
 
     def execute(self,prepared:dict,*,actor:str='gui',reason:str='',
                 progress_arr=None,land_artifact:bool=True)->dict:
+        channel = self._b._channel_for(actor)
+        def work():
+            self._b.execution.record("running", "el.execute", channel=channel,
+                                     facts={"monitor_id": prepared.get("monitor_id")})
+            return self._execute(prepared, actor=actor, reason=reason,
+                                 progress_arr=progress_arr, land_artifact=land_artifact)
+        captured = prepared.get("_operation")
+        with restore_operation(captured):
+            try:
+                receipt = self._b.execution.execute(
+                    "el.execute", work, channel=channel, source="el.gui", reason=reason,
+                    outcome=lambda value: "returned" if value.get("ok") else "business_failed")
+            except BaseException as exc:
+                if captured is not None:
+                    try:
+                        self._b.execution.record("failed", "el.execute", channel=channel,
+                            facts={"monitor_id": prepared.get("monitor_id"), "error": str(exc)})
+                    except Exception:
+                        pass
+                raise
+            result = dict(receipt.value)
+            result["operation_id"] = receipt.operation_id
+            if captured is not None:
+                try:
+                    self._b.execution.record("finished", "el.execute", channel=channel,
+                        facts={"monitor_id": result.get("monitor_id"),
+                               "outcome": "returned" if result.get("ok") else "business_failed"})
+                except Exception as exc:
+                    result.update(ok=False, record_error=str(exc), execution_outcome="record_failed")
+            if receipt.error is not None:
+                result.update(ok=False, record_error=receipt.error.to_failure(),
+                              execution_outcome=receipt.outcome)
+            return result
+
+    def _execute(self, prepared, *, actor, reason, progress_arr, land_artifact):
         p = self._b._engine._protocol
         run = prepared['run']
         store = self._b.run_monitor
         rid = prepared.get('monitor_id')
         if not store.is_running(rid):
-            rid = store.begin(run,actor=actor,reason=reason)
+            op = current_operation()
+            rid = store.begin(run,actor=actor,reason=reason,
+                              operation_id=op.id if op else "",
+                              call_id=op.call_id if op else "", source=op.source if op else "")
         store.attach_progress(rid,progress_arr)
         res = summary = None
         try:
@@ -478,18 +563,41 @@ class ElOps:
     def _land(self, run: dict, res: dict) -> str:
         import pickle
         import uuid
+        import hashlib
+        import os
+        from dataclasses import asdict
+        from mecha.persistence import atomic_json
         self.root.mkdir(parents=True, exist_ok=True)
         aid = uuid.uuid4().hex[:12]
         # Preserve the engine result contract, including basis identities,
         # uncertainty and data descriptors. Large native states are opt-in at
         # the solver; a second field whitelist here only loses research data.
         arrays = dict(res)
-        with (self.root / f"{aid}.pkl").open("wb") as f:
-            pickle.dump((run.get("labels"), arrays), f, protocol=4)
+        data = pickle.dumps((run.get("labels"), arrays), protocol=4)
+        pending = self.root / f"{aid}.pending"
+        pending.touch()
+        temporary = self.root / f"{aid}.pkl.tmp"
+        with temporary.open("wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        temporary.replace(self.root / f"{aid}.pkl")
+        op = current_operation()
+        bridge = getattr(self, '_b', None)
+        atomic_json(self.root / f"{aid}.json", {
+            "id": aid, "namespace": getattr(getattr(bridge, 'results', None), 'namespace', ''),
+            "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
+            "operation": asdict(op) if op else None,
+            "input": run.get('_input_config', getattr(bridge, 'snapshot', {})),
+        })
+        pending.unlink()
         return aid
 
     def load_artifact(self, aid: str):
         import pickle
+        import re
+        if not isinstance(aid, str) or not re.fullmatch('[a-f0-9]{12}', aid):
+            raise MechaError('非法结果身份', kind='bad_artifact_id')
         path = self.root / f"{aid}.pkl"
         if not path.exists():
             return None

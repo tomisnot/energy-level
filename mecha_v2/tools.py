@@ -33,6 +33,10 @@ Phase 5 侧证：AI 拿到的就是这些工具，物理演化只有 run_sim→S
 
 from __future__ import annotations
 
+from copy import deepcopy
+from mecha.execution import ExecutionBoundary
+from mecha.operations import operation, current_operation
+
 from collections.abc import Mapping
 from typing import Callable
 
@@ -41,7 +45,7 @@ from mecha.errors import MechaError, UnknownOp
 from mecha.gate import Channel, Gate
 from mecha.history import History
 from mecha.providers.codeact import Action, CodeAct
-from mecha.providers.jobs import JobRegistry, JobState
+from mecha.providers.jobs import JobRegistry, JobState, JobOutcome, TERMINAL_STATES
 from mecha.surface import EntryKind, ExecutionContext, Surface
 from mecha.tools import CURRENT_CALL_ID, ToolRegistry, define_tool
 
@@ -71,6 +75,20 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     jobs 必填（显式装配，不默认建）——**单一注册表实例**由宿主在装配点建好
     传进来（消 D-21：两处各建 runner 会互相误翻 interrupted）。
     """
+    execution = getattr(engine, "execution", None) or ExecutionBoundary(gate)
+    engine.execution = execution
+
+    def execute_run(name, fn, *, outcome="returned", reason=""):
+        result = execution.execute(name, fn, channel=channel, source="el.tools",
+                                   call_id=CURRENT_CALL_ID.get(), reason=reason,
+                                   outcome=outcome)
+        value = dict(result.value)
+        value["operation_id"] = result.operation_id
+        if result.error is not None:
+            value.update(ok=False, record_error=result.error.to_failure(),
+                         execution_outcome=result.outcome)
+        return value
+
     reg = ToolRegistry()
     schema = engine.schema()
     settable = list(schema["settable_keys"])
@@ -114,10 +132,10 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         out = engine.build_calib({'build': build, 'file': file,
                                   'atoms': atoms, 'arc': arc})
         # 快照里存的就是这次**真正用掉**的那份入参（与构造器同一份，不存副本）
-        gate.set(channel, 'manybody.build', out['build'], reason=reason,
-                 call_id=CURRENT_CALL_ID.get())
-        gate.set(channel, 'manybody.calib', out['calib'], reason=reason,
-                 call_id=CURRENT_CALL_ID.get())
+        with gate.history.transaction():
+            gate.set_batch(channel, {'manybody.build': out['build'],
+                                     'manybody.calib': out['calib']}, reason=reason,
+                           call_id=CURRENT_CALL_ID.get())
         return {'ok': True, 'calib_summary': out['summary'],
                 'build_receipt': out['receipt'], 'build': out['build']}
 
@@ -138,8 +156,9 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                     "reason": {"type": "string", "default": "ai build_calib",
                                "description": "一句话说明这次转换的目的（进留痕）"}},
         output_schema={"type": "object", "required": ["ok", "calib_summary"]},
-        execute=lambda build=None, file=None, atoms=None, arc=None, reason="ai build_calib": _build_calib(
-            build, file, atoms, arc, reason),
+        execute=lambda build=None, file=None, atoms=None, arc=None, reason="ai build_calib": execute_run(
+            "el.build_calib", lambda: _build_calib(build, file, atoms, arc, reason),
+            reason=reason),
         banned_words=("gate", "choke", "journal", "channel"),
     ))
 
@@ -156,7 +175,8 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                     "reason": {"type": "string", "default": "ai tool",
                                "description": "一句话中文说明改动目的（进留痕，如'把演化时长拉到 200ns 看完整拉比振荡'）"}},
         output_schema={"type": "object", "required": ["ok", "key"]},
-        execute=lambda key, value, reason="ai tool": _set(key, value, reason),
+        execute=lambda key, value, reason="ai tool": execute_run(
+            "el.set_config", lambda: _set(key, value, reason), reason=reason),
         banned_words=("gate", "choke", "读回面", "session", "channel"),
     ))
 
@@ -230,8 +250,9 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         parameters={"cancel_after_sec": {"type": "number",
                     "description": "可选：超过此秒数自动请求取消"}},
         output_schema={"type": "object", "required": ["ok", "method"]},
-        execute=lambda cancel_after_sec=None: _run_sim(
-            engine, gate, cancel_after_sec),
+        execute=lambda cancel_after_sec=None: execute_run(
+            "el.run", lambda: _run_sim(engine, gate, cancel_after_sec),
+            outcome=lambda value: "returned" if value.get("ok") else "business_failed"),
         banned_words=("evolve_run", "progress_arr", "engine_kwargs"),
     ))
 
@@ -261,7 +282,8 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         ),
         parameters={},
         output_schema={"type": "object", "required": ["ok", "job_id"]},
-        execute=lambda: _submit_job(jobs, engine, gate),
+        execute=lambda: execute_run("el.submit", lambda: _submit_job(jobs, engine, gate),
+                                    outcome="accepted"),
         banned_words=("evolve_run", "队列", "worker"),
     ))
     reg.register(define_tool(
@@ -269,7 +291,7 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         description=(
             "查后台任务状态：给 job_id 查单个（done 时含 result 摘要，failed "
             "时含 error）；不给 job_id 返回全部任务的状态清单。"
-            "wait_s>0 时阻塞到任务终态或超时（长轮询，不必自己起看门狗）；"
+            "wait_s>0 时等待任务终态或超时，不必自己启动观察进程；"
             "回执带 progress_percent 与 eta_s。"
         ),
         parameters={"job_id": {"type": "string",
@@ -288,7 +310,7 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         ),
         parameters={"job_id": {"type": "string", "description": "要取消的任务号"}},
         output_schema={"type": "object", "required": ["ok", "job_id"]},
-        execute=lambda job_id: _cancel_job(jobs, job_id),
+        execute=lambda job_id: execute_run("el.cancel", lambda: _cancel_job(jobs, job_id)),
         banned_words=("线程", "interrupt"),
     ))
 
@@ -408,8 +430,10 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                     "pick": {"type": "array",
                              "description": "只回这些键路径（点分层；整键优先匹配），投影每步 output"}},
         output_schema={"type": "object", "required": ["ok", "steps", "stopped_at"]},
-        execute=lambda actions, spec=None, spec_patch=None, pick=None: _run_actions(
-            engine, surface, gate, channel, actions, spec, spec_patch, pick),
+        execute=lambda actions, spec=None, spec_patch=None, pick=None: execute_run(
+            "el.run_actions", lambda: _run_actions(
+                engine, surface, gate, channel, actions, spec, spec_patch, pick),
+            reason="el.run_actions"),
         banned_words=("eval", "解释器", "dispatch"),
     ))
 
@@ -464,13 +488,20 @@ def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
                 args.pop("spec_patch", None)       # 整表优先，patch 不掺和
         acts.append(Action(op=op, args=args))
     actor = channel.actor                      # 恒为 'ai'（通道钉死，改不了）
-    audit = History()                          # 临时审计史（不进域史，见 docstring）
+    audit = gate.history
     def _dispatch(op, args, ctx):
         if op == "run":
             spec = args.get("spec")
             if not isinstance(spec, Mapping):
                 raise MechaError("run 动作需要 args['spec'] 映射", kind="bad_action")
-            return engine.run(spec, context=ctx)
+            with operation("el.scan.run", child=True, actor=actor,
+                           call_id=CURRENT_CALL_ID.get(), source="el.run_actions") as child:
+                output = dict(engine.run(deepcopy(spec), context=ctx))
+                gate.record("scan.run", "", {"input": deepcopy(spec),
+                    "operation_id": child.id, "parent_id": child.parent_id,
+                    "result_ref": output.get("result_ref"), "ok": output.get("ok")},
+                    actor, "扫描单次运行", operation_id=child.id)
+                return output
         if op == "estimate":
             return engine.estimate(dict(args.get("spec", {})))
         if op == "summary":
@@ -492,8 +523,10 @@ def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
         detail = s.detail or _step_digest(out)
         steps.append({"index": s.index, "op": s.op, "ok": s.ok,
                       "detail": detail, "output": out})
-    return {"ok": res.stopped_at == -1,
+    return {"ok": res.stopped_at == -1 and all(
+                not isinstance(value, Mapping) or value.get("ok", True) for value in res.outputs),
             "steps": steps,
+            "commit_policy": "completed_steps_retained",
             "stopped_at": res.stopped_at}
 
 
@@ -542,12 +575,16 @@ def _step_digest(out) -> str:
 
 
 def _submit_job(jobs: JobRegistry, engine: ElEngine, gate: Gate):
-    snap = dict(gate.snapshot)     # 提交时刻固定配置（在飞任务不受后续改动影响）
+    snap = deepcopy(gate.snapshot)  # Freeze nested waves/build/calib at acceptance.
 
     def _work(ctx: ExecutionContext):
         return engine.run(snap, context=ctx)
 
-    job = jobs.submit(_work)
+    def outcome(value):
+        return JobOutcome(JobState.DONE if value.get("ok") else JobState.FAILED,
+                          "" if value.get("ok") else str(value.get("hint") or "EL run failed"),
+                          value.get("result_ref"))
+    job = jobs.submit(_work, command="el.run", result_adapter=outcome)
     return {"ok": True, "job_id": job.id, "state": job.state.value}
 
 
@@ -565,7 +602,7 @@ def _read_job(jobs: JobRegistry, job_id, wait_s=None):
         progress = job.context.progress()
         fraction = float(progress[-1][0]) if progress else 0.0
         out["progress_percent"] = round(100.0 * fraction, 2)
-        terminal = job.state in (JobState.DONE, JobState.FAILED, JobState.CANCELLED)
+        terminal = job.state in TERMINAL_STATES
         if terminal:
             out["eta_s"] = 0.0
         elif job.started_at and 0.0 < fraction < 1.0:
@@ -574,9 +611,9 @@ def _read_job(jobs: JobRegistry, job_id, wait_s=None):
             out["eta_s"] = round(elapsed * (1.0 - fraction) / fraction, 1)
         if job.state is JobState.PENDING or job.state is JobState.RUNNING:
             out["note"] = ("协作式取消：在下一个两站点步边界生效；取消时尽力落一次 checkpoint")
-        if job.state is JobState.DONE:
+        if terminal and job.result is not None:
             out["result"] = job.result
-        elif job.state is JobState.FAILED:
+        if job.state is JobState.FAILED:
             out["error"] = job.error
         return out
     return {"ok": True, "jobs": jobs.list()}

@@ -1,0 +1,102 @@
+"""EL's real small manybody path through tools, jobs, GUI ops and engine threads."""
+from pathlib import Path
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from tempfile import TemporaryDirectory
+import threading
+import unittest
+
+from mecha.authority import Mode
+from mecha.operations import current_operation_id
+from mecha_v2.bridge import V2Bridge
+from mecha_v2.engine import ElEngine
+from mecha_v2.run_monitor import RunMonitorStore
+from mecha_v2.tools import build_tool_registry
+from src.core import protocol
+
+
+class ExecutionTests(unittest.TestCase):
+    def setUp(self):
+        self.folder = TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.engine = ElEngine.__new__(ElEngine)
+        self.engine._protocol = protocol
+        self.engine._cache = None
+        self.engine._pool = ThreadPoolExecutor(max_workers=1)
+        self.addCleanup(self.engine._pool.shutdown)
+        self.engine._schema = self.engine._build_schema()
+        self.engine.run_monitor = RunMonitorStore()
+        self.engine.artifact_writer = None
+        self.bridge = V2Bridge._assembled(el_root=Path(__file__).resolve().parent.parent,
+            data_root=self.folder.name, data_dir_name=".mecha", mode=Mode.OPEN,
+            engine=self.engine, cache=None)
+        self.addCleanup(self.bridge.close)
+        self.tools = build_tool_registry(self.engine, self.bridge._gate,
+            self.bridge._surface, self.bridge.authority,
+            self.bridge._channel_for("ai"), self.bridge.jobs)
+        self.config = {"dynamic.mode": 2, "dynamic.t_max": 1., "dynamic.npts": 5,
+            "manybody.solver": "ed", "manybody.calib": {
+                "atoms": [{"id": 0, "pos": [0., 0., 0.], "Omega_mhz": 1.},
+                          {"id": 1, "pos": [6., 0., 0.], "Omega_mhz": 1.}], "pairs": []}}
+        self.bridge.write_many(self.config)
+
+    def test_sync_and_gui_paths_keep_source_and_one_card(self):
+        ai = self.tools.execute("run_sim", {})
+        self.assertFalse(ai["is_error"], ai)
+        value = ai["value"]
+        card = self.engine.run_monitor._records[value["monitor_id"]]
+        self.assertEqual(card["operation_id"], value["operation_id"])
+        self.assertEqual(card["actor"], "ai")
+        prepared = self.bridge.ops.prepare(actor="gui", reason="GUI trial")
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            gui = pool.submit(self.bridge.ops.execute, prepared).result(timeout=20)
+        self.assertTrue(gui["ok"], gui)
+        card = self.engine.run_monitor._records[gui["monitor_id"]]
+        self.assertEqual(card["operation_id"], prepared["operation_id"])
+        self.assertEqual(card["actor"], "gui")
+        self.assertEqual(len(self.engine.run_monitor._records), 2)
+        self.assertEqual(current_operation_id(), "")
+
+    def test_background_freezes_nested_input_and_keeps_identity_across_both_threads(self):
+        release = threading.Event()
+        blocker = self.engine._pool.submit(release.wait, 10)
+        try:
+            submitted = self.tools.execute("submit_job", {})["value"]
+            changed = deepcopy(self.config["manybody.calib"])
+            changed["atoms"][0]["Omega_mhz"] = 9.
+            self.bridge.write("manybody.calib", changed)
+            release.set()
+            blocker.result(timeout=10)
+            job = self.bridge.jobs.get(submitted["job_id"])
+            self.assertTrue(job.wait(20))
+            self.assertTrue(job.result["ok"], job.result)
+            card = self.engine.run_monitor._records[job.result["monitor_id"]]
+            self.assertEqual(card["_calib"]["atoms"][0]["Omega_mhz"], 1.)
+            self.assertEqual(card["operation_id"], submitted["operation_id"])
+            self.assertEqual(job.operation.id, submitted["operation_id"])
+        finally:
+            release.set()
+
+    def test_denied_before_run_or_job_and_failure_keeps_correlated_card(self):
+        self.bridge.authority.switch_mode(Mode.LOCKED, side="human")
+        for name in ("run_sim", "submit_job"):
+            self.assertTrue(self.tools.execute(name, {})["is_error"])
+        self.assertEqual(self.bridge.jobs.list(), [])
+        self.assertEqual(len(self.engine.run_monitor._records), 0)
+        self.bridge.authority.switch_mode(Mode.OPEN, side="human")
+        self.bridge.write("manybody.want", "gs")
+        self.bridge.write("manybody.eq_backend", "ed")
+        self.bridge.write("manybody.mps_order", [0, 1])
+        failed = self.tools.execute("run_sim", {})
+        self.assertTrue(failed["is_error"])
+        self.assertEqual(len(self.engine.run_monitor._records), 1)
+        card = next(iter(self.engine.run_monitor._records.values()))
+        self.assertEqual(card["status"], "failed")
+        self.assertTrue(card["operation_id"])
+
+
+if __name__ == "__main__":
+    unittest.main()

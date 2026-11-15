@@ -27,6 +27,9 @@ import sys
 import threading
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
+from copy import deepcopy
+from mecha.operations import capture_operation, restore_operation, current_operation
+from mecha.gate import Channel
 from pathlib import Path
 
 from mecha.errors import GateDenied, InvalidSpec, MechaError, UnknownKey
@@ -108,7 +111,11 @@ class ElEngine:
         """把一次 protocol 调用汇流到引擎线程（own_thread=False 时就地执行）。"""
         if self._pool is None:
             return fn(*args, **kwargs)
-        return self._pool.submit(fn, *args, **kwargs).result()
+        captured = capture_operation()
+        def invoke():
+            with restore_operation(captured):
+                return fn(*args, **kwargs)
+        return self._pool.submit(invoke).result()
 
     def _build_schema(self) -> Mapping[str, object]:
         p = self._protocol
@@ -130,13 +137,32 @@ class ElEngine:
 
     def run(self, spec: Mapping[str, object], *, context: ExecutionContext,
             **opts: object) -> Mapping[str, object]:
-        snap = dict(spec)
+        execution = getattr(self, "execution", None)
+        if execution is None:
+            return self._run_fixed(deepcopy(dict(spec)), context=context, **opts)
+        receipt = execution.execute(
+            "el.run", lambda: self._run_fixed(deepcopy(dict(spec)), context=context, **opts),
+            channel=opts.get("channel") or Channel("ai", "ai"), source="el.engine",
+            reason=str(opts.get("reason") or "运行演化"),
+            outcome=lambda value: "returned" if value.get("ok") else "business_failed")
+        value = dict(receipt.value)
+        value["operation_id"] = receipt.operation_id
+        if receipt.error is not None:
+            value.update(ok=False, record_error=receipt.error.to_failure(),
+                         execution_outcome=receipt.outcome)
+        return value
+
+    def _run_fixed(self, spec, *, context, **opts):
+        snap = deepcopy(dict(spec))
         # EL 的 progress_arr 三槽约定在**这里**适配（约定不外泄给框架）：
         # [0]=进度 [1]=取消标志 [2]=阶段。取消监视线程独立于引擎线程翻标志位。
         # stop 事件让 watcher 在 run 正常结束时也能退出（外部深研 P0：
         # 只等 cancel_event 的旧写法每次成功 run 泄漏一个等待线程）。
-        # 三槽 + 可选阶段名；权重与映射只在 src/core/progress.py 定义一次。
-        progress_arr = [0.0, 0, "", ""]
+        # Single/two-body Numba drivers require a shared numeric buffer.
+        # Manybody solvers additionally publish the optional text stage label.
+        import numpy as np
+        progress_arr = ([0.0, 0, 0.0, ""] if snap.get("dynamic.mode") == 2
+                        else np.zeros(3, dtype=float))
         stop = threading.Event()
         watcher = threading.Thread(
             target=self._watch_cancel, args=(context, progress_arr, stop),
@@ -144,8 +170,9 @@ class ElEngine:
         watcher.start()
         try:
             return self._on_engine(self._run_on_engine, snap, progress_arr,
-                                   str(opts.get('reason') or 'AI 运行'),
-                                   context.cancel_event)
+                                   str(opts.get('reason') or
+                                       (current_operation().reason if current_operation() else '运行演化')),
+                                   context.cancel_event, context)
         finally:
             stop.set()
             watcher.join(timeout=1.0)
@@ -183,11 +210,23 @@ class ElEngine:
             suggest='用 query_params 查看后端能力，或清掉冲突键')
 
     def _run_on_engine(self, snap: dict, progress_arr: list, reason='AI 运行',
-                       cancel=None) -> Mapping[str, object]:
+                       cancel=None, context=None) -> Mapping[str, object]:
         """build → check → evolve → summary，全程在引擎线程（cache 亲和）。"""
         p = self._protocol
         store = self.run_monitor
-        rid = store.begin(config=snap,actor='ai',reason=reason)
+        op = current_operation()
+        rid = store.begin(config=snap, actor=op.actor if op else "ai", reason=reason,
+                          operation_id=op.id if op else "", call_id=op.call_id if op else "",
+                          source=op.source if op else "")
+        results = getattr(self, "results", None)
+        if context is not None:
+            context.set_stage("running")
+            if results is not None:
+                context.publish_result(results.reference("el_card", rid, input_ref=deepcopy(snap)))
+        execution = getattr(self, "execution", None)
+        if execution is not None and op is not None:
+            execution.record("running", "el.run", channel=Channel(op.actor or "el-engine", "ai"),
+                             facts={"monitor_id": rid, "executor": "el-engine"})
         store.attach_progress(rid,progress_arr)
         res = None
         summ = None
@@ -202,6 +241,7 @@ class ElEngine:
                                   hint='先 query_params 查看配置契约',
                                   suggest='estimate_run 可先检查规模') from None
             store.update_run(rid,run,snap)
+            run['_input_config'] = deepcopy(snap)
             problems = p.check_run(run)
             # 取消令牌独立于进度数组：后端在长循环的**两站点步边界**检查它。
             res = p.evolve_run(run,progress_arr=progress_arr,cache=self._cache,
@@ -216,12 +256,23 @@ class ElEngine:
             if self.artifact_writer and res is not None:
                 summ['artifact_id'] = self.artifact_writer(run,res)
             store.finish(rid,summary=summ,raw=res)
+            if results is not None:
+                refs = [results.reference("el_card", rid, input_ref=deepcopy(snap))]
+                if summ.get('artifact_id'):
+                    refs.append(results.reference("el_artifact", summ['artifact_id'], input_ref=deepcopy(snap)))
+                summ['result_ref'] = {"namespace": results.namespace, "kind": "collection", "items": refs}
+                if context is not None:
+                    for reference in refs:
+                        context.publish_result(reference)
             return summ
         except ConfigConflict as exc:
             store.finish(rid,summary=summ,raw=res,error=exc)
             raise self._config_conflict(exc) from None
         except Exception as exc:
             store.finish(rid,summary=summ,raw=res,error=exc)
+            from .run_monitor import cancellation_confirmed
+            if context is not None and cancellation_confirmed(exc):
+                context.confirm_cancelled(str(exc))
             mapped = self._truncation_guard_error(exc)
             if mapped is not None:
                 raise mapped from exc

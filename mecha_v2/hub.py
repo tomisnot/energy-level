@@ -99,11 +99,18 @@ def build_stack(el_root: str | Path, data_root: str | Path,
                   validate=make_validator(engine), mode=Mode.LOCKED,
                   project="energy-level")
     ai = sw.channels["ai"]
+    engine.execution = sw.execution
+    from .bridge import V2Bridge
+    bridge = V2Bridge(sw.gate, sw.history, sw.authority, engine=engine,
+                      artifact_root=sw.layout.data_dir / "artifacts",
+                      monitor=sw.monitor, jobs=sw.jobs, surface=sw.surface)
+    bridge.execution = sw.execution
+    bridge.bind_software(sw)
     tools = build_tool_registry(engine, sw.gate, sw.surface, sw.authority, ai,
                                 sw.jobs)
     return {"engine": engine, "history": sw.history, "authority": sw.authority,
             "gate": sw.gate, "surface": sw.surface, "ai": ai, "jobs": sw.jobs,
-            "tools": tools}
+            "tools": tools, "software": sw, "bridge": bridge, "results": sw.results}
 
 
 def build_mcp_server(tools, *, toolhost=None, **kwargs):
@@ -222,6 +229,9 @@ def main(argv=None) -> int:
         print("\n[hub] 收到 Ctrl+C，收尾（按内容清端口文件）。")
     finally:
         host.stop()
+        stack["software"].close()
+        if stack["engine"]._pool is not None:
+            stack["engine"]._pool.shutdown(wait=True)
     return 0
 
 

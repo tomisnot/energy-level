@@ -14,6 +14,15 @@ from .visualization import (project_result, project_drives, model_view,
                            project_input_view)
 
 
+def cancellation_confirmed(error):
+    # Many-body solvers raise RunCancelled; legacy single/two-body paths use
+    # RuntimeError('用户取消' / 'cancelled').  A timeout is not a cancellation.
+    text = str(error)
+    return isinstance(error, RuntimeError) and (
+        type(error).__name__ == 'RunCancelled'
+        or '取消' in text or 'cancel' in text.lower())
+
+
 def _jsonable(value):
     if isinstance(value, float) and not math.isfinite(value):
         return None
@@ -240,6 +249,9 @@ class RunMonitorStore:
         rows.sort(key=lambda r: r[0])              # 旧 → 新（snapshot 会再倒序）
         for epoch, rid, meta in rows[-self._max_records:]:
             rec = dict(meta)
+            if rec.get('status') == 'running':
+                rec.update(status='interrupted', stage='执行器已断开',
+                           error='进程重建，原运行线程已不可核实')
             _refresh_derived(rec)
             rec.update({'id': rid, 'created_epoch': epoch,
                         'status': str(meta.get('status') or 'completed'),
@@ -339,7 +351,8 @@ class RunMonitorStore:
             view['drive_preview_note'] = str(exc)
         return view
 
-    def begin(self, run=None, config=None, *, actor="ai", reason=""):
+    def begin(self, run=None, config=None, *, actor="ai", reason="",
+              operation_id="", call_id="", source=""):
         rid = "run-" + uuid.uuid4().hex[:12]
         rec = {"id":rid,"status":"running","createdAt":time.strftime("%H:%M:%S"),
                "progress":0,"stage":"准备","elapsed":"—","actor":actor,"reason":reason,
@@ -347,6 +360,7 @@ class RunMonitorStore:
                "has_visualization":False,"result_version":0,"input_version":0,
                "_progress_arr":None,"_started":time.monotonic(),"_visualization":None,
                "_initial_sigma_z":_initial_sigma_z(run or {})}
+        rec.update(operation_id=operation_id, call_id=call_id, source=source)
         with self._lock:
             self._records[rid]=rec
             self._trim()
@@ -404,7 +418,7 @@ class RunMonitorStore:
             rec=self._records.get(rid)
             if rec is None:
                 return
-            cancelled = (error is not None and ('取消' in str(error) or 'cancel' in str(error).lower()))
+            cancelled = cancellation_confirmed(error)
             failed = error is not None or (summary is not None and summary.get('ok') is False)
             arr=rec.get('_progress_arr')
             cancelled = cancelled or bool(failed and arr is not None and len(arr)>1 and arr[1])

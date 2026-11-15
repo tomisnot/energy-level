@@ -21,7 +21,7 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 SUPPORT = {'checklib.py', 'pair_evolve.py', 'mb_benchlib.py'}
 RELEASE = {'personal_paths_selfcheck.py'}
 CORE = {
-    'checks_sentinel.py', 'site_declaration_selfcheck.py',
+    'checks_sentinel.py', 'site_declaration_selfcheck.py', 'execution_boundary_selfcheck.py',
     'field_loss_selfcheck.py', 'human_control_selfcheck.py', 'authority_selfcheck.py',
     'engine_contract_selfcheck.py', 'runspec_contract_selfcheck.py',
     'field_loss_engine_selfcheck.py', 'ops_threadsplit_selfcheck.py',
