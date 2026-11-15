@@ -15,7 +15,7 @@ _ARTIFACT_ID = re.compile('[a-f0-9]{12}')
 _CARD_ID = re.compile('run-[a-f0-9]{12,16}')
 _CARD_FIELDS = ('id', 'status', 'stage', 'method', 'want', 'n_atoms', 'actor',
                 'createdAt', 'progress', 'operation_id', 'artifact_id',
-                'has_visualization')
+                'has_visualization', 'input_version', 'result_version')
 
 
 def _read_json(path):
