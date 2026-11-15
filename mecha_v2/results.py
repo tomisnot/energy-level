@@ -117,6 +117,8 @@ def bind_results(software, bridge):
             progress = record.get('progress') or {}
             if progress.get('fraction') is not None:
                 out['progress'] = round(100.0 * float(progress['fraction']), 1)
+            elif status in ('succeeded', 'failed', 'cancelled'):
+                out['progress'] = 100.0
             else:
                 out.pop('progress', None)
             for key in ('run', 'result', 'summary', 'createdAt', 'reason',

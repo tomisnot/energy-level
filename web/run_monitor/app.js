@@ -286,7 +286,7 @@ async function render(){
 async function poll(){
   try{const response=await fetch('/api/runs',{cache:'no-store',signal:AbortSignal.timeout(8000)});if(!response.ok)throw Error('HTTP '+response.status);const payload=await response.json();if(!payload.ok||!Array.isArray(payload.runs))throw Error('无效的监控数据')
     const wasLatest=!selected||selected===records[0]?.id,newest=payload.runs[0]?.id
-    records=payload.runs;connected=true;setConnection('● 运行服务已连接','online');$('#sync').textContent='同步于 '+new Date().toLocaleTimeString('zh-CN')
+    records=payload.runs.filter(r=>r&&r.id&&r.run);connected=true;setConnection('● 运行服务已连接','online');$('#sync').textContent='同步于 '+new Date().toLocaleTimeString('zh-CN')
     if(wasLatest&&newest&&newest!==selected){saveInput();dispose();selected=newest;signature=''}
     const keys=new Set(records.map(r=>r.id+'/'+r.result_version));for(const key of results.keys())if(!keys.has(key))results.delete(key)
     const live=new Set(records.map(r=>r.id));for(const key of models.keys())if(!live.has(key))models.delete(key)

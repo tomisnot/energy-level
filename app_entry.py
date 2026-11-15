@@ -589,7 +589,7 @@ def run_mcp(with_gui=False):
     if os.environ.get('EL_OPEN_RUN_MONITOR', '1').lower() not in ('0', 'false', 'no'):
         try:
             import webbrowser
-            run_port = getattr(bridge, '_run_monitor_port', None)
+            run_port = getattr(bridge, '_monitor_port', None)
             if run_port:
                 webbrowser.open(f'http://127.0.0.1:{run_port}/')
                 print('[mcp] 已打开只读运行卡片：: %s' % run_port, flush=True)
