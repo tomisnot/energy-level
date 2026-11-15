@@ -27,7 +27,8 @@ import json
 import threading
 from copy import deepcopy
 from mecha.execution import ExecutionBoundary
-from mecha.operations import capture_operation, restore_operation, current_operation
+from mecha.operations import (capture_operation, restore_operation,
+                             current_operation, operation)
 from pathlib import Path
 
 from mecha.authority import Authority, Mode, register_authority_read
@@ -471,14 +472,33 @@ class ElOps:
 
     def prepare(self, *, actor: str = "gui", reason: str = "",
                 diag: bool = False, pump=None, vdd: bool = True) -> dict:
-        result = self._b.execution.execute(
-            "el.prepare", lambda: self._prepare(actor=actor, reason=reason,
-                                                diag=diag, pump=pump, vdd=vdd),
-            channel=self._b._channel_for(actor), source="el.gui", reason=reason,
-            outcome="accepted")
-        if result.error is not None:
-            raise result.error
-        return result.value
+        """Validate/freeze input and create the card; the run owns its lifecycle."""
+        channel = self._b._channel_for(actor)
+        execution = self._b.execution
+        execution.check("el.prepare", channel=channel)
+        with operation("el.prepare", actor=actor, reason=reason, source="el.gui") as op:
+            try:
+                prepared = self._prepare(actor=actor, reason=reason,
+                                         diag=diag, pump=pump, vdd=vdd)
+            except BaseException as exc:
+                try:
+                    execution.record("prepare_failed", "el.prepare", channel=channel,
+                                     facts={"error": str(exc)})
+                except Exception:
+                    pass
+                raise
+            try:
+                results = getattr(self._b, "results", None)
+                rid = prepared.get("monitor_id")
+                card = (results.reference("el_card", rid)
+                        if results is not None and rid else None)
+                execution.record("prepared", "el.prepare", channel=channel,
+                                 facts={"monitor_id": rid,
+                                        "operation_id": op.id,
+                                        "result_ref": card})
+            except Exception as exc:
+                prepared["record_error"] = str(exc)
+            return prepared
 
     def _prepare(self, *, actor, reason, diag, pump, vdd):
         p = self._b._engine._protocol
@@ -500,38 +520,60 @@ class ElOps:
     def execute(self,prepared:dict,*,actor:str='gui',reason:str='',
                 progress_arr=None,land_artifact:bool=True)->dict:
         channel = self._b._channel_for(actor)
-        def work():
-            self._b.execution.record("running", "el.execute", channel=channel,
-                                     facts={"monitor_id": prepared.get("monitor_id")})
-            return self._execute(prepared, actor=actor, reason=reason,
-                                 progress_arr=progress_arr, land_artifact=land_artifact)
+        execution = self._b.execution
         captured = prepared.get("_operation")
         with restore_operation(captured):
             try:
-                receipt = self._b.execution.execute(
-                    "el.execute", work, channel=channel, source="el.gui", reason=reason,
-                    outcome=lambda value: "returned" if value.get("ok") else "business_failed")
+                execution.check("el.execute", channel=channel)
             except BaseException as exc:
-                if captured is not None:
-                    try:
-                        self._b.execution.record("failed", "el.execute", channel=channel,
-                            facts={"monitor_id": prepared.get("monitor_id"), "error": str(exc)})
-                    except Exception:
-                        pass
+                self._abort_prepared(prepared, exc)
                 raise
-            result = dict(receipt.value)
-            result["operation_id"] = receipt.operation_id
-            if captured is not None:
+            with execution.scope("el.execute", channel=channel, source="el.gui",
+                                 reason=reason,
+                                 operation_id=(captured.id if captured is not None
+                                               else prepared.get("operation_id") or "")) as result:
                 try:
-                    self._b.execution.record("finished", "el.execute", channel=channel,
-                        facts={"monitor_id": result.get("monitor_id"),
-                               "outcome": "returned" if result.get("ok") else "business_failed"})
-                except Exception as exc:
-                    result.update(ok=False, record_error=str(exc), execution_outcome="record_failed")
-            if receipt.error is not None:
-                result.update(ok=False, record_error=receipt.error.to_failure(),
-                              execution_outcome=receipt.outcome)
-            return result
+                    value = self._execute(prepared, actor=actor, reason=reason,
+                                          progress_arr=progress_arr,
+                                          land_artifact=land_artifact)
+                    result.value = value
+                    result.outcome = ("returned" if value.get("ok")
+                                      else "business_failed")
+                    result.result_ref = self._result_ref(prepared, value)
+                except BaseException:
+                    result.outcome = "effect_unknown"
+                    raise
+            out = dict(result.value)
+            out["operation_id"] = result.operation_id
+            if result.error is not None:
+                out.update(ok=False, record_error=result.error.to_failure(),
+                           execution_outcome=result.outcome)
+            return out
+
+    def _abort_prepared(self, prepared, exc):
+        """A denied execute must not leave the prepared card looking live."""
+        rid = prepared.get("monitor_id")
+        store = self._b.run_monitor
+        if rid and store.is_running(rid):
+            try:
+                store.finish(rid, error=exc)
+            except Exception:
+                pass
+
+    def _result_ref(self, prepared, value):
+        results = getattr(self._b, "results", None)
+        if results is None:
+            return None
+        rid = value.get("monitor_id") or prepared.get("monitor_id")
+        card = results.reference("el_card", rid) if rid else None
+        refs = [card] if card is not None else []
+        aid = value.get("artifact_id")
+        if aid:
+            refs.append(results.reference("el_artifact", aid, input_ref=card))
+        if not refs:
+            return None
+        return {"namespace": results.namespace, "kind": "collection",
+                "items": refs}
 
     def _execute(self, prepared, *, actor, reason, progress_arr, land_artifact):
         p = self._b._engine._protocol
@@ -550,9 +592,15 @@ class ElOps:
             summary = dict(p.result_summary(run,res))
             problems = list(prepared.get('problems') or [])
             summary['problems'] = problems
-            aid = self._land(run,res) if land_artifact and res is not None else ''
+            results = getattr(self._b, 'results', None)
+            card = results.reference('el_card', rid) if results is not None else None
+            aid = (self._land(run,res,input_ref=card)
+                   if land_artifact and res is not None else '')
             if aid:
                 summary['artifact_id'] = aid
+            if results is not None:
+                summary['result_ref'] = self._result_ref(
+                    prepared, {'monitor_id': rid, 'artifact_id': aid})
             store.finish(rid,summary=summary,raw=res)
             return dict(summary=summary,problems=problems,artifact_id=aid,
                         monitor_id=rid,ok=bool(summary.get('ok')))
@@ -560,7 +608,7 @@ class ElOps:
             store.finish(rid,summary=summary,raw=res,error=exc)
             raise
 
-    def _land(self, run: dict, res: dict) -> str:
+    def _land(self, run: dict, res: dict, *, input_ref=None) -> str:
         import pickle
         import uuid
         import hashlib
@@ -588,7 +636,7 @@ class ElOps:
             "id": aid, "namespace": getattr(getattr(bridge, 'results', None), 'namespace', ''),
             "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
             "operation": asdict(op) if op else None,
-            "input": run.get('_input_config', getattr(bridge, 'snapshot', {})),
+            "input_ref": input_ref,
         })
         pending.unlink()
         return aid

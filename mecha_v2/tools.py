@@ -79,9 +79,19 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     engine.execution = execution
 
     def execute_run(name, fn, *, outcome="returned", reason=""):
-        result = execution.execute(name, fn, channel=channel, source="el.tools",
-                                   call_id=CURRENT_CALL_ID.get(), reason=reason,
-                                   outcome=outcome)
+        call_id = CURRENT_CALL_ID.get()
+        checked = execution.check(name, channel=channel)
+        with execution.scope(name, channel=checked, source="el.tools",
+                             call_id=call_id, reason=reason) as result:
+            try:
+                value = fn()
+                result.value = value
+                result.outcome = (outcome(value) if callable(outcome) else outcome)
+                result.result_ref = (value.get("result_ref")
+                                     if isinstance(value, Mapping) else None)
+            except BaseException:
+                result.outcome = "effect_unknown"
+                raise
         value = dict(result.value)
         value["operation_id"] = result.operation_id
         if result.error is not None:
@@ -523,11 +533,29 @@ def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
         detail = s.detail or _step_digest(out)
         steps.append({"index": s.index, "op": s.op, "ok": s.ok,
                       "detail": detail, "output": out})
-    return {"ok": res.stopped_at == -1 and all(
+    refs = []
+    for step in steps:
+        output = step.get('output')
+        if not isinstance(output, Mapping):
+            continue
+        ref = output.get('result_ref')
+        if not isinstance(ref, Mapping):
+            continue
+        if ref.get('kind') == 'collection':
+            refs.extend(item for item in ref.get('items') or []
+                        if isinstance(item, Mapping))
+        else:
+            refs.append(ref)
+    out = {"ok": res.stopped_at == -1 and all(
                 not isinstance(value, Mapping) or value.get("ok", True) for value in res.outputs),
-            "steps": steps,
-            "commit_policy": "completed_steps_retained",
-            "stopped_at": res.stopped_at}
+           "steps": steps,
+           "commit_policy": "completed_steps_retained",
+           "stopped_at": res.stopped_at}
+    results = getattr(engine, 'results', None)
+    if refs and results is not None:
+        out['result_ref'] = {'namespace': results.namespace, 'kind': 'collection',
+                             'items': refs}
+    return out
 
 
 #: op 别名（实测第二轮 4-2）：顶层工具名直接当 op 用，消"每次试一次"。
@@ -592,11 +620,7 @@ def _read_job(jobs: JobRegistry, job_id, wait_s=None):
     if job_id:
         job = jobs.get(job_id)     # 未知任务号抛 unknown_job（fail loud）
         if wait_s:
-            import time
-            deadline = time.monotonic() + max(0.0, float(wait_s))
-            while (job.state in (JobState.PENDING, JobState.RUNNING)
-                   and time.monotonic() < deadline):
-                job.wait(min(0.25, max(0.0, deadline - time.monotonic())))
+            job.wait(max(0.0, float(wait_s)))
         out = {"ok": True, **job.status()}
         out["cancel_requested"] = bool(getattr(job.context, "cancelled", False))
         progress = job.context.progress()

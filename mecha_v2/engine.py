@@ -140,16 +140,24 @@ class ElEngine:
         execution = getattr(self, "execution", None)
         if execution is None:
             return self._run_fixed(deepcopy(dict(spec)), context=context, **opts)
-        receipt = execution.execute(
-            "el.run", lambda: self._run_fixed(deepcopy(dict(spec)), context=context, **opts),
-            channel=opts.get("channel") or Channel("ai", "ai"), source="el.engine",
-            reason=str(opts.get("reason") or "运行演化"),
-            outcome=lambda value: "returned" if value.get("ok") else "business_failed")
-        value = dict(receipt.value)
-        value["operation_id"] = receipt.operation_id
-        if receipt.error is not None:
-            value.update(ok=False, record_error=receipt.error.to_failure(),
-                         execution_outcome=receipt.outcome)
+        channel = opts.get("channel") or Channel("ai", "ai")
+        execution.check("el.run", channel=channel)
+        with execution.scope("el.run", channel=channel, source="el.engine",
+                             reason=str(opts.get("reason") or "运行演化")) as result:
+            try:
+                value = self._run_fixed(deepcopy(dict(spec)), context=context, **opts)
+                result.value = value
+                result.outcome = ("returned" if value.get("ok")
+                                  else "business_failed")
+                result.result_ref = value.get("result_ref")
+            except BaseException:
+                result.outcome = "effect_unknown"
+                raise
+        value = dict(result.value)
+        value["operation_id"] = result.operation_id
+        if result.error is not None:
+            value.update(ok=False, record_error=result.error.to_failure(),
+                         execution_outcome=result.outcome)
         return value
 
     def _run_fixed(self, spec, *, context, **opts):
@@ -241,7 +249,6 @@ class ElEngine:
                                   hint='先 query_params 查看配置契约',
                                   suggest='estimate_run 可先检查规模') from None
             store.update_run(rid,run,snap)
-            run['_input_config'] = deepcopy(snap)
             problems = p.check_run(run)
             # 取消令牌独立于进度数组：后端在长循环的**两站点步边界**检查它。
             res = p.evolve_run(run,progress_arr=progress_arr,cache=self._cache,
@@ -257,9 +264,11 @@ class ElEngine:
                 summ['artifact_id'] = self.artifact_writer(run,res)
             store.finish(rid,summary=summ,raw=res)
             if results is not None:
-                refs = [results.reference("el_card", rid, input_ref=deepcopy(snap))]
+                card_ref = results.reference("el_card", rid)
+                refs = [card_ref]
                 if summ.get('artifact_id'):
-                    refs.append(results.reference("el_artifact", summ['artifact_id'], input_ref=deepcopy(snap)))
+                    refs.append(results.reference("el_artifact", summ['artifact_id'],
+                                                  input_ref=card_ref))
                 summ['result_ref'] = {"namespace": results.namespace, "kind": "collection", "items": refs}
                 if context is not None:
                     for reference in refs:

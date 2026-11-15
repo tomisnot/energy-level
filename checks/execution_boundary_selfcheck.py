@@ -47,6 +47,25 @@ class ExecutionTests(unittest.TestCase):
         ai = self.tools.execute("run_sim", {})
         self.assertFalse(ai["is_error"], ai)
         value = ai["value"]
+        refs = value.get("result_ref") or {}
+        self.assertEqual(refs.get("kind"), "collection")
+        self.assertTrue(any(item.get("kind") == "el_card" for item in refs.get("items", [])))
+        query = self.engine.run_monitor.query_operation(value["operation_id"])
+        self.assertTrue(query["result_refs"])
+        ops = [event["op"] for event in query["history"]["events"]]
+        self.assertEqual(ops.count("execution.started"), 1)
+        self.assertEqual(ops.count("execution.finished"), 1)
+        # describe must not decode the pickle payload.
+        original = self.bridge.ops.load_artifact
+        self.bridge.ops.load_artifact = lambda aid: (_ for _ in ()).throw(
+            AssertionError("describe read the artifact payload"))
+        try:
+            artifact = next(item for item in refs["items"]
+                            if item.get("kind") == "el_artifact")
+            self.assertEqual(self.bridge.results.describe(artifact)["availability"],
+                             "available")
+        finally:
+            self.bridge.ops.load_artifact = original
         card = self.engine.run_monitor._records[value["monitor_id"]]
         self.assertEqual(card["operation_id"], value["operation_id"])
         self.assertEqual(card["actor"], "ai")
@@ -73,6 +92,7 @@ class ExecutionTests(unittest.TestCase):
             job = self.bridge.jobs.get(submitted["job_id"])
             self.assertTrue(job.wait(20))
             self.assertTrue(job.result["ok"], job.result)
+            self.assertIsNotNone(job.result_ref)
             card = self.engine.run_monitor._records[job.result["monitor_id"]]
             self.assertEqual(card["_calib"]["atoms"][0]["Omega_mhz"], 1.)
             self.assertEqual(card["operation_id"], submitted["operation_id"])
@@ -87,15 +107,22 @@ class ExecutionTests(unittest.TestCase):
         self.assertEqual(self.bridge.jobs.list(), [])
         self.assertEqual(len(self.engine.run_monitor._records), 0)
         self.bridge.authority.switch_mode(Mode.OPEN, side="human")
+        prepared = self.bridge.ops.prepare(actor="gui", reason="denied at execute")
+        self.bridge.authority.switch_mode(Mode.LOCKED, side="human")
+        with self.assertRaises(Exception):
+            self.bridge.ops.execute(prepared)
+        self.assertEqual(self.engine.run_monitor._records[prepared["monitor_id"]]["status"],
+                         "failed")
+        self.bridge.authority.switch_mode(Mode.OPEN, side="human")
         self.bridge.write("manybody.want", "gs")
         self.bridge.write("manybody.eq_backend", "ed")
         self.bridge.write("manybody.mps_order", [0, 1])
         failed = self.tools.execute("run_sim", {})
         self.assertTrue(failed["is_error"])
-        self.assertEqual(len(self.engine.run_monitor._records), 1)
-        card = next(iter(self.engine.run_monitor._records.values()))
-        self.assertEqual(card["status"], "failed")
-        self.assertTrue(card["operation_id"])
+        cards = list(self.engine.run_monitor._records.values())
+        self.assertEqual(len(cards), 2)   # denied prepared card + failed run card
+        self.assertTrue(all(card["status"] == "failed" for card in cards))
+        self.assertTrue(all(card["operation_id"] for card in cards))
 
 
 if __name__ == "__main__":

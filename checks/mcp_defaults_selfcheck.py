@@ -106,7 +106,7 @@ def _stack():
     hist = History()
     auth = Authority(mode=Mode.AI)
     gate = Gate(auth, hist, validate=accept_all)
-    reg = build_tool_registry(eng, gate, Surface(eng), auth, Channel("ai"),
+    reg = build_tool_registry(eng, gate, Surface(), auth, Channel("ai"),
                               JobRegistry())
     return reg, hist
 
@@ -282,7 +282,8 @@ def body_problems(registry, history):
     # —— B1b：三个"真默认非 None"的参数，看本体真的收到了默认值 ——
     before = history.last_seq
     _call("set_config", key="field.B_gauss", value=21.7, reason=None)
-    evs = [e for e in history.events() if e.seq > before]
+    evs = [e for e in history.events()
+           if e.seq > before and e.role == 'mutation']
     seen['set_config 事件数'] = len(evs)
     if not evs:
         bad.append('B1b set_config：reason=null 后没落史（观测退化）')
@@ -292,7 +293,8 @@ def body_problems(registry, history):
 
     before = history.last_seq
     _call("reset_config", reason=None)
-    evs = [e for e in history.events() if e.seq > before]
+    evs = [e for e in history.events()
+           if e.seq > before and e.role == 'mutation']
     seen['reset_config 事件数'] = len(evs)
     if not evs:
         bad.append('B1b reset_config：reason=null 后没落史（观测退化）')
@@ -308,7 +310,8 @@ def body_problems(registry, history):
     # —— B2：另一格（无 default 声明、真默认 None）——显式 null 必须原样到达 ——
     before = history.last_seq
     _call("set_config", key="field.B_gauss", value=None, reason="判据清空")
-    evs = [e for e in history.events() if e.seq > before]
+    evs = [e for e in history.events()
+           if e.seq > before and e.role == 'mutation']
     seen['清空事件数'] = len(evs)
     if not evs:
         bad.append('B2 set_config.value=null：没落史（观测退化）')

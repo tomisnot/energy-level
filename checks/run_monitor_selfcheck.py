@@ -43,6 +43,9 @@ with tempfile.TemporaryDirectory(prefix='el-monitor-') as folder:
     cancelled=store.begin();store.attach_progress(cancelled,[.3,1,1])
     store.finish(cancelled,summary=dict(ok=False))
     assert store.snapshot()['runs'][0]['status']=='cancelled'
+    store.configure_operation_query(lambda oid, after_seq=0, limit=100: {
+        'operation_id': oid, 'after_seq': after_seq, 'limit': limit,
+        'result_refs': [], 'jobs': [], 'faults': []})
     server = RunMonitorServer(store,root,lambda:dict(gap=float('nan')),port_file=port_file,artifact_root=base).start()
     try:
         assert server.start() is server
@@ -51,6 +54,7 @@ with tempfile.TemporaryDirectory(prefix='el-monitor-') as folder:
                             ('/..%5coutside.txt',404),
                             (f'/api/runs/{rid}/result',200),
                             ('/api/runs/missing/result',404),
+                            ('/api/operations/op-1?after_seq=0&limit=5',200),
                             (f'/api/runs/{invalid}/artifact',404)]:
             connection=HTTPConnection('127.0.0.1',server.port,timeout=5)
             connection.request('GET',path)

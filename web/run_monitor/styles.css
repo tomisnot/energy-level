@@ -25,6 +25,7 @@
 .geo-tools{display:flex;gap:4px;margin:5px 0 4px}
 .geo-tools button{font-size:11px;min-height:22px;padding:1px 8px}
 .geo-tools button.active{background:#e3f3f1;border-color:#0f766e;color:#0b5d57}
+.card-head .facts{font-size:11px;color:var(--teal);text-decoration:none;border-bottom:1px dotted #99c9c3;white-space:nowrap}.card-head .facts:hover{color:#0b5d57}
 .geo-legend{display:flex;gap:10px;font-size:11px;color:var(--muted);margin-top:4px}
 .geo-legend i{display:inline-block;width:8px;height:8px;border-radius:50%;margin-right:3px;vertical-align:-1px}
 .geo-readout{font-size:11px;color:#475569;margin-top:2px;min-height:14px;font-variant-numeric:tabular-nums}

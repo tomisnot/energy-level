@@ -9,7 +9,7 @@ import time
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, unquote
+from urllib.parse import urlparse, unquote, parse_qs
 from .visualization import (project_result, project_drives, model_view,
                            project_input_view)
 
@@ -180,6 +180,7 @@ class RunMonitorStore:
         self._views = {}                 # rid -> (bytes, payload, tick)
         self._view_bytes = 0
         self._tick = 0
+        self._operation_query = None
         if self._card_dir is not None:
             self.configure(self._card_dir)
 
@@ -197,6 +198,17 @@ class RunMonitorStore:
             self._load()
             self._prune_disk()                     # 启动时按磁盘预算清一次
         return self
+
+    def configure_operation_query(self, query):
+        """Attach mecha's read-only operation fact query (no new service)."""
+        self._operation_query = query if callable(query) else None
+        return self
+
+    def query_operation(self, operation_id, *, after_seq=0, limit=100):
+        if self._operation_query is None:
+            raise RuntimeError('操作事实查询尚未接入')
+        return _jsonable(self._operation_query(operation_id, after_seq=after_seq,
+                                               limit=limit))
 
     def _meta_path(self, rid):
         return self._card_dir / f'{rid}.meta.json' if self._card_dir else None
@@ -519,6 +531,20 @@ class RunMonitorServer:
                 self.send_response(code); self.send_header("Content-Type", content_type); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
             def do_GET(self):
                 path = unquote(urlparse(self.path).path)
+                if path == "/api/operations" or path.startswith('/api/operations/'):
+                    oid = path[len('/api/operations/'):] if path.startswith('/api/operations/') else ''
+                    if not oid:
+                        self._send(400, {'ok': False, 'error': 'operation_id_required'}); return
+                    query = parse_qs(urlparse(self.path).query)
+                    try:
+                        after = int(query.get('after_seq', ['0'])[0])
+                        limit = int(query.get('limit', ['100'])[0])
+                        payload = store.query_operation(oid, after_seq=after, limit=limit)
+                    except (TypeError, ValueError) as exc:
+                        self._send(400, {'ok': False, 'error': str(exc)}); return
+                    except Exception as exc:
+                        self._send(503, {'ok': False, 'error': str(exc)}); return
+                    self._send(200, {'ok': True, **payload}); return
                 if path == "/api/runs": self._send(200, store.snapshot()); return
                 if path.startswith('/api/runs/') and path.endswith('/model'):
                     rid=path[len('/api/runs/'):-len('/model')]
