@@ -20,7 +20,7 @@
 from __future__ import annotations
 
 #: ⭐ 从框架转出（单一事实：端点端口文件名由框架拥有）。
-from mecha.software_control import CONTROL_PORT_FILE, build_control_registry
+from mecha.host.software_control import CONTROL_PORT_FILE, build_control_registry
 
 #: 控制端点服务名（⚠ 只是服务名，不是给 AI 的工具前缀——这条端点不导出给 AI）。
 CONTROL_SERVER_NAME = "re0-mecha-control"

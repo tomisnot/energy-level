@@ -35,7 +35,7 @@ import sys
 from pathlib import Path
 
 from mecha.authority import Mode
-from mecha.site import DSHSpec, MonitorSpec, ReadySpec, Service, Site, TaskSpec
+from mecha.host.site import DSHSpec, MonitorSpec, ReadySpec, Service, Site, TaskSpec
 
 #: 本仓根（本文件在仓根 ⇒ 即自身所在目录）。
 _SITE_ROOT = Path(__file__).resolve().parent

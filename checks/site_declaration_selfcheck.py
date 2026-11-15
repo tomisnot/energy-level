@@ -18,7 +18,7 @@ _err = None
 _site = None
 _svc = None
 try:
-    from mecha.launch import load_sites
+    from mecha.host.launch import load_sites
     _old = os.environ.get("MECHA_SITE_ROOTS")
     os.environ["MECHA_SITE_ROOTS"] = str(ROOT)
     try:

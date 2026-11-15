@@ -171,6 +171,7 @@ class V2Bridge:
     def bind_software(self, software):
         self._software = software
         self.results = software.results
+        self._engine.runs = software.runs
         from .results import bind_results
         bind_results(software, self)
 
@@ -277,6 +278,14 @@ class V2Bridge:
         控制面只做"注册"，不自己解释 mode 规则。
         """
         return self._authority
+
+    @property
+    def artifacts(self):
+        return getattr(self._software, "artifacts", None) if hasattr(self, "_software") else None
+
+    @property
+    def runs(self):
+        return getattr(self._software, "runs", None) if hasattr(self, "_software") else None
 
     def _seed(self, key, value, *, actor="session", reason=""):
         """启动种子：经 Gate.seed 落快照 + 记史，不走写权门（面板初值回填）。
@@ -504,17 +513,25 @@ class ElOps:
         p = self._b._engine._protocol
         snap = deepcopy(self._b.effective())
         op = current_operation()
+        runs = self._b.runs
+        run_id = (runs.begin(operation_id=op.id, capability="el.prepare")
+                  if runs is not None else "")
         monitor_id = self._b.run_monitor.begin(config=snap,actor=actor,reason=reason,
                                                operation_id=op.id, call_id=op.call_id,
-                                               source=op.source)
+                                               source=op.source, run_id=run_id)
         try:
             run = p.build_run(self._b.cache,snap,pump=pump,vdd=vdd,diag=diag)
             problems = p.check_run(run)
             self._b.run_monitor.update_run(monitor_id,run,snap)
+            if runs is not None and run_id:
+                runs.update(run_id, view_ref={"kind": "el_card", "id": monitor_id},
+                            status="running", stage="prepared")
             return dict(run=run,problems=problems,actor=actor,reason=reason,monitor_id=monitor_id,
-                        operation_id=op.id, _operation=capture_operation())
+                        run_id=run_id, operation_id=op.id, _operation=capture_operation())
         except Exception as exc:
             self._b.run_monitor.finish(monitor_id,error=exc)
+            if runs is not None and run_id:
+                runs.finish(run_id, "failed", error=str(exc))
             raise
 
     def execute(self,prepared:dict,*,actor:str='gui',reason:str='',
@@ -557,6 +574,13 @@ class ElOps:
         if rid and store.is_running(rid):
             try:
                 store.finish(rid, error=exc)
+            except Exception:
+                pass
+        runs = self._b.runs
+        run_id = prepared.get("run_id")
+        if runs is not None and run_id:
+            try:
+                runs.finish(run_id, "cancelled", error=str(exc))
             except Exception:
                 pass
 
@@ -602,19 +626,27 @@ class ElOps:
                 summary['result_ref'] = self._result_ref(
                     prepared, {'monitor_id': rid, 'artifact_id': aid})
             store.finish(rid,summary=summary,raw=res)
+            runs = self._b.runs
+            run_id = prepared.get('run_id')
+            if runs is not None and run_id:
+                refs = list((summary.get('result_ref') or {}).get('items') or [])
+                runs.finish(run_id, "succeeded" if summary.get('ok') else "failed",
+                            error="" if summary.get('ok') else str(summary.get('hint') or ""),
+                            result_refs=refs)
             return dict(summary=summary,problems=problems,artifact_id=aid,
                         monitor_id=rid,ok=bool(summary.get('ok')))
         except Exception as exc:
             store.finish(rid,summary=summary,raw=res,error=exc)
+            runs = self._b.runs
+            run_id = prepared.get('run_id')
+            if runs is not None and run_id:
+                runs.finish(run_id, "failed", error=str(exc))
             raise
 
     def _land(self, run: dict, res: dict, *, input_ref=None) -> str:
         import pickle
         import uuid
-        import hashlib
         import os
-        from dataclasses import asdict
-        from mecha.persistence import atomic_json
         self.root.mkdir(parents=True, exist_ok=True)
         aid = uuid.uuid4().hex[:12]
         # Preserve the engine result contract, including basis identities,
@@ -622,23 +654,31 @@ class ElOps:
         # the solver; a second field whitelist here only loses research data.
         arrays = dict(res)
         data = pickle.dumps((run.get("labels"), arrays), protocol=4)
-        pending = self.root / f"{aid}.pending"
-        pending.touch()
         temporary = self.root / f"{aid}.pkl.tmp"
         with temporary.open("wb") as stream:
             stream.write(data)
             stream.flush()
             os.fsync(stream.fileno())
-        temporary.replace(self.root / f"{aid}.pkl")
+        target = self.root / f"{aid}.pkl"
+        temporary.replace(target)
         op = current_operation()
         bridge = getattr(self, '_b', None)
-        atomic_json(self.root / f"{aid}.json", {
-            "id": aid, "namespace": getattr(getattr(bridge, 'results', None), 'namespace', ''),
-            "size": len(data), "sha256": hashlib.sha256(data).hexdigest(),
-            "operation": asdict(op) if op else None,
-            "input_ref": input_ref,
-        })
-        pending.unlink()
+        artifacts = getattr(bridge, 'artifacts', None)
+        if artifacts is not None:
+            artifacts.adopt(
+                target, locator=aid, kind="el_result",
+                name=str(run.get("method") or ""), input_ref=input_ref,
+                operation_id=op.id if op else "")
+        else:
+            import hashlib
+            from dataclasses import asdict
+            from mecha.persistence import atomic_json
+            atomic_json(self.root / f"{aid}.json", {
+                "id": aid, "size": len(data),
+                "sha256": hashlib.sha256(data).hexdigest(),
+                "operation": asdict(op) if op else None,
+                "input_ref": input_ref,
+            })
         return aid
 
     def load_artifact(self, aid: str):

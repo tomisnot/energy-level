@@ -602,7 +602,7 @@ def run_mcp(with_gui=False):
           % bridge.mode, flush=True)
     # ⭐ 控制端点（三层架构 §7.1.1）：人侧专用，**不导出给 AI**；与能力面共用同一份
     # Gate/Authority/History（同一本账）。⚠ 端口号不进任何日志、也不进给 AI 的文本。
-    from mecha.software_control import start_control_endpoint
+    from mecha.host.software_control import start_control_endpoint
     from mecha_v2.control import CONTROL_SERVER_NAME, CONTROL_PORT_FILE, wire_control
     control_ep, _control_port = start_control_endpoint(
         wire_control(bridge, open_surface=lambda: _open_on_qt_thread(bridge)),

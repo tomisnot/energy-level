@@ -68,6 +68,13 @@ class ExecutionTests(unittest.TestCase):
             self.bridge.ops.load_artifact = original
         card = self.engine.run_monitor._records[value["monitor_id"]]
         self.assertEqual(card["operation_id"], value["operation_id"])
+        run = self.engine.runs.public(value["monitor_id"])
+        self.assertEqual(run["status"], "succeeded")
+        self.assertEqual(run["operation_id"], value["operation_id"])
+        self.assertEqual(run["view_ref"]["id"], value["monitor_id"])
+        artifact = self.bridge.artifacts.describe(value["artifact_id"])
+        self.assertEqual(artifact["availability"], "available")
+        self.assertTrue(self.bridge.artifacts.verify(value["artifact_id"])["verified"])
         self.assertEqual(card["actor"], "ai")
         prepared = self.bridge.ops.prepare(actor="gui", reason="GUI trial")
         with ThreadPoolExecutor(max_workers=1) as pool:

@@ -1,18 +1,18 @@
 """References for raw results, retained cards and visualization projections.
 
-describe is metadata-only: it must not read a multi-megabyte pickle or the
-full visualization JSON.  Integrity hashing and payload decoding belong to
-verify and read respectively.
+Artifact integrity and metadata are delegated to mecha's ArtifactStore; this
+module only keeps EL's domain decoding and card summaries.
 """
 
-import hashlib
 import json
+import pickle
 import re
 
 from mecha.errors import MechaError
+from mecha.results import ArtifactResultProvider
 
 _ARTIFACT_ID = re.compile('[a-f0-9]{12}')
-_CARD_ID = re.compile('run-[a-f0-9]{12}')
+_CARD_ID = re.compile('run-[a-f0-9]{12,16}')
 _CARD_FIELDS = ('id', 'status', 'stage', 'method', 'want', 'n_atoms', 'actor',
                 'createdAt', 'progress', 'operation_id', 'artifact_id',
                 'has_visualization')
@@ -35,56 +35,28 @@ def _card_summary(value):
 def bind_results(software, bridge):
     engine = bridge._engine
     engine.results = software.results
-    root = bridge._artifact_root
     store = bridge.run_monitor
     store.configure(software.layout.data_dir / 'run-cards')
     monitor = getattr(software, 'monitor', None)
     if monitor is not None and hasattr(monitor, 'query_operation'):
         store.configure_operation_query(monitor.query_operation)
+    provider = ArtifactResultProvider(software.artifacts)
 
     def artifact_describe(ref):
         aid = str(ref.get('id') or '')
         if not _ARTIFACT_ID.fullmatch(aid):
             raise ValueError('invalid artifact identity')
-        path = root / f'{aid}.pkl'
-        if (root / f'{aid}.pending').exists():
-            return {'availability': 'partial', 'id': aid,
-                    'verification': 'pending'}
-        if not path.is_file():
-            return {'availability': 'missing', 'id': aid}
-        metadata = root / f'{aid}.json'
-        if not metadata.is_file():
-            return {'availability': 'available', 'id': aid, 'legacy': True,
-                    'size': path.stat().st_size, 'verification': 'unsupported'}
-        meta = _read_json(metadata)
-        if (meta.get('id') != aid
-                or meta.get('namespace') != software.results.namespace
-                or meta.get('size') != path.stat().st_size):
-            raise ValueError('raw result metadata does not match the file')
-        return {'availability': 'available', 'id': aid, 'metadata': meta,
-                'size': path.stat().st_size, 'verification': 'metadata_only'}
+        value = dict(provider.describe(ref))
+        value.setdefault('id', aid)
+        return value
 
     def artifact_verify(ref):
-        status = artifact_describe(ref)
-        if status['availability'] != 'available':
-            return dict(status, verified=False)
-        if status.get('legacy'):
-            return dict(status, verified=False, verification='unsupported')
-        aid = status['id']
-        data = (root / f'{aid}.pkl').read_bytes()
-        meta = status['metadata']
-        ok = (meta.get('sha256') == hashlib.sha256(data).hexdigest()
-              and meta.get('size') == len(data))
-        return {'availability': 'available' if ok else 'corrupt',
-                'verified': bool(ok), 'verification': 'sha256',
-                **({'error': 'raw result integrity mismatch'} if not ok else {})}
+        value = dict(provider.verify(ref))
+        value.setdefault('id', str(ref.get('id') or ''))
+        return value
 
     def artifact_read(ref):
-        status = artifact_describe(ref)
-        if status['availability'] != 'available':
-            raise MechaError(f"原始结果 {status['availability']}",
-                             kind='result_unavailable')
-        return bridge.ops.load_artifact(status['id'])
+        return pickle.loads(provider.read(ref))
 
     def card_meta(ref):
         rid = str(ref.get('id') or '')
@@ -128,3 +100,15 @@ def bind_results(software, bridge):
     software.results.register('el_card', describe=card_describe, read=card_read)
     software.results.register('el_visualization', describe=card_describe,
                               read=card_read)
+
+    class _CardView:
+        def describe(self, record):
+            rid, value = card_meta(record.get('view_ref') or {})
+            return {'card': _card_summary(value or {})}
+
+        def read(self, record):
+            rid, value = card_meta(record.get('view_ref') or {})
+            return value or {}
+
+    if getattr(software, 'runs', None) is not None:
+        software.runs.register_view('el_card', _CardView())

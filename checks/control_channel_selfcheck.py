@@ -50,7 +50,7 @@ if 'no-ledger' in FAULTS:                                      # 红证⑤：不
 
 from PyQt5.QtWidgets import QApplication, QWidget              # noqa: E402
 from app_entry import open_manual_surface_now                  # noqa: E402
-from mecha.software_control import start_control_endpoint      # noqa: E402
+from mecha.host.software_control import start_control_endpoint      # noqa: E402
 from mecha_v2.control import CONTROL_SERVER_NAME, wire_control  # noqa: E402
 
 app = QApplication.instance() or QApplication(sys.argv)

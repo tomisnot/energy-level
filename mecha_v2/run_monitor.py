@@ -364,8 +364,8 @@ class RunMonitorStore:
         return view
 
     def begin(self, run=None, config=None, *, actor="ai", reason="",
-              operation_id="", call_id="", source=""):
-        rid = "run-" + uuid.uuid4().hex[:12]
+              operation_id="", call_id="", source="", run_id=""):
+        rid = run_id or "run-" + uuid.uuid4().hex[:12]
         rec = {"id":rid,"status":"running","createdAt":time.strftime("%H:%M:%S"),
                "progress":0,"stage":"准备","elapsed":"—","actor":actor,"reason":reason,
                "created_epoch":time.time(),"run":self._view(run or {},config),"result":None,"error":None,
