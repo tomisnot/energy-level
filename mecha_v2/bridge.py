@@ -610,6 +610,22 @@ class ElOps:
                               operation_id=op.id if op else "",
                               call_id=op.call_id if op else "", source=op.source if op else "")
         store.attach_progress(rid,progress_arr)
+        runs = self._b.runs
+        run_id = prepared.get('run_id')
+        progress_stop = threading.Event()
+        progress_thread = None
+        if runs is not None and run_id:
+            def _watch_run_progress():
+                from src.core.progress import label_of, overall
+                while not progress_stop.wait(0.5):
+                    try:
+                        runs.progress(run_id, fraction=overall(progress_arr, 1),
+                                      stage=label_of(progress_arr, 1))
+                    except Exception:
+                        pass
+            progress_thread = threading.Thread(target=_watch_run_progress,
+                                               name="el-gui-progress", daemon=True)
+            progress_thread.start()
         res = summary = None
         try:
             res = p.evolve_run(run,progress_arr=progress_arr,cache=self._b.cache)
@@ -626,8 +642,6 @@ class ElOps:
                 summary['result_ref'] = self._result_ref(
                     prepared, {'monitor_id': rid, 'artifact_id': aid})
             store.finish(rid,summary=summary,raw=res)
-            runs = self._b.runs
-            run_id = prepared.get('run_id')
             if runs is not None and run_id:
                 refs = list((summary.get('result_ref') or {}).get('items') or [])
                 runs.finish(run_id, "succeeded" if summary.get('ok') else "failed",
@@ -642,6 +656,10 @@ class ElOps:
             if runs is not None and run_id:
                 runs.finish(run_id, "failed", error=str(exc))
             raise
+        finally:
+            progress_stop.set()
+            if progress_thread is not None:
+                progress_thread.join(timeout=0.6)
 
     def _land(self, run: dict, res: dict, *, input_ref=None) -> str:
         import pickle

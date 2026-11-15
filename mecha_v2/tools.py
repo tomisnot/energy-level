@@ -283,9 +283,9 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
             except FileNotFoundError as exc:
                 raise MechaError(str(exc), kind="unknown_run") from exc
             if value.get("status") in ("succeeded", "failed", "cancelled", "unknown"):
-                return {"ok": True, **value}
+                return _run_status_view(value)
             if time.monotonic() >= deadline:
-                return {"ok": True, **value}
+                return _run_status_view(value)
             time.sleep(0.1)
 
     _add("read_job",
@@ -362,6 +362,36 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
          side_effect=True)
 
     return reg
+
+
+def _run_status_view(value):
+    """Project a neutral RunRecord into the task/card status vocabulary."""
+    import time
+    out = {"ok": True, **value}
+    status = value.get("status")
+    out["state"] = {"accepted": "running", "running": "running",
+                    "succeeded": "done", "failed": "failed",
+                    "cancelled": "cancelled", "unknown": "unknown"}.get(
+                        status, status)
+    progress = value.get("progress") or {}
+    fraction = progress.get("fraction")
+    if fraction is not None:
+        out["progress_percent"] = round(100.0 * float(fraction), 2)
+    elif status in ("succeeded", "failed", "cancelled"):
+        out["progress_percent"] = 100.0
+    else:
+        out["progress_percent"] = 0.0
+    if status in ("succeeded", "failed", "cancelled", "unknown"):
+        out["eta_s"] = 0.0
+    elif fraction and 0.0 < float(fraction) < 1.0 and value.get("created_at"):
+        elapsed = max(0.0, time.time() - float(value["created_at"]))
+        out["eta_s"] = round(elapsed * (1.0 - float(fraction)) / float(fraction), 1)
+    if status in ("accepted", "running"):
+        out["note"] = "协作式取消：在下一个两站点步边界生效"
+    view_ref = value.get("view_ref") or {}
+    if isinstance(view_ref, dict) and view_ref.get("id"):
+        out["monitor_id"] = view_ref["id"]
+    return out
 
 
 def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
