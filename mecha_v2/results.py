@@ -107,6 +107,8 @@ def bind_results(software, bridge):
             rid, value = card_meta(record.get('view_ref') or {})
             value = value or {}
             out = _card_summary(value)
+            for key in ('status', 'stage', 'progress'):
+                out.pop(key, None)          # RunRegistry is the status authority
             for key in ('run', 'result', 'summary', 'createdAt', 'reason',
                         'elapsed', 'operation_id'):
                 if key in value:
