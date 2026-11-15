@@ -129,7 +129,21 @@ def bind_results(software, bridge):
             rid, value = card_meta(record.get('view_ref') or {})
             result = store.result(rid) or {}
             result['model'] = store.model(rid) or {}
+            summary = (result.get('summary') or {})
+            aid = summary.get('artifact_id')
+            result['artifact_available'] = bool(
+                isinstance(aid, str) and (bridge.ops.root / f'{aid}.pkl').is_file())
+            if isinstance(result.get('visualization'), dict):
+                result['visualization']['artifact_available'] = result['artifact_available']
             return result
+
+        def artifact(self, record):
+            rid, value = card_meta(record.get('view_ref') or {})
+            result = store.result(rid) or {}
+            aid = (result.get('summary') or {}).get('artifact_id')
+            if not isinstance(aid, str):
+                raise MechaError('没有原始结果', kind='artifact_unavailable')
+            return (bridge.ops.root / f'{aid}.pkl').read_bytes()
 
     if getattr(software, 'runs', None) is not None:
         software.runs.register_view('el_card', _CardView())
