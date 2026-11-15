@@ -244,6 +244,20 @@ class ElEngine:
             execution.record("running", "el.run", channel=Channel(op.actor or "el-engine", "ai"),
                              facts={"monitor_id": rid, "executor": "el-engine"})
         store.attach_progress(rid,progress_arr)
+        progress_stop = threading.Event()
+        progress_thread = None
+        if runs is not None and run_id:
+            def _watch_run_progress():
+                from src.core.progress import label_of, overall
+                while not progress_stop.wait(0.5):
+                    try:
+                        runs.progress(run_id, fraction=overall(progress_arr, 1),
+                                      stage=label_of(progress_arr, 1))
+                    except Exception:
+                        pass
+            progress_thread = threading.Thread(target=_watch_run_progress,
+                                               name="el-run-progress", daemon=True)
+            progress_thread.start()
         res = None
         summ = None
         try:
@@ -306,6 +320,10 @@ class ElEngine:
             if mapped is not None:
                 raise mapped from exc
             raise
+        finally:
+            progress_stop.set()
+            if progress_thread is not None:
+                progress_thread.join(timeout=0.6)
 
     @staticmethod
     def _watch_cancel(context: ExecutionContext, arr: list,
