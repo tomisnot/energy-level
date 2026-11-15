@@ -177,6 +177,7 @@ class _BridgeMonitorSource:
 
 
 def start_monitor_endpoint(bridge, host="127.0.0.1", port=0, port_file=None):
+    """Start mecha's cockpit with the shared run/operation sources."""
     """起只读监控端点（薄壳：实现 = `mecha.cockpit`）。返回 `MonitorEndpoint`。
 
     绑回环、无鉴权——读的是"谁改了什么"的操作流水，非域数据覆写面；写与切模式
@@ -189,8 +190,12 @@ def start_monitor_endpoint(bridge, host="127.0.0.1", port=0, port_file=None):
     调用方取返回值的 `.port` / `.url`，收尾调 `.stop()`。
     """
     from mecha.cockpit import MonitorEndpoint
-    endpoint = MonitorEndpoint(_BridgeMonitorSource(bridge), host=host, port=port,
-                               port_file=port_file)
+    software = getattr(bridge, '_software', None)
+    endpoint = MonitorEndpoint(
+        _BridgeMonitorSource(bridge), host=host, port=port, port_file=port_file,
+        runs=getattr(software, 'runs', None),
+        operation_query=getattr(getattr(software, 'monitor', None),
+                               'query_operation', None))
     endpoint.start()
     return endpoint
 

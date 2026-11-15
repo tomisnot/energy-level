@@ -55,7 +55,7 @@ def _probe(url: str) -> str:
 
 
 def main() -> int:
-    from mecha.launch import load_sites
+    from mecha.host.launch import load_sites
     os.environ['MECHA_SITE_ROOTS'] = str(ROOT)
     site = next(s for s in load_sites() if any(v.id == 'EL' for v in s.services))
     svc = next(v for v in site.services if v.id == 'EL')

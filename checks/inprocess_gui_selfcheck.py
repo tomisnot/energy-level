@@ -125,7 +125,7 @@ C.group('④ 写权切换立刻生效（开窗形态；切完下一拍就用新�
 PF = ROOT / '.mcp-port'
 _before = PF.read_text(encoding='utf-8').strip() if PF.exists() else ''
 os.environ['MECHA_SITE_ROOTS'] = str(ROOT)
-from mecha.launch import load_sites                            # noqa: E402
+from mecha.host.launch import load_sites                            # noqa: E402
 SVC = next(v for s in load_sites() for v in s.services if v.id == 'EL')
 
 TMP2 = pathlib.Path(tempfile.mkdtemp(prefix='el_a4_svc_'))
