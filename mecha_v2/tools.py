@@ -33,6 +33,8 @@ Phase 5 侧证：AI 拿到的就是这些工具，物理演化只有 run_sim→S
 
 from __future__ import annotations
 
+import hashlib
+import json
 from copy import deepcopy
 from mecha.execution import ExecutionBoundary
 from mecha.operations import operation
@@ -123,6 +125,11 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         return {'ok': True, 'calib_summary': out['summary'],
                 'build_receipt': out['receipt'], 'build': out['build']}
 
+    def _input_ref():
+        payload = json.dumps(gate.snapshot, sort_keys=True, default=str).encode()
+        return {"kind": "el_config", "namespace": "el", "id": "current",
+                "revision": hashlib.sha256(payload).hexdigest()[:16]}
+
     def _add(name, description, properties, required, output_required, handler,
              *, side_effect, execution="inline", overrides=None):
         spec = CommandSpec(
@@ -138,7 +145,7 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
             if name == "submit_job":
                 submit_snapshot["value"] = dict(gate.snapshot)
             out = commands.invoke(name, kwargs, context=ExecutionContext(),
-                                  gate=gate, channel=channel)
+                                  gate=gate, channel=channel, input_ref=_input_ref())
             if out.get("is_error"):
                 error = out.get("error") or {}
                 info = error.get("info") or {}
@@ -169,14 +176,15 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
             output_schema={"type": "object", "required": ["ok"]},
             side_effect=True, execution="inline", recording="minimal", input=True)
         commands.register(spec, lambda *, context, cancel_after_sec=None:
-                          _run_sim(engine, gate, context, cancel_after_sec))
+                          _run_sim(engine, gate, context, cancel_after_sec,
+                                   spec=submit_snapshot.get("value")))
 
         def make_execute(mode):
             def tool_execute(**kwargs):
-                if mode == "job":
-                    submit_snapshot["value"] = dict(gate.snapshot)
+                submit_snapshot["value"] = dict(gate.snapshot)
                 out = commands.invoke("run", kwargs, context=ExecutionContext(),
-                                      gate=gate, channel=channel, execution=mode)
+                                      gate=gate, channel=channel, execution=mode,
+                                      input_ref=_input_ref())
                 if out.get("is_error"):
                     error = out.get("error") or {}
                     info = error.get("info") or {}
