@@ -74,7 +74,7 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     job mode, result references and execution checks are mecha's.
     """
     from mecha.commands import CommandSpec
-    from mecha.projection import project
+    from mecha.projection import ProjectionOverrides, project
     from mecha.surface import ExecutionContext
 
     execution = getattr(engine, "execution", None) or ExecutionBoundary(gate)
@@ -156,6 +156,48 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
             return fn(**kwargs)
         return handler
 
+    def _add_run():
+        spec = CommandSpec(
+            name="run",
+            description=(
+                "按当前配置真正跑一次演化，返回终态布居摘要（top 态 + 平均布居）。"
+                "同步用 run_sim；长任务用 submit_job 提交，立即返回 run_id。"),
+            parameters={"type": "object", "properties": {
+                "cancel_after_sec": {"type": "number",
+                                     "description": "可选：超过此秒数自动请求取消"}},
+                        "required": []},
+            output_schema={"type": "object", "required": ["ok"]},
+            side_effect=True, execution="inline", recording="minimal", input=True)
+        commands.register(spec, lambda *, context, cancel_after_sec=None:
+                          _run_sim(engine, gate, context, cancel_after_sec))
+
+        def make_execute(mode):
+            def tool_execute(**kwargs):
+                if mode == "job":
+                    submit_snapshot["value"] = dict(gate.snapshot)
+                out = commands.invoke("run", kwargs, context=ExecutionContext(),
+                                      gate=gate, channel=channel, execution=mode)
+                if out.get("is_error"):
+                    error = out.get("error") or {}
+                    info = error.get("info") or {}
+                    raise MechaError(error.get("message", "run failed"),
+                                     kind=info.get("kind", "tool_error"))
+                value = dict(out.get("value") or {})
+                if out.get("operation_id"):
+                    value.setdefault("operation_id", out["operation_id"])
+                return value
+            return tool_execute
+
+        for name, mode, desc in (
+                ("run_sim", "inline",
+                 "按当前配置真正跑一次演化，返回终态布居摘要。"),
+                ("submit_job", "job",
+                 "把当前配置提交为后台演化，立即返回 accepted + run_id；用 read_job 查。")):
+            reg.register(project(
+                spec, execute=make_execute(mode),
+                overrides=ProjectionOverrides(
+                    rename={spec.name: name}, description=desc)))
+
     _add("build_calib",
          "把外部模型**转换成 calib**：写出 manybody.calib，并把这次真正用掉的入参写进 "
          "manybody.build（同一份数据，不存副本）。两种来源："
@@ -212,30 +254,15 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
          {}, [], ["ok", "basis_enough"], _call(lambda: {"ok": True, **engine.preview(gate.snapshot)}),
          side_effect=False)
 
-    _add("run_sim",
-         "按当前配置真正跑一次演化，返回终态布居摘要（top 态 + 平均布居）。"
-         "data_schema 声明了 summary 策略的量（如 Pauli 串）会给前若干条终值；"
-         "跑前建议先 estimate_run 看耗时、preview_run 看基组/分段/Pauli。",
-         {"cancel_after_sec": {"type": "number",
-                               "description": "可选：超过此秒数自动请求取消"}},
-         [], ["ok", "method"],
-         lambda *, context, cancel_after_sec=None:
-         _run_sim(engine, gate, context, cancel_after_sec),
-         side_effect=True)
-
     _add("query_levels",
          "列出当前基组解析出的量子态（label + 身份键 + 能量 MHz）。"
          "设初态 dynamic.psi_single 的身份键就从这里取，别猜索引。",
-         {}, [], ["ok", "n_states", "states"], _call(lambda: {"ok": True, **engine.list_levels(gate.snapshot)}),
+         {}, [], ["ok", "n_states", "states"],
+         _call(lambda: {"ok": True, **engine.list_levels(gate.snapshot)}),
          side_effect=False)
 
-    def _submit(*, context):
-        return _run_sim(engine, gate, context, spec=submit_snapshot.get("value"))
+    _add_run()
 
-    _add("submit_job",
-         "把当前配置提交为后台演化任务，立即返回 accep ted + run_id。"
-         "长任务用它代替 run_sim；用 read_job 查 run_id 的状态。",
-         {}, [], ["ok", "run_id"], _submit, side_effect=True, execution="job")
 
     def _read(*, context, job_id=None, wait_s=None):
         if not job_id:
