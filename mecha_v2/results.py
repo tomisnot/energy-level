@@ -105,11 +105,19 @@ def bind_results(software, bridge):
     class _CardView:
         def describe(self, record):
             rid, value = card_meta(record.get('view_ref') or {})
-            return {'card': _card_summary(value or {})}
+            value = value or {}
+            out = _card_summary(value)
+            for key in ('run', 'result', 'summary', 'createdAt', 'reason',
+                        'elapsed', 'operation_id'):
+                if key in value:
+                    out[key] = value[key]
+            return out
 
         def read(self, record):
             rid, value = card_meta(record.get('view_ref') or {})
-            return value or {}
+            result = store.result(rid) or {}
+            result['model'] = store.model(rid) or {}
+            return result
 
     if getattr(software, 'runs', None) is not None:
         software.runs.register_view('el_card', _CardView())

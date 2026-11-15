@@ -134,7 +134,6 @@ def gc_run(root, **kw):
 
 #: 监控端口的发现文件（裸端口文本；与 `.mcp-port` 同在项目根）。
 MONITOR_PORT_FILE = ".monitor-port"
-RUN_MONITOR_PORT_FILE = ".run-monitor-port"
 
 def _el_schema_rows(bridge):
     """EL 的配置 schema 行（`/config` 建树的输入）：键全名 + family/unit/type/desc。
@@ -176,7 +175,8 @@ class _BridgeMonitorSource:
         return {}
 
 
-def start_monitor_endpoint(bridge, host="127.0.0.1", port=0, port_file=None):
+def start_monitor_endpoint(bridge, host="127.0.0.1", port=0, port_file=None,
+                           static_root=None):
     """Start mecha's cockpit with the shared run/operation sources."""
     """起只读监控端点（薄壳：实现 = `mecha.cockpit`）。返回 `MonitorEndpoint`。
 
@@ -195,7 +195,8 @@ def start_monitor_endpoint(bridge, host="127.0.0.1", port=0, port_file=None):
         _BridgeMonitorSource(bridge), host=host, port=port, port_file=port_file,
         runs=getattr(software, 'runs', None),
         operation_query=getattr(getattr(software, 'monitor', None),
-                               'query_operation', None))
+                               'query_operation', None),
+        static_root=static_root)
     endpoint.start()
     return endpoint
 
@@ -272,30 +273,16 @@ def make_v2_bridge(el_root, *, data_root=None, data_dir_name=".mecha-v2",
         # 监控端点：框架实现（mecha.cockpit）；**动态端口**（port=0）+ 端口文件
         # 发现。端点对象留给调用方取 .port / 收尾 .stop()。
         mpf = monitor_port_file or str(Path(el_root) / MONITOR_PORT_FILE)
-        endpoint = start_monitor_endpoint(bridge, port_file=mpf)
+        endpoint = start_monitor_endpoint(
+            bridge, port_file=mpf,
+            static_root=Path(el_root) / 'web' / 'run_monitor')
         bridge._monitor_endpoint = endpoint
         bridge._monitor_port = endpoint.port
-        # 项目自己的运行卡片只读面：同一份 bridge/run_monitor store，推送
-        # RunSpec、阶段进度和 result_summary；浏览器不接触 Gate 写口。
-        # ⭐ 卡片**落盘**（`<data>/.mecha-v2/run-cards/`）：启动时只读最新 30 张的
-        # 元数据，所以"什么时候启动都显示磁盘上最新的 N 条"；载荷按需读、带 LRU。
-        from mecha_v2.run_monitor import RunMonitorServer
+        # EL 领域卡片视图仍缓存在 run-cards；状态/进度由 RunRegistry 提供。
         try:
             bridge.run_monitor.configure(Path(el_root) / ".mecha-v2" / "run-cards")
         except OSError as exc:
             print(f"[v2_bind] 运行卡片目录不可用（仅内存视图）：{exc}", flush=True)
-        rpf = str(Path(el_root) / RUN_MONITOR_PORT_FILE)
-        try:
-            run_web = RunMonitorServer(
-                bridge.run_monitor, Path(el_root) / "web" / "run_monitor",
-                bridge.effective, port_file=rpf,artifact_root=bridge.ops.root).start()
-            bridge._run_monitor_server = run_web
-            bridge._run_monitor_port = run_web.port
-        except OSError as exc:
-            # 浏览器观察面不能阻断 MCP/计算服务；端口可用时自动接入。
-            run_web = None
-            print(f"[v2_bind] 运行卡片服务启动失败（计算服务仍可用）：{exc}", flush=True)
         print(f"[v2_bind] MCP 服务器 :{port}/mcp（工具经同一道 Gate）；"
-              f"只读监控 :{endpoint.port}（发现文件 {Path(mpf).name}；dsh 面板轮询）；"
-              f"运行卡片 :{run_web.port if run_web else '未启用'}（发现文件 {Path(rpf).name}）")
+              f"只读观察 :{endpoint.port}（发现文件 {Path(mpf).name}；含运行页面）")
     return bridge

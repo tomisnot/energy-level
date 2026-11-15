@@ -3,13 +3,10 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import threading
 import time
 import uuid
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlparse, unquote, parse_qs
 from .visualization import (project_result, project_drives, model_view,
                            project_input_view)
 
@@ -523,99 +520,4 @@ class RunMonitorStore:
             return {"ok": True, "runs": list(reversed(out)), "config": {}}
 
 
-class RunMonitorServer:
-    def __init__(self, store, root, config_reader, host="127.0.0.1", port=0, port_file=None,
-                 artifact_root=None):
-        self.store, self.root, self.config_reader = store, Path(root), config_reader
-        self.host, self.port, self.port_file = host, int(port), Path(port_file) if port_file else None
-        self.httpd = None
-        self._thread = None
-        self.artifact_root=Path(artifact_root).resolve() if artifact_root is not None else None
 
-    def _artifact(self,rid):
-        result=self.store.result(rid)
-        aid=((result or {}).get('summary') or {}).get('artifact_id')
-        if not self.artifact_root or not isinstance(aid,str) or not re.fullmatch('[a-f0-9]{12}',aid):
-            return None
-        path=(self.artifact_root/(aid+'.pkl')).resolve()
-        return path if path.is_relative_to(self.artifact_root) and path.is_file() else None
-
-    def start(self):
-        if self.httpd is not None:
-            return self
-        store, root, config_reader = self.store, self.root.resolve(), self.config_reader
-        endpoint=self
-        class Handler(BaseHTTPRequestHandler):
-            def log_message(self, *_args):
-                return
-            def _send(self, code, payload, content_type="application/json; charset=utf-8"):
-                data = payload if isinstance(payload, bytes) else (json.dumps(_jsonable(payload), ensure_ascii=False, allow_nan=False).encode() if not isinstance(payload, str) else payload.encode())
-                self.send_response(code); self.send_header("Content-Type", content_type); self.send_header("Cache-Control", "no-store"); self.send_header("Content-Length", str(len(data))); self.end_headers(); self.wfile.write(data)
-            def do_GET(self):
-                path = unquote(urlparse(self.path).path)
-                if path == "/api/operations" or path.startswith('/api/operations/'):
-                    oid = path[len('/api/operations/'):] if path.startswith('/api/operations/') else ''
-                    if not oid:
-                        self._send(400, {'ok': False, 'error': 'operation_id_required'}); return
-                    query = parse_qs(urlparse(self.path).query)
-                    try:
-                        after = int(query.get('after_seq', ['0'])[0])
-                        limit = int(query.get('limit', ['100'])[0])
-                        payload = store.query_operation(oid, after_seq=after, limit=limit)
-                    except (TypeError, ValueError) as exc:
-                        self._send(400, {'ok': False, 'error': str(exc)}); return
-                    except Exception as exc:
-                        self._send(503, {'ok': False, 'error': str(exc)}); return
-                    self._send(200, {'ok': True, **payload}); return
-                if path == "/api/runs": self._send(200, store.snapshot()); return
-                if path.startswith('/api/runs/') and path.endswith('/model'):
-                    rid=path[len('/api/runs/'):-len('/model')]
-                    payload=store.model(rid)
-                    self._send(200 if payload else 404,
-                               payload or {'ok':False,'error':'not_found'}); return
-                if path.startswith('/api/runs/') and path.endswith('/result'):
-                    rid=path[len('/api/runs/'):-len('/result')]
-                    result=store.result(rid)
-                    if result and result.get('visualization'):
-                        result=dict(result,visualization=dict(result['visualization'],
-                                    artifact_available=endpoint._artifact(rid) is not None))
-                    self._send(200 if result else 404,result or {'ok':False,'error':'not_found'}); return
-                if path.startswith('/api/runs/') and path.endswith('/artifact'):
-                    rid=path[len('/api/runs/'):-len('/artifact')]
-                    artifact=endpoint._artifact(rid)
-                    if artifact is None:
-                        self._send(404,{'ok':False,'error':'not_found'}); return
-                    self.send_response(200)
-                    self.send_header('Content-Type','application/octet-stream')
-                    self.send_header('Content-Disposition','attachment; filename="EL-'+rid+'.pkl"')
-                    self.send_header('Content-Length',str(artifact.stat().st_size))
-                    self.end_headers()
-                    with artifact.open('rb') as stream:
-                        while chunk:=stream.read(65536):
-                            self.wfile.write(chunk)
-                    return
-                if path == "/api/config": self._send(200, {"ok": True, "config": _jsonable(config_reader())}); return
-                target = (root / ("index.html" if path == "/" else path.lstrip("/"))).resolve()
-                if not target.is_relative_to(root):
-                    self._send(404, {"ok": False, "error": "not_found"}); return
-                if target.is_file(): self._send(200, target.read_bytes(), "text/html; charset=utf-8" if target.suffix == ".html" else "text/css; charset=utf-8" if target.suffix == ".css" else "application/javascript; charset=utf-8"); return
-                self._send(404, {"ok": False, "error": "not_found"})
-        self.httpd = ThreadingHTTPServer((self.host, self.port), Handler)
-        self.port = self.httpd.server_address[1]
-        if self.port_file: self.port_file.write_text(str(self.port), encoding="utf-8")
-        self._thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
-        self._thread.start()
-        return self
-
-    def stop(self):
-        if self.httpd:
-            self.httpd.shutdown(); self.httpd.server_close()
-            self.httpd = None
-        if self._thread:
-            self._thread.join(timeout=2.)
-            self._thread = None
-        if self.port_file and self.port_file.exists():
-            try:
-                if self.port_file.read_text(encoding='utf-8').strip() == str(self.port):
-                    self.port_file.unlink()
-            except OSError: pass
