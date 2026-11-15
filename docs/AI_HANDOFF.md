@@ -12,11 +12,11 @@
 |---|---|
 | 软件是什么 | EL = 里德堡原子（Rb-87）多体仿真软件；通过 mecha 暴露 15 个领域工具 + 1 个只读元工具；页面是只读投影 |
 | 唯一入口 | 由 mecha launcher 启动的 `pythonw app_entry.py --mcp`；**绝不要自己再起一个 server** |
-| 端口 | 读仓库根下 `.mcp-port` / `.monitor-port` / `.run-monitor-port` / `.control-port`，**每次重启都会变** |
+| 端口 | 读仓库根下 `.mcp-port` / `.monitor-port` / `.control-port`，**每次重启都会变**；运行页面就在 `.monitor-port` |
 | 配置 | `el_query_params`（权威清单）→ `el_set_config`；持久化在 `.mecha-v2/journal.jsonl`，重启后保留 |
-| 卡片 | `.mecha-v2/run-cards/<run_id>.{meta,viz}.json`；最多 30 张、磁盘上限 1 GiB、最旧先删 |
+| 卡片 | 运行事实在 mecha `.mecha-v2/runs/`；EL 领域视图缓存 `.mecha-v2/run-cards/<run_id>.{meta,viz}.json`；页面由 mecha cockpit 提供 |
 | 模型 | `manybody.calib`（atoms + pairs 的 V/J/A）是**唯一输入**；文件/ARC 由 `build_calib` 先转成它 |
-| 长任务 | `el_submit_job` → DSH 后台 job → 终态通知（不要用 `run_sim` 跑分钟级作业） |
+| 长任务 | `el_submit_job` → 返回 `run_id` → DSH 后台 job → 终态通知；用 `el_read_job(run_id)` 查询（不要用 `run_sim` 跑分钟级作业） |
 | 判据 | `python run_checks.py`（主干 smoke，<1 min）；`--cascade` 失败再展开 core |
 | 多体开发/取舍 | [多体开发纲领](多体开发纲领.md)（长期）；施工排期见 [施工规划](施工规划-多体观测量与共享内核.md) |
 
@@ -26,9 +26,9 @@
 
 ### 1.1 单端点铁律
 
-- EL 只有**一个** HTTP/MCP 端点，由 mecha launcher 拉起。页面的 `run-monitor` 端口只是这个进程里的一个只读视图。
+- EL 只有**一个** HTTP/MCP 端点，由 mecha launcher 拉起。运行页面和 `/api/runs` 由 mecha cockpit 在 `.monitor-port` 上提供，EL 不再启动第二个 HTTP 服务。
 - 不要在别处再起 `app_entry.py`：Windows 的 `SO_REUSEADDR` 会让第二个进程"绑定成功"而实际抢同一个端口，症状是请求随机 404/连接被重置，极难排查。
-- 页面**只读**：它从 `.mecha-v2/run-cards/` 读，不写任何运行记录。任何"页面能不能改结果"的想法都是误解。
+- 页面**只读**：运行状态从 mecha RunRegistry 读，领域视图通过 EL RunViewProvider 读，不写任何运行记录。任何"页面能不能改结果"的想法都是误解。
 
 ### 1.2 启动 / 重启
 
@@ -42,10 +42,10 @@
   Where-Object { $_.id -eq 'EL' } | Select-Object state,port,ready
 
 # 2) 端口文件（重启后端口会变，永远读文件）
-Get-Content .mcp-port,.run-monitor-port
+Get-Content .mcp-port,.monitor-port
 
 # 3) 页面活着
-curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<run-monitor-port>/"   # 期望 200
+curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<monitor-port>/"   # 期望 200
 ```
 
 轮询时给 5–10 秒；`starting` 是正常中间态。若 `state=failed` 或 `last_error` 非空，去读 `D:\code-nosync\mecha\_mecha_runtime\logs\EL.log`。
@@ -58,7 +58,7 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<run-monitor-port>/"   # 
 
 ## 2. 配置与状态
 
-- 工具面（16 个）：`set_config` / `read_config` / `reset_config` / `query_params` / `estimate_run` / `preview_run` / `run_sim` / `query_levels` / `submit_job` / `read_job` / `cancel_job` / `set_drive` / `read_waves` / `run_actions` / `read_write_authority` / **`build_calib`**（文件/ARC → calib）。
+- 工具面（15 个领域工具 + 1 个只读元工具）：`set_config` / `read_config` / `reset_config` / `query_params` / `estimate_run` / `preview_run` / `run_sim` / `query_levels` / `submit_job` / `read_job` / `cancel_job` / `set_drive` / `read_waves` / `run_actions` / **`build_calib`** / `read_write_authority`。`run_sim` 与 `submit_job` 是同一个 `run` CommandSpec 的 inline/job 投影。
 - **`el_query_params` 是唯一权威**：类型、枚举、单位、值域都在里面。写配置前先查，别猜。
 - `el_set_config` 的回执会带 `resolved` 与 `readback`；**大值（如 calib）会把 `before` 全量回显**，注意输出体积。
 - `el_reset_config` 清空所有已设置键（含波形），用于"开始一轮新实验前收拾台面"。
@@ -180,8 +180,8 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<run-monitor-port>/"   # 
 ## 7. 结果与卡片
 
 - 结果对象是 `data_schema.quantities/axes` 描述的数组集合：`n_atom`（逐原子占据）、`corr`（连通占据关联）、`evals`、`spectral`（源态谱）、`E/C/F`（热力学）等；标量进卡片 metrics。
-- 摘要（`run_sim` / `read_job` 返回）只给标量 + 少量数组；**完整数据在 artifact**：`/api/runs/<monitor_id>/artifact`。
-- 卡片 = `.mecha-v2/run-cards/<id>.meta.json`（元数据，失败卡也带 `error` 文本）+ `.viz.json`（可视化投影）。页面 `/api/runs` 只列最近 30 张。
+- 摘要（`run_sim` / `read_job` 返回）只给标量 + 少量数组；**完整数据在 artifact**：`/api/runs/<run_id>/artifact`。
+- 卡片状态来自 mecha `RunRegistry`；EL 领域视图缓存为 `.mecha-v2/run-cards/<run_id>.meta.json` + `.viz.json`。页面 `/api/runs` 由 mecha cockpit 从 RunRegistry 列出并合并 RunViewProvider。
 - 卡片输入区有一个 **模型来源** 行：`显式 calib（不碰 ARC）` / `calib 文件引用` / `ARC 标定（真实原子）`。三者**最终都汇成同一种 calib** 进 RunSpec——ARC 只是 calib 的生产者，不是并列的执行路径。
 - 非 ARC 运行不显示「磁场 B」与「具体能级」两栏（那是 ARC 路的概念）；初态显示人话（如 `置换扇区 sign=-1（投影权重 0.5）→ MPS`），相互作用显示 `I2（交换 J）` 这类译名。
 - 卡片输入区几何取**本次运行的 calib**；节点数值在 24–48 站点且半径 ≥7px 时显示；色标默认按数据实际范围，可切回语义范围（占据 0–1 / 自旋 ±1）。
@@ -191,7 +191,7 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<run-monitor-port>/"   # 
 
 ## 8. 长任务
 
-- 分钟级以上的作业一律 `el_submit_job`（立刻返回 `job_id`），DSH 会把它桥成后台 job 并在终态通知里带结果。
+- 分钟级以上的作业一律 `el_submit_job`（立刻返回 `run_id`），DSH 会把它桥成后台 job 并在终态通知里带结果；`el_read_job(run_id)` 查询。
 - 分段/验步长：`manybody.checkpoint_out` 落原生 MPS（tenpy / tdvp-dense），下一段用
   `manybody.psi0_checkpoint` 接续；文件在 `<cwd>/.mecha-v2/checkpoints/`，order/charge 必须与本次一致。
 - EL 内部作业**串行**；`el_cancel_job` 在下一个步边界生效，已结束的取消无副作用。
@@ -276,9 +276,10 @@ python checks/manybody_source_spectrum_selfcheck.py   # 单个跑
 ### E. 查卡片 / 取完整结果
 
 ```
-GET http://127.0.0.1:<run-monitor-port>/api/runs
-GET http://127.0.0.1:<run-monitor-port>/api/runs/<id>/result
-GET http://127.0.0.1:<run-monitor-port>/api/runs/<id>/artifact
+GET http://127.0.0.1:<monitor-port>/api/runs
+GET http://127.0.0.1:<monitor-port>/api/runs/<run_id>/result
+GET http://127.0.0.1:<monitor-port>/api/runs/<run_id>/artifact
+GET http://127.0.0.1:<monitor-port>/api/operations/<operation_id>
 ```
 
 ---
@@ -297,9 +298,9 @@ GET http://127.0.0.1:<run-monitor-port>/api/runs/<id>/artifact
 | `src/core/manybody/mps_symmetry.py` | 站点置换与 ± 扇区投影 |
 | `src/core/manybody/schema_mb.py` | `manybody.*` 配置键的权威描述与校验 |
 | `src/core/manybody/results.py` | 结果数据契约（`data_schema`） |
-| `mecha_v2/run_monitor.py` | 卡片存储（落盘、上限、只读快照） |
+| `mecha_v2/run_monitor.py` | EL 领域视图缓存（meta/viz）；运行状态不在这里 |
 | `mecha_v2/visualization.py` | 结果 → 卡片投影（dataset 轴/单位/标签） |
-| `web/run_monitor/` | 页面（`visualization.js` 管画布、色标、节点标注） |
+| `web/run_monitor/` | 页面（`visualization.js` 管画布、色标、节点标注）；由 mecha cockpit 静态托管 |
 | `checks/` | 全部判据；`run_checks.py` 是入口 |
 
 ---

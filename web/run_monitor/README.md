@@ -1,6 +1,6 @@
 # EL 运行观察
 
-AI 模式 `python app_entry.py --mcp` 自动启动本机只读页面。端口在 `.run-monitor-port`，
+AI 模式 `python app_entry.py --mcp` 自动打开本机只读页面。页面和 API 由 mecha cockpit 提供，端口在 `.monitor-port`；
 `EL_OPEN_RUN_MONITOR=0` 关闭自动打开。没有创建、重跑、删除运行等写入口。
 最新卡片在前，滚轮、方向键和历史栏翻页。能级可按组展开/折叠，波形来自真实输入。
 多体含时演化的「初态」「分段驱动」不再在参数行里重复：前者由原子几何的
@@ -17,12 +17,12 @@ AI 模式 `python app_entry.py --mcp` 自动启动本机只读页面。端口在
 
 ## 一次调用对应一张卡片
 
-- `ElEngine.run` 在 build 前登记卡片，再更新实际 RunSpec；构建失败也留下原因。
-- GUI `ElOps.prepare/execute` 复用同一记录；重复 execute 创建新记录。
-- store 默认保留最近 32 条，正在运行的卡片不因数量上限被删除。
-- `/api/runs` 只轮询输入和摘要；选中完成卡片后才请求 `/api/runs/<id>/result`。
-- 原始引擎结果完整保存在 pickle artifact，`/api/runs/<id>/artifact` 只提供该记录
+- 同步 `run_sim`、后台 `submit_job`、GUI `ElOps.prepare/execute` 共用 mecha `RunRegistry` 的 `run_id`；构建失败也留下原因。
+- `RunRegistry` 是 status/progress 的唯一来源；`RunMonitorStore` 只缓存 EL 输入视图、摘要和可视化。
+- `/api/runs` 由 mecha cockpit 返回运行行并合并 `RunViewProvider.describe`；选中完成卡片后才请求 `/api/runs/<run_id>/result`。
+- 原始引擎结果完整保存在 pickle artifact，`/api/runs/<run_id>/artifact` 只提供该记录
   已登记的存档，不开放任意路径。绘图 JSON 下载是有界预览，两者用途不同。
+- 页面静态文件仍来自本目录，由 cockpit 的 `static_root` 托管。
 - 页面没有演示结果回退。离线明确显示连接状态；原有真实卡片可继续查看。
 
 ## 按数据语义映射，不按求解器分支
@@ -96,5 +96,5 @@ node --test checks/run_monitor_plot_selfcheck.mjs
 
 预览运行真实六原子计算，输出独立的本机地址。没有前端构建步骤或外部 CDN 依赖。
 Python 回归覆盖真实 AI 调用至卡片、构建失败、完整存档、复值/缺失值、受限基身份、
-热态/DOS、误差数据和降采样；HTTP 检查覆盖轻量轮询、按需结果、只读接口和文件边界。
+热态/DOS、误差数据和降采样；mecha cockpit 检查覆盖 `/api/runs`、`/result`、`/model`、`/artifact`、`/api/operations`、只读接口和静态文件边界。
 Node 检查覆盖统一播放时长、非均匀时间轴、64 位基身份与等比例几何。

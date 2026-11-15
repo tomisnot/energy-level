@@ -18,7 +18,7 @@ whenToUse: 需要操作 Energy Level（改参数、加能级组、建驱动、�
         └─ 多体：manybody.*（含 time / gs / thermal / dos / spectrum）
         │
         ▼  estimate_run / preview_run（可选，不跑）
-        run_sim（同步，回摘要）／ submit_job（异步，回 job_id）
+        run_sim（同步，回摘要）／ submit_job（异步，回 run_id）
         │
         ▼
 摘要（top 态、布居、E0/gap…） + artifact（完整数组，pickle）+ 运行卡片
@@ -53,9 +53,9 @@ whenToUse: 需要操作 Energy Level（改参数、加能级组、建驱动、�
 | `estimate_run` | 干跑成本 | — | `est_sec` 及规模字段 |
 | `preview_run` | 干跑预览 | — | `basis_enough`, 驱动/模型摘要；多体含 `n_segments,segment_t0,max_Omega_mhz,max_delta_mhz,pauli_count` |
 | `run_sim` | 同步跑一次 | `cancel_after_sec?` | `ok,method,n_t,n_states,top_states_avg_pop,final_top_pop,summary,pauli_strings?,pauli_strings_total?,monitor_id,artifact_id?,warnings?` |
-| `submit_job` | 后台任务 | — | `job_id,state` |
-| `read_job` | 查任务/长轮询 | `job_id?`、`wait_s?`（省略=立即返回） | `state`、`progress_percent`、`eta_s`；done 带 `result`，failed 带 `error` |
-| `cancel_job` | 请求取消 | `job_id` | `state`（协作式，终态以 `read_job` 为准） |
+| `submit_job` | 后台任务 | `cancel_after_sec?` | `ok,accepted,run_id,state` |
+| `read_job` | 查运行/长轮询 | `run_id?`、`wait_s?`（省略=立即返回） | `state`、`progress_percent`、`eta_s`；done 带 `result`，failed 带 `error` |
+| `cancel_job` | 请求取消 | `run_id` | `state`（协作式，终态以 `read_job` 为准） |
 | `run_actions` | 多步编排 | `actions,spec?,spec_patch?,pick?` | `steps[{index,op,ok,detail,output}],stopped_at` |
 | `read_write_authority` | 只读自省 | — | 当前 mode/谁能写 |
 
@@ -277,8 +277,8 @@ run_actions({
 
 ```jsonc
 submit_job()                    // 固定提交时快照
-read_job(job_id, wait_s=300)    // 长轮询：阻塞到终态或超时；done 带 result + eta_s
-cancel_job(job_id)              // 协作式；以 read_job 终态为准
+read_job(run_id, wait_s=300)    // 长轮询：阻塞到终态或超时；done 带 result + eta_s
+cancel_job(run_id)              // 协作式；以 read_job 终态为准
 ```
 
 - `run_sim` 只回摘要，不搬大数组；摘要由 `data_schema.summary` 策略派生（标量/前几条终值），完整 `pops/t/observables` 在 artifact。
@@ -293,8 +293,8 @@ cancel_job(job_id)              // 协作式；以 read_job 终态为准
   文件在 `<cwd>/.mecha-v2/checkpoints/`（`EL_CHECKPOINT_DIR` 可改根），**已存在拒绝覆盖**，
   order/charge 与本次不符会报错（不重排）。"验收敛"= 同一段用两个步长各跑一遍、比较两个 checkpoint。
 - `run_sim` 回执 `artifact_id`/`monitor_id`；artifact 在
-  `http://127.0.0.1:<.run-monitor-port>/api/runs/<id>/artifact`（pickle 的 `(meta,res)`）。
-- 运行卡片是只读投影，不能创建/重跑/删除运行；页面端口是 `.run-monitor-port`，不是 `.monitor-port`。
+  `http://127.0.0.1:<.monitor-port>/api/runs/<run_id>/artifact`（pickle 的 `(meta,res)`）。
+- 运行卡片是只读投影，不能创建/重跑/删除运行；页面和 API 在 `.monitor-port`，由 mecha cockpit 承载，EL 不再单独启动 `.run-monitor-port`。
 - 取消是协作式的：引擎在每个**两站点步**检查（N=42/χ=256 约秒级），取消时尽力落一次
   checkpoint；`read_job` 回 `cancel_requested`，终态与部分结果以回执为准，不要假设立即停。
 
