@@ -272,7 +272,8 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     _add_run()
 
 
-    def _read(*, context, job_id=None, wait_s=None):
+    def _read(*, context, job_id=None, run_id=None, wait_s=None):
+        job_id = run_id or job_id
         if not job_id:
             return {"ok": True, "runs": commands.runs.list(limit=50)}
         import time
@@ -291,17 +292,22 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     _add("read_job",
          "查后台运行状态：给 run_id 查单个；不给则列最近运行。"
          "wait_s>0 时等待终态或超时。",
-         {"job_id": {"type": "string", "description": "submit_job 返回的 run_id；省略则列最近运行"},
+         {"job_id": {"type": "string", "description": "兼容旧名；等同 run_id"},
+          "run_id": {"type": "string", "description": "submit_job 返回的 run_id；省略则列最近运行"},
           "wait_s": {"type": "integer", "description": "最多阻塞秒数"}},
          [], ["ok"], _read, side_effect=False)
 
-    def _cancel(*, context, job_id):
-        return {"ok": True, **commands.cancel_run(job_id)}
+    def _cancel(*, context, job_id=None, run_id=None):
+        rid = run_id or job_id
+        if not rid:
+            raise MechaError("缺少 run_id", kind="missing_run_id")
+        return {"ok": True, **commands.cancel_run(rid)}
 
     _add("cancel_job",
          "请求取消后台运行（下一个计算步边界生效；已结束的取消不报错）。",
-         {"job_id": {"type": "string", "description": "submit_job 返回的 run_id"}},
-         ["job_id"], ["ok", "run_id"], _cancel, side_effect=True)
+         {"job_id": {"type": "string", "description": "兼容旧名；等同 run_id"},
+          "run_id": {"type": "string", "description": "submit_job 返回的 run_id"}},
+         [], ["ok", "run_id"], _cancel, side_effect=True)
 
     _add("set_drive",
          "给一对量子态之间加一个驱动场。src/tgt 用 query_levels 的身份键。"

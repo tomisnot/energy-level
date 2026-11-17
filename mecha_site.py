@@ -116,7 +116,7 @@ SITE = Site(
             ),
             #: ⭐ 长任务交给 DSH 的 job 桥：提交后不占住一次工具调用，由桥按
             #: read_job 的 `state` 轮询到终态。字段与真实签名对齐（别猜）：
-            #:   * `submit_tool="submit_job"` → 回执里的 `job_id`；
+            #:   * `submit_tool="submit_job"` → 回执里的 `run_id`；
             #:   * `state_field="state"` → `read_job` 返回的 `state`（pending/running/
             #:     done/failed/cancelled）；终态用默认集合；
             #:   * `wait_field=None` ⇒ **必须**：带 `wait="terminal"` 会让服务端单次
@@ -124,7 +124,8 @@ SITE = Site(
             #:     实测结论）；置 None 后由桥**短轮询**凑出"等到终态"。
             long_tasks=(
                 TaskSpec(submit_tool="submit_job", status_tool="read_job",
-                         cancel_tool="cancel_job", wait_field=None),
+                         cancel_tool="cancel_job", task_id_field="run_id",
+                         wait_field=None),
             ),
             env=_ENV,
         ),

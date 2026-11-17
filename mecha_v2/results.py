@@ -7,6 +7,7 @@ module only keeps EL's domain decoding and card summaries.
 import json
 import pickle
 import re
+import time
 
 from mecha.errors import MechaError
 from mecha.results import ArtifactResultProvider
@@ -122,9 +123,16 @@ def bind_results(software, bridge):
             else:
                 out.pop('progress', None)
             for key in ('run', 'result', 'summary', 'createdAt', 'reason',
-                        'elapsed', 'operation_id'):
+                        'operation_id'):
                 if key in value:
                     out[key] = value[key]
+            created = record.get('created_at')
+            if created:
+                finished = record.get('finished_at')
+                end = float(finished) if finished else time.time()
+                out['elapsed'] = f"{max(0.0, end - float(created)):.1f}s"
+            elif 'elapsed' in value:
+                out['elapsed'] = value['elapsed']
             return out
 
         def read(self, record):
