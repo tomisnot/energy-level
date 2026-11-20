@@ -22,7 +22,6 @@ from PyQt5.QtWidgets import QApplication                  # noqa: E402
 from checks.checklib import Checker                        # noqa: E402
 from src.core import waveforms as WF                       # noqa: E402
 from src.core.atomic_levels import state_key               # noqa: E402
-from src.v2_bind import load_artifact                  # noqa: E402
 from src.ui.evolve_worker import RunWorker                 # noqa: E402
 
 app = QApplication.instance() or QApplication(sys.argv)
@@ -75,7 +74,7 @@ wk.done.connect(lambda res, err: _got.append((res, err)))
 wk.run()                                     # 同步跑（线程安全已由 ops_threadsplit 守）
 res, err = (_got[0] if _got else (None, 'no signal'))
 aid = (res or {}).get('artifact_id')
-loaded = load_artifact(ops.root, aid) if aid else None
+loaded = ops.load_artifact(aid) if aid else None
 arrays = loaded[1] if loaded else {}
 C.group('B prepare(主)→RunWorker execute(工作)→artifact 取数组（人机同产物）', [
     ('prepare 建成 run（含 states）', 'run' in prepared

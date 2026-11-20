@@ -2,7 +2,7 @@ import {ResultView} from './visualization.js'
 import {escape,fmt,finite,canvasContext,projection,bestPlane,drawLines,palette,quantileCut} from './plot.js'
 const $=s=>document.querySelector(s)
 const statusNames={running:'计算中',completed:'已完成',failed:'运行失败',cancelled:'已取消'}
-const results=new Map(),inflight=new Map(),saved=new Map(),inputState=new Map(),models=new Map()
+const results=new Map(),inflight=new Map(),saved=new Map(),inputState=new Map()
 let records=[],selected=null,filter='all',page='runs',widget=null,signature='',lastWheel=0,connected=false,renderToken=0,renderedId=null
 const bodyName=r=>r.nbody==='many'?(r.equilibrium?'多体平衡态':'多体演化'):r.two_body||r.nbody==='pair'?'两体演化':'单体演化'
 const filtered=()=>records.filter(r=>(filter==='all'||filter==='attention'?filter==='all'||['failed','cancelled'].includes(r.status):r.status===filter)&&`${r.id} ${r.reason||''} ${r.run.method||''} ${r.run.want||''} ${((r.run.setup||{}).intent||{}).label||''}`.toLowerCase().includes($('#search').value.trim().toLowerCase()))
@@ -232,33 +232,17 @@ function updateNavigation(list){
 }
 function choose(id){saveInput();dispose();selected=id;signature='';render()}
 function move(delta){const list=filtered(),i=list.findIndex(r=>r.id===selected);if(list.length)choose(list[Math.max(0,Math.min(list.length-1,i+delta))].id)}
+function detailKey(record){return [record.id,record.status,record.input_version,record.result_version].join('/')}
 async function detail(record){
-  const key=record.id+'/'+record.result_version
+  const key=detailKey(record)
   if(results.has(key))return results.get(key)
-  if(!inflight.has(key))inflight.set(key,(async()=>{const response=await fetch(`/api/runs/${encodeURIComponent(record.id)}/result`);if(!response.ok)throw Error('结果数据读取失败：HTTP '+response.status);const result=await response.json();results.set(key,result);return result})().finally(()=>inflight.delete(key)))
+  if(!inflight.has(key))inflight.set(key,(async()=>{const response=await fetch(`/api/runs/${encodeURIComponent(record.id)}/result`,{cache:'no-store'});if(!response.ok)throw Error('结果数据读取失败：HTTP '+response.status);const result=await response.json();if(result.visualization)results.set(key,result);return result})().finally(()=>inflight.delete(key)))
   return inflight.get(key)
 }
-// 模型本体按需取（不轮询）：卡片一出现就能看耦合/δ，不必等结果算完。
-// 缓存键带 input_version：卡片刚 begin 时 build 还没跑完，那时取不到模型；
-// 等 update_run 把版本号 +1 后要能重新取，不能让早先的 null 永久粘住。
-async function loadModel(record){
-  const key=record.id+'/'+record.input_version
-  if(models.has(key)){paintModel(models.get(key),record.status==='running');return}
-  try{
-    const response=await fetch(`/api/runs/${encodeURIComponent(record.id)}/model`,{cache:'no-store'})
-    if(!response.ok){
-      // 只在 build 已经落地（版本 > 0）时才把"没有模型"当成结论
-      if(record.input_version>0)models.set(key,null)
-      if(selected===record.id&&record.status==='running')setTimeout(()=>{
-        const fresh=records.find(r=>r.id===record.id)
-        if(fresh&&selected===fresh.id)loadModel(fresh)
-      },2000)
-      return
-    }
-    const payload=await response.json()
-    models.set(key,payload.model||null)
-    if(selected===record.id)paintModel(payload.model||null,record.status==='running')
-  }catch{/* 旧卡/无模型：保持占位，不编造 */}
+const previewHints={
+  pending:'预览尚未发布', no_result:'本次运行没有可绘制结果',
+  unavailable:'这张卡没有保存绘图预览', not_retained:'绘图预览未保留',
+  projection_failed:'绘图映射失败', write_failed:'绘图数据未能保存', read_failed:'绘图数据无法读取'
 }
 function pending(record){return `<div class="pending"><strong>${record.status==='running'?'计算中':escape(statusNames[record.status]||record.status)}</strong><p class="stage-text">${escape(record.error||record.stage||'正在组装输入')}</p>${record.status==='running'?`<div class="progress-track"><i style="width:${Math.max(0,Math.min(100,record.progress||0))}%"></i></div><p class="progress-text">${fmt(record.progress||0,1)}% · ${escape(record.elapsed||'—')}</p>`:''}</div>`}
 async function render(){
@@ -271,25 +255,32 @@ async function render(){
   saveInput();dispose();signature=key;renderedId=record.id;const token=++renderToken
   currentModel=null;atomMode='delta';pairMode='J';geoThreshold=0;geoZoom=1;geoPanX=0;geoPanY=0
   $('#card-host').innerHTML=`<article class="run-card"><header class="card-head"><span class="id">${escape(record.id)}</span><span>${escape(record.createdAt)}</span><span class="reason">${escape(record.reason||bodyName(record.run))}</span>${record.operation_id?`<a class="facts" href="/api/operations/${encodeURIComponent(record.operation_id)}" target="_blank" rel="noopener" title="该次操作的执行事实与结果引用">操作事实</a>`:''}<span class="status ${escape(record.status)}">${escape(statusNames[record.status]||record.status)} · ${escape(record.elapsed||'—')}</span></header><div class="card-content"><aside class="input-panel">${inputMarkup(record.run,record)}</aside><section class="result-panel"><div class="result-header"><span class="section-label">输出 / ENGINE RESULT</span><span class="source">${escape(record.run.method||'')} · 真实运行</span></div>${record.error?`<div class="error">${escape(record.error)}</div>`:''}<div class="result-mount">${pending(record)}</div></section></div></article>`
-  restoreInput();requestAnimationFrame(()=>{paintInput(record.run);if(!record.has_visualization)paintModel(null,record.status==='running')});loadModel(record)
-  if(record.has_visualization){
-    const mount=$('.result-mount');mount.innerHTML='<div class="pending"><strong>载入结果</strong><p>正在读取该次运行的观测数据</p></div>'
-    try{const result=await detail(record);if(token!==renderToken||selected!==record.id||page!=='runs')return
-      if(!result.visualization){paintModel(null,record.status==='running');mount.innerHTML='<div class="pending"><strong>没有可用的观测数据</strong><p>'+escape(record.projection_error||'计算没有返回可视化结果')+'</p></div>';return}
+  restoreInput();requestAnimationFrame(()=>{if(token!==renderToken)return;paintInput(record.run);if(!currentModel)paintModel(null,record.status==='running')})
+  if(!record.input_version&&!record.result_version&&record.status!=='completed')return
+  const mount=$('.result-mount')
+  try{
+    const result=await detail(record)
+    if(token!==renderToken||selected!==record.id||page!=='runs')return
+    paintModel(result.model||null,record.status==='running')
+    if(result.visualization){
       $('.source').textContent=(result.visualization.backend||record.run.method||'')+' · 真实运行'
-      paintModel(result.visualization.model,false)
-      widget=new ResultView(mount,result.visualization,{...record.result,monitor_id:record.id})
+      widget=new ResultView(mount,result.visualization,{...result.summary,run_id:record.id})
       if(saved.has(record.id)){Object.assign(widget.state,saved.get(record.id));widget.controls();widget.paint()}
-    }catch(error){if(token===renderToken)mount.innerHTML=`<div class="error">${escape(error.message)}。重新选择此卡片可重试。</div>`}
-  }else if(record.projection_error){$('.result-mount').innerHTML=`<div class="error">结果已计算，但可视化映射失败：${escape(record.projection_error)}</div>`}
+    }else if(record.status==='completed'||record.result_version){
+      const preview=result.preview||{}
+      const title=previewHints[preview.status]||previewHints.unavailable
+      mount.innerHTML=`<div class="pending"><strong>${escape(title)}</strong>${preview.message?`<p>${escape(preview.message)}</p>`:''}${result.artifact_available?`<a href="/api/runs/${encodeURIComponent(record.id)}/artifact">下载完整结果 ↓</a>`:''}</div>`
+    }
+  }catch(error){
+    if(token===renderToken&&record.status!=='running')mount.innerHTML=`<div class="error">${escape(error.message)}。重新选择此卡片可重试。</div>`
+  }
 }
 async function poll(){
   try{const response=await fetch('/api/runs',{cache:'no-store',signal:AbortSignal.timeout(8000)});if(!response.ok)throw Error('HTTP '+response.status);const payload=await response.json();if(!payload.ok||!Array.isArray(payload.runs))throw Error('无效的监控数据')
     const wasLatest=!selected||selected===records[0]?.id,newest=payload.runs[0]?.id
     records=payload.runs.filter(r=>r&&r.id&&r.run);connected=true;setConnection('● 运行服务已连接','online');$('#sync').textContent='同步于 '+new Date().toLocaleTimeString('zh-CN')
     if(wasLatest&&newest&&newest!==selected){saveInput();dispose();selected=newest;signature=''}
-    const keys=new Set(records.map(r=>r.id+'/'+r.result_version));for(const key of results.keys())if(!keys.has(key))results.delete(key)
-    const live=new Set(records.map(r=>r.id));for(const key of models.keys())if(!live.has(key))models.delete(key)
+    const keys=new Set(records.map(detailKey));for(const key of results.keys())if(!keys.has(key))results.delete(key)
     render()
   }catch(error){setConnection('● 连接中断 · 自动重试','offline');$('#sync').textContent=records.length?'连接中断，保留最近一次真实结果':'等待 EL 运行服务';if(!records.length){connected=false;render()}}
   finally{setTimeout(poll,1200)}

@@ -6,6 +6,7 @@ site identities, complex components, missing values and explicit sampling notes.
 from __future__ import annotations
 
 import numpy as np
+from src.core.manybody.results import compact_diagnostics
 
 FRAMES = 160
 MAX_CELLS = 240_000
@@ -502,8 +503,7 @@ def project_result(run, result):
             phases=numbers(np.angle(vec[chosen])),codes=[str(int(basis[i])) if basis is not None else str(int(i)) for i in chosen],
             labels=[],sampling=f'主要 {len(chosen)} / {len(vec)} 个构型；概率为 |振幅|²'))
         remaining-=len(chosen)*2
-    diagnostics={k:v for k,v in (result.get('error_report') or {}).items()
-                 if isinstance(v,(str,int,float,bool,type(None)))}
+    diagnostics=compact_diagnostics(result)
     # 模型本身（哈密顿量）随结果一起下发：卡片要能**看见**它在算什么，
     # 而不只是"N 原子 · P 对"。只给渲染用得到的三个数组，不做展示加工。
     model = model_view(run.get('calib') if isinstance(run, dict) else None)

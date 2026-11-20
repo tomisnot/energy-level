@@ -13,7 +13,7 @@ PyQt5==5.15.9
 arc_alkali_rydberg_calculator==3.9.0
 numba==0.65.1
 pyqtgraph==0.13.7
-tenpy==1.1.1
+physics-tenpy==1.1.1
 # GPU 加速（平衡态批量 ED/Lanczos）为**可选**：装 cupy-cuda12x 或 torch（本环境已带）
 # 即启用 GPU 路径；未装时代码自动回退 CPU（保持确定性）。非硬依赖。
 

@@ -10,13 +10,18 @@ import numpy as np
 __all__ = ['from_mps', 'validate', 'to_h5', 'from_h5']
 
 
-def from_mps(mps, order):
+def from_mps(mps, order, *, charge_sector=None, charges=None):
     """Serialize the live dense MPS (raw tensors/forms/S, no 2^N materialization).
 
     Tensors are copied **as the engine holds them**: re-canonicalising here would
     change the mixed-canonical gauge mid-run and break bit-exact continuation.
     S entries are cropped to their bond (a rank-deficient bond legitimately has
     trailing zeros) and validated by validate().
+
+    ``charge_sector`` / ``charges``：固定总激发数（U(1)）时把扇区身份**和数据一起**
+    落盘。为什么必须写电荷表：从张量反推要用 A 形（除以奇异值），键上有零奇异值时
+    会除零得 nan；存下来既精确又免掉这次反推。两者缺省 None 时**不写这些键**，
+    保持与改动前的字典形状逐位一致。
     """
     tensors, S = [], []
     for i, B in enumerate(mps.B):
@@ -30,12 +35,25 @@ def from_mps(mps, order):
         tensors.append(np.array(B, copy=True))
         S.append(s)
     head = np.asarray(mps.S[0] if mps.S else [1.0], float)
-    return dict(
+    out = dict(
         kind='mps', backend='tdvp-dense', version=1,
         order=list(map(int, order)), local_basis=['g', 'r'],
         n_atoms=len(order), norm=float(mps.norm),
         tensors=tensors, S=[head] + S,
         forms=[tuple(f) for f in mps.form])
+    if charge_sector is not None:
+        out['charge_sector'] = int(charge_sector)
+    if charges is not None:
+        q = [np.asarray(x, np.int64) for x in charges]
+        if len(q) != len(order) + 1:
+            raise ValueError('电荷表长度 %d ≠ N+1（N=%d）' % (len(q), len(order)))
+        for i, x in enumerate(q):
+            bond = (out['tensors'][i].shape[0] if i < len(order) else 1)
+            if x.ndim != 1 or x.size != bond:
+                raise ValueError('电荷表 q[%d] 长度 %d ≠ 该键 bond %d'
+                                 % (i, x.size, bond))
+        out['charges'] = [x.copy() for x in q]
+    return out
 
 
 def validate(state, n, order):
@@ -86,6 +104,11 @@ def to_h5(state, path):
         handle.attrs['norm'] = float(state.get('norm') or 0.0)
         if state.get('charge_sector') is not None:
             handle.attrs['charge_sector'] = int(state['charge_sector'])
+        charges = state.get('charges')
+        if charges is not None:
+            handle.attrs['n_charge_bonds'] = len(charges)
+            for i, x in enumerate(charges):
+                handle.create_dataset('q%d' % i, data=np.asarray(x, np.int64))
         for i, tensor in enumerate(state['tensors']):
             handle.create_dataset('B%d' % i, data=np.asarray(tensor, complex))
         for i, values in enumerate(state['S']):
@@ -109,5 +132,9 @@ def from_h5(path):
                             for i in range(n)])
         if 'charge_sector' in handle.attrs:
             state['charge_sector'] = int(handle.attrs['charge_sector'])
+        if 'n_charge_bonds' in handle.attrs:
+            nb = int(handle.attrs['n_charge_bonds'])
+            state['charges'] = [np.asarray(handle['q%d' % i], np.int64)
+                                for i in range(nb)]
     validate(state, n, order)          # structure has exactly one implementation
     return state

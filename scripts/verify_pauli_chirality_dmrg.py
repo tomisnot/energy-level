@@ -20,7 +20,7 @@ sys.path.insert(0, str(ROOT))
 from src.core.manybody.eq_engine import solve_equilibrium        # noqa: E402
 from src.core.manybody.observables import normalize_pauli_strings  # noqa: E402
 
-CALIB = Path(r"D:\code-nosync\energy-level\.mecha-v2\calib\kagome_h030_n12.json")
+CALIB = ROOT / '.mecha-v2' / 'calib' / 'kagome_h030_n12.json'
 TRIS = [(0, 1, 2), (3, 4, 5), (6, 7, 8), (9, 10, 11)]
 EVEN = (('x', 'y', 'z'), ('y', 'z', 'x'), ('z', 'x', 'y'))
 ODD = (('y', 'x', 'z'), ('x', 'z', 'y'), ('z', 'y', 'x'))

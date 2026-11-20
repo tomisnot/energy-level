@@ -140,13 +140,11 @@ prepared=runspec_mb.build_run_manybody(None,params)
 routed=runspec.evolve_run(prepared)
 check('RunSpec routes native state and returns successor',prepared['method']=='tdvp'
       and routed['state']['charge_sector']==1)
-from types import SimpleNamespace
-from mecha_v2.bridge import ElOps
-import pickle
+from checks.checklib import bind_test_results
 with tempfile.TemporaryDirectory() as folder:
-    artifact=ElOps._land(SimpleNamespace(root=Path(folder)),dict(labels=['a']),whole)
-    with (Path(folder)/(artifact+'.pkl')).open('rb') as handle:
-        _,payload=pickle.load(handle)
+    _, el = bind_test_results(folder)
+    aid = el.store_artifact(dict(labels=['a']), whole)
+    _labels, payload = el.load_artifact(aid)
     check('artifact preserves research arrays and state',
           {'observables','error_report','state','pops_atom'}<=payload.keys())
 rejects('mismatched charge cannot silently restart',lambda: evolve_mps(cal,psi0=state,

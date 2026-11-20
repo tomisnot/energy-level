@@ -14,6 +14,7 @@ by the TeNPy path and the dense CPU path.
 """
 import os
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 import numpy as np
 
@@ -673,18 +674,42 @@ def checkpoint_path(name, *, for_write):
     return path
 
 
+class CheckpointNotFound(ValueError):
+    """A valid checkpoint name that is missing on the executing host."""
+
+    def __init__(self, path):
+        directory = checkpoint_dir()
+        self.location = {
+            'file': path.relative_to(directory).as_posix(),
+            'directory': str(directory),
+            'path': str(path),
+        }
+        super().__init__('checkpoint 不存在：%s（目录 %s）' % (path, directory))
+
+
 def save_state_checkpoint(state, name):
     """原生态 -> HDF5（原子写；拒绝覆盖）；返回落盘元信息（进 error_report）。"""
-    if not isinstance(state, dict) or state.get('kind') != 'mps':
-        raise ValueError('checkpoint 只写 kind=mps 的原生态')
-    backend = state.get('backend')
+    if not isinstance(state, dict) or state.get('kind') not in ('mps', 'infinite_mps'):
+        raise ValueError('checkpoint 只写原生有限或无限 MPS')
+    kind, backend = state['kind'], state.get('backend')
     order = list(map(int, state.get('order') or []))
     path = checkpoint_path(name, for_write=True)
     path.parent.mkdir(parents=True, exist_ok=True)
-    # 临时名必须保留 .h5 结尾：TeNPy 的 hdf5_io 按后缀识别格式。
-    tmp = path.with_name(path.stem + '.tmp' + path.suffix)
+    # Unique temporary names keep concurrent writers and periodic retention
+    # from touching one another's unfinished checkpoints.
+    with NamedTemporaryFile(dir=path.parent, prefix='.el-checkpoint-',
+                            suffix=path.suffix, delete=False) as temporary:
+        tmp = Path(temporary.name)
     try:
-        if backend == 'tenpy':
+        if kind == 'infinite_mps':
+            import h5py
+            from tenpy.tools import hdf5_io
+            from .idmrg import validate_infinite_state
+            validate_infinite_state(state)
+            with h5py.File(tmp, 'w') as handle:
+                handle.attrs['el_state_kind'] = kind
+                hdf5_io.save_to_hdf5(handle, state)
+        elif backend == 'tenpy':
             save_mps_checkpoint(state, tmp)
         elif backend == 'tdvp-dense':
             from .dense_state import validate as _validate_dense
@@ -693,15 +718,24 @@ def save_state_checkpoint(state, name):
         else:
             raise ValueError('backend=%r 的原生态不支持 checkpoint'
                              '（仅 tenpy 与 tdvp-dense）' % (backend,))
-        tmp.replace(path)
+        try:
+            # Windows rename refuses an existing target. Link provides the
+            # same atomic no-overwrite publication on POSIX.
+            if os.name == 'nt':
+                tmp.rename(path)
+            else:
+                os.link(tmp, path)
+        except FileExistsError:
+            raise ValueError('checkpoint 已存在，拒绝覆盖：%s' % path) from None
     finally:
         if tmp.exists():
             try:
                 tmp.unlink()
             except OSError:
                 pass
-    return dict(file=path.name, backend=backend, n_atoms=len(order),
-                order=order, charge_sector=state.get('charge_sector'))
+    return dict(file=path.relative_to(checkpoint_dir()).as_posix(), backend=backend, n_atoms=len(order),
+                order=order, charge_sector=state.get('charge_sector'),
+                **({'kind': kind} if kind == 'infinite_mps' else {}))
 
 
 def periodic_checkpoint_name(base, t_ns):
@@ -730,11 +764,20 @@ def load_state_checkpoint(name):
     """HDF5 -> 原生态（按文件里记录的 backend 分派；结构校验沿用各后端）。"""
     path = checkpoint_path(name, for_write=False)
     if not path.is_file():
-        raise ValueError('checkpoint 不存在：%s（目录 %s）' % (path, checkpoint_dir()))
+        raise CheckpointNotFound(path)
     try:
         import h5py
         with h5py.File(str(path), 'r') as handle:
             backend = handle.attrs.get('backend')
+            kind = handle.attrs.get('el_state_kind')
+            if kind == 'infinite_mps':
+                from tenpy.tools import hdf5_io
+                from .idmrg import validate_infinite_state
+                state = hdf5_io.load_from_hdf5(handle)
+                validate_infinite_state(state)
+                return state
+    except FileNotFoundError:
+        raise CheckpointNotFound(path) from None
     except OSError as exc:
         raise ValueError('checkpoint 不是可读的 HDF5 文件：%s（%s）'
                          % (path, exc)) from None
@@ -751,6 +794,6 @@ __all__ = ['product_vectors', 'validate_product_spec',
            'initial_sigma_z', 'MAX_VECTOR_N', 'product_terms',
            'sum_product_tensors', 'canonicalize_tensors',
            'vector_to_mps_tensors', 'mps_tensors_from_spec',
-           'checkpoint_dir', 'checkpoint_path', 'save_state_checkpoint',
+           'CheckpointNotFound', 'checkpoint_dir', 'checkpoint_path', 'save_state_checkpoint',
            'periodic_checkpoint_name', 'save_periodic_checkpoint',
            'load_state_checkpoint']

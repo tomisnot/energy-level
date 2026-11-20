@@ -117,6 +117,24 @@ def build_calib_from_file(name):
     return validate_calib(load_calib_file(name))
 
 
+def build_calib(cache, build):
+    """Resolve the same model declaration accepted by the EL build tool."""
+    if not isinstance(build, dict):
+        raise ValueError('manybody.build 须是对象')
+    source = str(build.get('source') or '').lower()
+    if not source:
+        source = 'file' if build.get('file') else 'arc' if build.get('atoms') else ''
+    if source == 'file':
+        if not build.get('file'):
+            raise ValueError('manybody.build 缺 file（source=file）')
+        return build_calib_from_file(build['file'])
+    if source == 'arc':
+        if not build.get('atoms') or not build.get('arc'):
+            raise ValueError('manybody.build 的 ARC 路需要 atoms 与 arc')
+        return build_calib_from_arc(cache, build)
+    raise ValueError('manybody.build 需要 {source:"file",file} 或 {source:"arc",atoms,arc}')
+
+
 def _num(value):
     """耦合系数：保留复数（Peierls 相位），零值统一成 0.0（抹掉 −0.0）。"""
     if value is None:
@@ -313,10 +331,7 @@ def load_calib_file(name):
 
 
 def calib_from_params(p):
-    """快照里的模型：**只有** ``manybody.calib`` 一处。不校验内容（在 resolve_model 里做）。
-
-    文件/ARC 不是 RunSpec 的写法——它们由 ``el_build_calib`` 转成 calib 后写进同一个键。
-    """
+    """只读取行内模型。构造器和提交端负责把文件/ARC 解析成这个字段。"""
     p = p or {}
     return p.get('manybody.calib')
 
@@ -708,6 +723,9 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
         psi0_raw = load_state_checkpoint(str(psi0_checkpoint))
     else:
         psi0_raw = p.get('manybody.psi0')
+    if isinstance(psi0_raw, dict) and psi0_raw.get('kind') == 'infinite_mps':
+        raise ConfigConflict('无限 MPS 只能作为无限 iDMRG 初态，不能用于有限含时演化',
+                             keys=('manybody.psi0_checkpoint' if psi0_checkpoint else 'manybody.psi0',))
     quench = isinstance(psi0_raw, dict) and psi0_raw.get('kind') in PREPARE_KINDS
     # `ground_of` 要先知道后端（ED 出向量 / MPS 出原生态）才能准备，故留到
     # solver 解析之后再落地；其余初态语法在这里照旧校验。

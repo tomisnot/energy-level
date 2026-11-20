@@ -10,13 +10,13 @@
 import numpy as np
 from .basis import basis_bits
 
-__all__ = ['bit_matrix', 'popcount', 'atom_pops', 'corr_matrix',
+__all__ = ['bit_matrix', 'popcount', 'atom_pops', 'occupation_moments', 'corr_matrix',
            'entropy_at_cut', 'product_label', 'spin_observables',
            'spin_observables_basis', 'loop_observables',
            'link_loop_observables', 'normalize_pauli_strings',
            'pauli_specs_to_mps_order', 'pauli_strings_mps_batch',
            'PauliPlan', 'measure_pauli_strings', 'pauli_strings_factorized',
-           'PAULI_LOCAL']
+           'PAULI_LOCAL', 'one_body_density', 'natural_orbital_occupations']
 
 
 def bit_matrix(n, dim):
@@ -37,13 +37,17 @@ def atom_pops(bits, p):
     return bits @ p                       # (n,dim)@(dim,) → (n,)
 
 
+def occupation_moments(bits, p):
+    """Occupation first and second moments; unnormalized blocks add directly."""
+    return atom_pops(bits, p), (bits * p) @ bits.T
+
+
 def corr_matrix(bits, p):
     """关联 C_ij = ⟨n_i n_j⟩ − ⟨n_i⟩⟨n_j⟩；返回 (n, n)。
 
     ⟨n_i n_j⟩ = Σ_s bit_i(s)·bit_j(s)·p_s = (bits·p) @ bits.T。
     """
-    ni = bits @ p
-    ninj = (bits * p) @ bits.T            # (n,n)
+    ni, ninj = occupation_moments(bits, p)
     return ninj - np.outer(ni, ni)
 
 
@@ -725,4 +729,49 @@ def pauli_strings_factorized(spins, specs):
                 raise ValueError('Pauli 串轴须为 x/y/z，得到 %r' % (axis,))
             val = val * s[:, int(site), comp[axis]]
         out[:, q] = val
+    return out
+
+
+def one_body_density(basis, psi, n):
+    """Return rho[i,j] = <b_i† b_j>, plus bits and probabilities.
+
+    psi may contain multiple columns; they are averaged equally. This is the
+    occupation-basis single-particle density, not a spin-resolved observable.
+    """
+    basis = np.asarray(basis, dtype=np.int64)
+    psi = np.asarray(psi, dtype=complex)
+    if psi.ndim == 1:
+        psi = psi[:, None]
+    if psi.shape[0] != len(basis):
+        raise ValueError('psi 维度与基不一致')
+    n = int(n)
+    bits = ((basis[:, None] >> (n - 1 - np.arange(n))) & np.int64(1)).astype(float)
+    prob = np.mean(np.abs(psi) ** 2, axis=1)
+    rho = np.diag(prob @ bits).astype(complex)
+    shift = n - 1 - np.arange(n)
+    for i in range(n):
+        mi = np.int64(1 << shift[i])
+        for j in range(i + 1, n):
+            mj = np.int64(1 << shift[j])
+            src = np.flatnonzero((bits[:, i] == 0) & (bits[:, j] == 1))
+            if src.size == 0:
+                continue
+            dst = basis[src] ^ mi ^ mj
+            rows = np.searchsorted(basis, dst)
+            if not np.array_equal(basis[rows], dst):
+                raise AssertionError('跃迁目标不在基中')
+            q = np.sum(psi[rows] * psi[src].conj()) / psi.shape[1]
+            rho[i, j] = q
+            rho[j, i] = np.conj(q)
+    return rho, bits, prob
+
+
+def natural_orbital_occupations(rho, ne=None):
+    """Natural-orbital occupations, largest value and optional fraction of ne."""
+    occ = np.linalg.eigvalsh(np.asarray(rho, complex))[::-1]
+    out = dict(occupations=occ, largest=float(occ[0]),
+               particle_number=float(np.real(np.trace(rho))))
+    if ne is not None:
+        out['ne'] = int(ne)
+        out['largest_fraction'] = float(occ[0] / ne)
     return out

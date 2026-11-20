@@ -17,8 +17,8 @@
 from __future__ import annotations
 
 #: 空闲缓存超过这个量（且超过 reserved 的这个比例）才真正释放。
-DEFAULT_RELEASE_SLACK_MB = 256.0
-DEFAULT_RELEASE_RESERVED_FRACTION = 0.25
+DEFAULT_RELEASE_SLACK_MB = 96.0
+DEFAULT_RELEASE_RESERVED_FRACTION = 0.08
 
 
 def gpu_memory(torch, device=None):

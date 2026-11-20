@@ -20,6 +20,15 @@ import queue
 import threading
 import sys
 
+# ── CUDA 分配器：默认开 expandable_segments ────────────────────────────
+# 必须在**任何 torch 导入之前**设，它只在 CUDA 初始化时读一次。
+# 为什么：TDVP 的 χ 逐步增长 ⟹ 每步的 θ/SVD 临时量尺寸都在变 ⟹ 分配器缓存里
+# 全是再也用不上的旧尺寸块。实测 S5（42 站点、χ_max=1024）OOM 时的现场是
+#   allocated 2.93 GiB / reserved 4.92 GiB ⟹ 有 1.99 GiB 是纯碎片，
+# 撞上 memory_budget 上限而报错。expandable_segments 让块可以就地扩展，
+# 从源头消掉这类碎片。用 setdefault：显式设了就不覆盖。
+os.environ.setdefault('PYTORCH_CUDA_ALLOC_CONF', 'expandable_segments:True')
+
 # ── 无控制台启动的标准守卫 ─────────────────────────────────────────────
 # 以 pythonw.exe（或任何无控制台方式）启动时 sys.stdout/stderr 为 None，
 # 任何顶层 sys.stdout.reconfigure()/write 都会 AttributeError。启动即补成

@@ -29,6 +29,8 @@ def _frame(value):
         return (a / nrm)[:, None]
     if a.ndim != 2 or a.shape[0] == 0 or a.shape[1] == 0:
         raise ValueError('state_fn 必须返回形如 (dim,) 或 (dim,n_states) 的数组')
+    if not np.isfinite(a).all():
+        raise ValueError('state_fn 返回非有限子空间')
     q, r = np.linalg.qr(a, mode='reduced')
     if q.shape[1] != a.shape[1] or np.min(np.abs(np.diag(r))) <= 1e-14:
         raise ValueError('state_fn 返回的简并子空间列不满秩')
@@ -39,51 +41,91 @@ def _link_phase(left, right):
     """两正交框架之间的 Abelian/non-Abelian overlap 相位。"""
     if left.shape != right.shape:
         raise ValueError('所有扭转点必须返回相同维度和相同简并度的态')
-    z = np.linalg.det(left.conj().T @ right)
-    az = abs(z)
-    if not np.isfinite(az) or az <= 1e-14:
-        raise ValueError('相邻扭转点的子空间重叠过小，网格或能隙不足')
-    return z / az, float(az)
+    overlap = left.conj().T @ right
+    singular = np.linalg.svd(overlap, compute_uv=False)
+    smin = float(singular[-1])
+    if not np.isfinite(smin) or smin <= 1e-14:
+        raise ValueError('相邻扭转点的子空间重叠退化；请检查规范缝合、网格或能隙'
+                         f'（最小奇异值 {smin:.3g}）')
+    phase, log_abs_det = np.linalg.slogdet(overlap)
+    # A product of many finite singular values can underflow. The phase and
+    # conditioning of the link remain useful even when that product is zero.
+    return phase, float(np.exp(log_abs_det)), smin
 
 
-def fukui_chern(state_fn, grid=(8, 8)):
+def fukui_chern(state_fn, grid=(8, 8), *, streaming=False, sewing=None):
     """在二维扭转环面上计算离散 Chern 数。
 
     ``state_fn(theta_x, theta_y)`` 的参数范围为 ``[0,2π)``，可返回单个态矢
     或 ``(dim,n_states)`` 的简并子空间。对多列返回非 Abelian 链变量
     ``det(U†V)/|det(U†V)|``。结果保留未取整的 `chern`、最小链接重叠和每个
     网格面曲率，方便调用方判断有限网格/近简并失败；引擎不把结果自动宣称
-    为拓扑序。
+    为拓扑序。每个方向分别返回行列式模和最小奇异值的网格。
+
+    `streaming=True` 最多保留三行正交框架（含周期闭合首行）。两种模式按
+    相同顺序求值，每个格点只调用一次。若使用非周期规范，传
+    `sewing=(sew_x, sew_y)`；回调 `sew(transverse_angle, frame)` 应将
+    边界起点的正交框架映射至同一方向的 2π 处，保留其列规范。None 表示恒等。
     """
     nx, ny = (int(grid[0]), int(grid[1]))
     if nx < 2 or ny < 2:
         raise ValueError('Fukui 网格每个方向至少需要 2 个点')
-    frames = [[None] * ny for _ in range(nx)]
-    for ix in range(nx):
-        tx = 2.0 * np.pi * ix / nx
-        for iy in range(ny):
-            ty = 2.0 * np.pi * iy / ny
-            frames[ix][iy] = _frame(state_fn(tx, ty))
-    dim, ns = frames[0][0].shape
+    sew_x, sew_y = (None, None) if sewing is None else sewing
+    if any(fn is not None and not callable(fn) for fn in (sew_x, sew_y)):
+        raise ValueError('sewing 需要分别给出两方向的回调或 None')
+    txs = 2.0 * np.pi * np.arange(nx) / nx
+    tys = 2.0 * np.pi * np.arange(ny) / ny
+
+    def row(ix):
+        return [_frame(state_fn(txs[ix], ty)) for ty in tys]
+
+    def sewn(fn, transverse_angle, frame):
+        if fn is None:
+            return frame
+        result = np.asarray(fn(float(transverse_angle), frame.copy()), complex)
+        if (result.shape != frame.shape or not np.isfinite(result).all()
+                or not np.allclose(result.conj().T @ result, np.eye(frame.shape[1]),
+                                   atol=1e-10, rtol=0)):
+            raise ValueError('sewing 必须返回同形状的正交框架')
+        return result
+
     ux = np.empty((nx, ny), complex)
     uy = np.empty((nx, ny), complex)
-    min_overlap = float('inf')
-    for ix in range(nx):
-        for iy in range(ny):
-            ux[ix, iy], ox = _link_phase(frames[ix][iy], frames[(ix + 1) % nx][iy])
-            uy[ix, iy], oy = _link_phase(frames[ix][iy], frames[ix][(iy + 1) % ny])
-            min_overlap = min(min_overlap, ox, oy)
-    curvature = np.empty((nx, ny), float)
-    for ix in range(nx):
-        for iy in range(ny):
-            plaquette = (ux[ix, iy] * uy[(ix + 1) % nx, iy]
-                         * np.conj(ux[ix, (iy + 1) % ny])
-                         * np.conj(uy[ix, iy]))
-            curvature[ix, iy] = float(np.angle(plaquette))
+    determinants = np.empty((2, nx, ny), float)
+    singular_values = np.empty_like(determinants)
+
+    def link_rows(ix, left, right, closing=False):
+        for iy, ty in enumerate(tys):
+            target_x = sewn(sew_x, ty, right[iy]) if closing else right[iy]
+            target_y = (left[iy + 1] if iy + 1 < ny
+                        else sewn(sew_y, txs[ix], left[0]))
+            ux[ix, iy], determinants[0, ix, iy], singular_values[0, ix, iy] = (
+                _link_phase(left[iy], target_x))
+            uy[ix, iy], determinants[1, ix, iy], singular_values[1, ix, iy] = (
+                _link_phase(left[iy], target_y))
+
+    if streaming:
+        first = left = row(0)
+        for ix in range(nx - 1):
+            right = row(ix + 1)
+            link_rows(ix, left, right)
+            left = right
+        link_rows(nx - 1, left, first, closing=True)
+    else:
+        frames = [row(ix) for ix in range(nx)]
+        first = frames[0]
+        for ix, left in enumerate(frames):
+            link_rows(ix, left, frames[(ix + 1) % nx], closing=ix == nx - 1)
+    dim, ns = first[0].shape
+    curvature = np.angle(ux * np.roll(uy, -1, axis=0)
+                         * np.conj(np.roll(ux, -1, axis=1)) * np.conj(uy))
     ch = float(curvature.sum() / (2.0 * np.pi))
     return dict(chern=ch, chern_rounded=int(np.rint(ch)), grid=(nx, ny),
                 dim=int(dim), n_states=int(ns),
-                min_link_overlap=float(min_overlap),
+                min_link_overlap=float(determinants.min()),
+                min_link_singular_value=float(singular_values.min()),
+                link_determinant_abs=determinants,
+                link_min_singular_values=singular_values,
                 max_abs_curvature=float(np.max(np.abs(curvature))),
                 curvature=curvature)
 

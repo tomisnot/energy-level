@@ -37,7 +37,7 @@ from mecha.gate import Channel, Gate
 from mecha.history import Event, History, fold
 from mecha.monitor import Claim, Monitor
 from mecha.providers.jobs import JobRegistry
-from .run_monitor import RunMonitorStore
+from .card_projection import capture_input
 
 
 # actor 字符串 → 通道。宿主词表在这层，不在库。
@@ -140,11 +140,8 @@ class V2Bridge:
         self.monitor = monitor or Monitor(history.events, summarizer)
         # 单一 Job 注册表（本进程唯一，消 D-21）：GUI 与 MCP 线程共用它。
         self.jobs = jobs or JobRegistry()
-        self.run_monitor = getattr(engine,'run_monitor',None) or RunMonitorStore()
         if engine is not None and hasattr(engine,'_run_on_engine'):
             engine.execution = self.execution
-            engine.run_monitor = self.run_monitor
-            engine.artifact_writer = self.ops._land
 
     @classmethod
     def _assembled(cls, *, el_root: str | Path, data_root: str | Path,
@@ -173,7 +170,7 @@ class V2Bridge:
         self.results = software.results
         self._engine.runs = software.runs
         from .results import bind_results
-        bind_results(software, self)
+        self.el_results = self._engine.el_results = bind_results(software)
 
     @classmethod
     def for_gui(cls, *, el_root: str | Path, data_root: str | Path,
@@ -332,12 +329,9 @@ class V2Bridge:
 
     def close(self) -> None:
         """关停：释放数据目录的写租约（宿主退出/租约交接用）。幂等。"""
-        endpoint = getattr(self, "_run_monitor_server", None)
+        endpoint = getattr(self, "_monitor_endpoint", None)
         if endpoint is not None:
-            try:
-                endpoint.stop()
-            except Exception:
-                pass
+            endpoint.stop()
         if hasattr(self, '_software'):
             self._software.close()
         else:
@@ -498,11 +492,11 @@ class ElOps:
                 raise
             try:
                 results = getattr(self._b, "results", None)
-                rid = prepared.get("monitor_id")
+                rid = prepared["run_id"]
                 card = (results.reference("el_card", rid)
                         if results is not None and rid else None)
                 execution.record("prepared", "el.prepare", channel=channel,
-                                 facts={"monitor_id": rid,
+                                 facts={"run_id": rid,
                                         "operation_id": op.id,
                                         "result_ref": card})
             except Exception as exc:
@@ -514,24 +508,18 @@ class ElOps:
         snap = deepcopy(self._b.effective())
         op = current_operation()
         runs = self._b.runs
-        run_id = (runs.begin(operation_id=op.id, capability="el.prepare")
-                  if runs is not None else "")
-        monitor_id = self._b.run_monitor.begin(config=snap,actor=actor,reason=reason,
-                                               operation_id=op.id, call_id=op.call_id,
-                                               source=op.source, run_id=run_id)
+        run_id = runs.begin(operation_id=op.id, capability="el.prepare")
+        el = self._b.el_results
         try:
+            el.start(runs, run_id, snap, actor=actor, reason=reason)
             run = p.build_run(self._b.cache,snap,pump=pump,vdd=vdd,diag=diag)
             problems = p.check_run(run)
-            self._b.run_monitor.update_run(monitor_id,run,snap)
-            if runs is not None and run_id:
-                runs.update(run_id, view_ref={"kind": "el_card", "id": monitor_id},
-                            status="running", stage="prepared")
-            return dict(run=run,problems=problems,actor=actor,reason=reason,monitor_id=monitor_id,
+            el.cards.input(run_id, capture_input(run, snap))
+            runs.update(run_id, stage="prepared")
+            return dict(run=run, problems=problems, actor=actor, reason=reason,
                         run_id=run_id, operation_id=op.id, _operation=capture_operation())
         except Exception as exc:
-            self._b.run_monitor.finish(monitor_id,error=exc)
-            if runs is not None and run_id:
-                runs.finish(run_id, "failed", error=str(exc))
+            runs.finish(run_id, "failed", error=str(exc))
             raise
 
     def execute(self,prepared:dict,*,actor:str='gui',reason:str='',
@@ -556,7 +544,7 @@ class ElOps:
                     result.value = value
                     result.outcome = ("returned" if value.get("ok")
                                       else "business_failed")
-                    result.result_ref = self._result_ref(prepared, value)
+                    result.result_ref = value["result_ref"]
                 except BaseException:
                     result.outcome = "effect_unknown"
                     raise
@@ -568,62 +556,28 @@ class ElOps:
             return out
 
     def _abort_prepared(self, prepared, exc):
-        """A denied execute must not leave the prepared card looking live."""
-        rid = prepared.get("monitor_id")
-        store = self._b.run_monitor
-        if rid and store.is_running(rid):
-            try:
-                store.finish(rid, error=exc)
-            except Exception:
-                pass
+        """Close a denied preparation in the run registry."""
         runs = self._b.runs
-        run_id = prepared.get("run_id")
-        if runs is not None and run_id:
-            try:
+        run_id = prepared['run_id']
+        with self._b._lock:
+            if runs.get(run_id).status == 'accepted':
                 runs.finish(run_id, "cancelled", error=str(exc))
-            except Exception:
-                pass
-
-    def _result_ref(self, prepared, value):
-        results = getattr(self._b, "results", None)
-        if results is None:
-            return None
-        rid = value.get("monitor_id") or prepared.get("monitor_id")
-        card = results.reference("el_card", rid) if rid else None
-        refs = [card] if card is not None else []
-        aid = value.get("artifact_id")
-        if aid:
-            refs.append(results.reference("el_artifact", aid, input_ref=card))
-        if not refs:
-            return None
-        return {"namespace": results.namespace, "kind": "collection",
-                "items": refs}
 
     def _execute(self, prepared, *, actor, reason, progress_arr, land_artifact):
         p = self._b._engine._protocol
         run = prepared['run']
-        store = self._b.run_monitor
-        rid = prepared.get('monitor_id')
-        if not store.is_running(rid):
-            op = current_operation()
-            rid = store.begin(run,actor=actor,reason=reason,
-                              operation_id=op.id if op else "",
-                              call_id=op.call_id if op else "", source=op.source if op else "")
-        store.attach_progress(rid,progress_arr)
         runs = self._b.runs
-        run_id = prepared.get('run_id')
+        run_id = prepared['run_id']
+        with self._b._lock:
+            if runs.get(run_id).status != 'accepted':
+                raise MechaError('该运行已执行或已关闭', kind='invalid_run_state')
+            runs.update(run_id, status='running', stage='running')
         progress_stop = threading.Event()
         progress_thread = None
         if runs is not None and run_id:
-            def _watch_run_progress():
-                from src.core.progress import label_of, overall
-                while not progress_stop.wait(0.5):
-                    try:
-                        runs.progress(run_id, fraction=overall(progress_arr, 1),
-                                      stage=label_of(progress_arr, 1))
-                    except Exception:
-                        pass
+            from .engine import _watch_run_progress
             progress_thread = threading.Thread(target=_watch_run_progress,
+                                               args=(runs, run_id, progress_arr, progress_stop),
                                                name="el-gui-progress", daemon=True)
             progress_thread.start()
         res = summary = None
@@ -632,80 +586,23 @@ class ElOps:
             summary = dict(p.result_summary(run,res))
             problems = list(prepared.get('problems') or [])
             summary['problems'] = problems
-            results = getattr(self._b, 'results', None)
-            card = results.reference('el_card', rid) if results is not None else None
-            aid = (self._land(run,res,input_ref=card)
-                   if land_artifact and res is not None else '')
-            if aid:
-                summary['artifact_id'] = aid
-            if results is not None:
-                summary['result_ref'] = self._result_ref(
-                    prepared, {'monitor_id': rid, 'artifact_id': aid})
-            store.finish(rid,summary=summary,raw=res)
-            if runs is not None and run_id:
-                refs = list((summary.get('result_ref') or {}).get('items') or [])
-                runs.finish(run_id, "succeeded" if summary.get('ok') else "failed",
-                            error="" if summary.get('ok') else str(summary.get('hint') or ""),
-                            result_refs=refs)
-            return dict(summary=summary,problems=problems,artifact_id=aid,
-                        monitor_id=rid,ok=bool(summary.get('ok')))
+            summary['run_id'] = run_id
+            ref = self._b.el_results.publish(run_id, run, summary, res,
+                                             land_artifact=land_artifact)
+            runs.finish(run_id, "succeeded" if summary.get('ok') else "failed",
+                        error="" if summary.get('ok') else str(summary.get('hint') or ""),
+                        result_refs=ref['items'])
+            return dict(summary=summary, problems=problems, artifact_id=summary.get('artifact_id'),
+                        run_id=run_id, result_ref=ref, ok=bool(summary.get('ok')))
         except Exception as exc:
-            store.finish(rid,summary=summary,raw=res,error=exc)
-            runs = self._b.runs
-            run_id = prepared.get('run_id')
-            if runs is not None and run_id:
-                runs.finish(run_id, "failed", error=str(exc))
+            from remote_compute.execution import cancellation_confirmed
+            runs.finish(run_id, "cancelled" if cancellation_confirmed(exc) else "failed",
+                        error=str(exc))
             raise
         finally:
             progress_stop.set()
             if progress_thread is not None:
                 progress_thread.join(timeout=0.6)
 
-    def _land(self, run: dict, res: dict, *, input_ref=None) -> str:
-        import pickle
-        import uuid
-        import os
-        self.root.mkdir(parents=True, exist_ok=True)
-        aid = uuid.uuid4().hex[:12]
-        # Preserve the engine result contract, including basis identities,
-        # uncertainty and data descriptors. Large native states are opt-in at
-        # the solver; a second field whitelist here only loses research data.
-        arrays = dict(res)
-        data = pickle.dumps((run.get("labels"), arrays), protocol=4)
-        temporary = self.root / f"{aid}.pkl.tmp"
-        with temporary.open("wb") as stream:
-            stream.write(data)
-            stream.flush()
-            os.fsync(stream.fileno())
-        target = self.root / f"{aid}.pkl"
-        temporary.replace(target)
-        op = current_operation()
-        bridge = getattr(self, '_b', None)
-        artifacts = getattr(bridge, 'artifacts', None)
-        if artifacts is not None:
-            artifacts.adopt(
-                target, locator=aid, kind="el_result",
-                name=str(run.get("method") or ""), input_ref=input_ref,
-                operation_id=op.id if op else "")
-        else:
-            import hashlib
-            from dataclasses import asdict
-            from mecha.persistence import atomic_json
-            atomic_json(self.root / f"{aid}.json", {
-                "id": aid, "size": len(data),
-                "sha256": hashlib.sha256(data).hexdigest(),
-                "operation": asdict(op) if op else None,
-                "input_ref": input_ref,
-            })
-        return aid
-
     def load_artifact(self, aid: str):
-        import pickle
-        import re
-        if not isinstance(aid, str) or not re.fullmatch('[a-f0-9]{12}', aid):
-            raise MechaError('非法结果身份', kind='bad_artifact_id')
-        path = self.root / f"{aid}.pkl"
-        if not path.exists():
-            return None
-        with path.open("rb") as f:
-            return pickle.load(f)
+        return self._b.el_results.load_artifact(aid)

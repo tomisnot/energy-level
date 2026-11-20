@@ -41,7 +41,7 @@ CONFIG_SCHEMA_MB = {
              '{source:"file", file:"x.json"} 或 '
              '{source:"arc", atoms:[{g,r,pos,…}], arc:{B_gauss,n_window,r_cut_um,'
              'second_order,guard_mhz,periods_um}}。'
-             '构造器按它产出 calib；build_run/evolve_run 一行都不读。'
+             '正式提交未提供 manybody.calib 时，提交端用它构造行内 calib；已提供 calib 时以 calib 为准。'
              '回执（指纹/尾界/丢对…）由 calib 现算，不另存，避免与真实产物漂移。'),
     'manybody.label': dict(
         type='str', default=None,
@@ -73,10 +73,11 @@ CONFIG_SCHEMA_MB = {
              "ED 给全空间向量、MPS 给同 order/charge 的原生态）；"
              "分支初态用 {kind:'permutation_sector', base:<任意 psi0>, permutation:[…], sign:±1}"
              "（对合站点置换的 ± 本征扇区，返回投影权重与 <P>）；"
-             "Python RunSpec 可用返回的 kind=mps 原生状态接续，跨会话请使用 HDF5 checkpoint"),
+             "Python RunSpec 可用返回的原生状态接续（有限 kind=mps / iDMRG kind=infinite_mps），"
+             "跨会话请使用 HDF5 checkpoint"),
     'manybody.return_state': dict(
         type='bool', default=False,
-        desc='显式返回基态向量或有限 MPS 状态以供后续演化（tdvp-dense 返回原生 dense MPS）；可能占用额外内存，原始态不放入摘要'),
+        desc='显式返回基态向量或原生 MPS（含 iDMRG 的无限 MPS）；可能占用额外内存，原始态不放入摘要'),
     'manybody.solver': dict(
         type='str', enum=time_backend_names(), default='auto',
         desc='**含时演化**求解器：auto=小系统 ED、大系统 TDVP / ed=精确对角化 / '
@@ -86,16 +87,16 @@ CONFIG_SCHEMA_MB = {
              '平衡态不看本键，看 `manybody.eq_backend`。'),
     'manybody.checkpoint_out': dict(
         type='str', default=None,
-        desc='演化结束时把**原生态**写成 HDF5（相对 <cwd>/.mecha-v2/checkpoints/，'
-             '$EL_CHECKPOINT_DIR 可改根；拒绝覆盖已存在文件）。仅 tenpy 与 tdvp-dense '
-             '两种原生态可写（tdvp-dense 与 tdvp-cuda 共用该格式），其它后端明确拒绝。None=不写。'
+        desc='含时演化或单点 iDMRG 结束时把**原生态**写成 HDF5（相对 <cwd>/.mecha-v2/checkpoints/，'
+             '$EL_CHECKPOINT_DIR 可改根；拒绝覆盖已存在文件）。支持 TeNPy 有限/无限 MPS 与 dense MPS；'
+             '路径泵浦使用 manybody.idmrg.path.checkpoint_prefix。None=不写。'
              '⚠ 落盘不是"分段工作流"：怎么分段、怎么验收敛属于调用方策略。'),
     'manybody.psi0_checkpoint': dict(
         type='str', default=None,
         desc='从 HDF5 读**原生 MPS**作初态（与 manybody.psi0 互斥）。必须与本次运行'
              '同 order / 同 charge_sector / 同 local_basis / 同原子数，任一不符**报错**，'
              '不做静默重排或投影；后端须与文件里的 backend 匹配（tenpy↔tebd/tdvp，'
-             'tdvp-dense↔tdvp-dense/tdvp-cuda）。'),
+             'tdvp-dense↔tdvp-dense/tdvp-cuda，无限 MPS↔iDMRG）。'),
     'manybody.collapse_ops': dict(type='list', default=None, desc='开放系统局部跳跃通道：[{site, rate, operator|matrix}]，供 tdvp-trajectories'),
     'manybody.n_trajectories': dict(type='int', default=32, lo=1, hi=100000, desc='量子轨迹条数'),
     'manybody.seed': dict(type='int', default=0, desc='量子轨迹、QMC 与 KPM 的随机种子'),
@@ -107,6 +108,16 @@ CONFIG_SCHEMA_MB = {
         type='dict', default=None,
         desc='无限 MPS / iDMRG 的通用模型规格：{cell:[{...}], terms:[{kind:"onsite",site,op,coeff} 或 {kind:"pair",i,j,dx,op_i,op_j,coeff}], mixer?:bool}。'
              'dx 是 j 相对 i 的单胞偏移；只支持一个平移方向、有限程、局部维数 2。'
+             'cut 指单胞站点左侧 Schmidt 切口；resume=true 接续时要求同 Hamiltonian。'
+             'path={phis:[...], checkpoint_prefix?, resume?, reverse?} 做守恒泵浦，'
+             '逐个对交换项的 winding 乘 exp(i·winding·phi)。'
+             'solver_options 可设置 diag_method、mpo_method、initial_environment、check_every、'
+             'environment_sweeps、energy_tol、entropy_tol、stationarity_frac 与 verify_energy。守恒模型可用 '
+             'diag_method="cuda_lanczos" 或 "cuda_lanczos_mixed" 在 CUDA 上求大块局部本征对。'
+             '混合精度用双精度核算残差，必要时回退 CPU。默认用精确稀疏 MPO；'
+             '收敛按「能量密度在截断噪声地板内驻定」判断（阈值 = max(energy_tol·|E|, '
+             'stationarity_frac·E_trunc)，需连续两个检查窗口命中），判据数值写在 '
+             'error_report.convergence；stationarity_frac=0 退回 TeNPy 的 1e-8 绝对判据。'
              'Rydberg 单元胞可经 from_rydberg_cell 生成；本键与 manybody.calib 互斥。'),
     'manybody.eq_backend': dict(
         type='str', enum=equilibrium_backend_names(),
@@ -237,7 +248,11 @@ CONFIG_SCHEMA_MB = {
         desc='DMRG/ED 可选固定总激发数扇区；仅守恒 Hamiltonian 生效'),
     'manybody.memory_budget_mb': dict(
         type='float', default=None, lo=1,
-        desc='ED/GPU 工作区或 PEPS 中间张量内存预算（MiB，保守估计）'),
+        desc='CPU 工作区内存预算（MiB）；旧 CUDA 配置未设比例时兼容此值'),
+    'manybody.memory_budget_fraction': dict(
+        type='float', default=None, lo=0, hi=1,
+        desc='CUDA 作业可用显存占设备物理总显存的比例（0 < 比例 ≤ 1）。'
+             '例如 0.4 表示 40%。支持 CUDA TDVP、GPU TEBD、GPU Lanczos/KPM。'),
     'manybody.dtype': dict(
         type='str', enum=['float32', 'float64'], default='float32',
         desc='GPU 多体计算精度；tdvp-cuda 对应 complex64/complex128。'
@@ -261,6 +276,13 @@ CONFIG_SCHEMA_MB = {
         type='float', default=None, lo=1e-6,
         desc='周期性落盘间隔（ns）：与 manybody.checkpoint_out 同目录，文件名带时间点，'
              '只保留最近 2 份；取消/异常时也会落一次。当前支持 tdvp-dense / tdvp-cuda。'),
+    'manybody.env_every': dict(
+        type='int', default=1, lo=1,
+        desc='**环境（LP/RP）按档保存**的间隔：1=全存（与改动前逐位一致）；k>1 时只存每 k 个，'
+             '其余在用到时从最近的已存档沿 update_LP/update_RP 现算。用来把环境显存降到 1/k，'
+             '换取更大的 χ 余量。实测（42 站点、χ=256）k=4 时峰值 −12%、时间 −14%（更快），'
+             '物理量与 k=1 **逐位相同**；因为峰值里环境只占约 12%，大头是每步的 SVD 临时量，'
+             '所以它主要用来防"χ 长满时环境撑爆"。仅 tdvp-cuda 消费。'),
     'manybody.probe_steps': dict(
         type='int', default=0, lo=0, hi=1000000,
         desc='探测模式：只跑前 N 个内部步就返回（数组按已完成帧截断，error_report.probe '

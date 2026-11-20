@@ -1020,8 +1020,7 @@ class ManyBodyPanel(QWidget):
         res = None
         aid = (result or {}).get('artifact_id')
         try:
-            from src.v2_bind import load_artifact
-            loaded = (load_artifact(self.main.app_bridge.ops.root, aid)
+            loaded = (self.main.app_bridge.ops.load_artifact(aid)
                       if aid else None)
             if loaded is not None:
                 res = loaded[1]

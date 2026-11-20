@@ -8,6 +8,51 @@ from inspect import signature
 import numpy as np
 
 
+def compact_diagnostics(result):
+    """Project reported metadata, leaving bulk diagnostics in the artifact."""
+    omitted = object()
+
+    def compact(value, depth):
+        if isinstance(value, np.generic):
+            value = value.item()
+        if value is None or isinstance(value, (bool, int)):
+            return value
+        if isinstance(value, float):
+            return value if np.isfinite(value) else None
+        if isinstance(value, complex):
+            return [compact(value.real, depth), compact(value.imag, depth)]
+        if isinstance(value, str):
+            return value if len(value) <= 1024 else omitted
+        if not depth:
+            return omitted
+        if isinstance(value, np.ndarray):
+            if value.size > 64 or value.dtype.hasobject:
+                return omitted
+            return compact(value.tolist(), depth)
+        if isinstance(value, dict) and len(value) <= 64:
+            return project(value, depth - 1)
+        if isinstance(value, (list, tuple)) and len(value) <= 64:
+            items = [compact(item, depth - 1) for item in value]
+            return omitted if any(item is omitted for item in items) else items
+        return omitted
+
+    def project(values, depth):
+        out = {}
+        for key, value in values.items():
+            item = compact(value, depth)
+            if isinstance(key, str) and item is not omitted:
+                out[key] = item
+        return out
+
+    report = result.get('error_report')
+    diagnostics = result.get('diagnostics')
+    out = {}
+    for source in (report, diagnostics):
+        if isinstance(source, dict):
+            out.update(project(source, 3))
+    return out
+
+
 def describe_result(result, calib=None, *, loss_kind='norm_drift', approximation=None):
     out = result
     n = len(calib['atoms']) if calib else int(out.get('n_atoms', out.get('n_sites', 0)))

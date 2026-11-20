@@ -62,15 +62,15 @@ def guard_local_norms(site_norms, *, backend, t_ns, chi, tol):
     return dev
 
 
-def blas_thread_limit(env_name='EL_DMRG_BLAS_THREADS'):
-    """Opt-in BLAS thread cap (process-global; no env = unchanged).
+def blas_thread_limit(env_name='EL_DMRG_BLAS_THREADS', *, default=None):
+    """BLAS thread cap (process-global); an explicit environment value overrides the default.
 
     Small tensor-network matrices are often faster with 1 thread; large ones
     with more.  The caller owns the policy through the environment variable.
     """
     import os
     from contextlib import nullcontext
-    raw = os.environ.get(env_name)
+    raw = os.environ.get(env_name, default)
     if not raw:
         return nullcontext()
     try:
@@ -286,7 +286,13 @@ def describe_drive(segments, Om, delta, n, t_max, *, n_trace=160, max_traces=3,
                              'delta0_mhz': segments.get('delta0_mhz'),
                              'tau_ns': segments.get('tau_ns'),
                              't_max_ns': segments.get('t_max_ns'),
-                             'eta_nonzero': int(np.count_nonzero(eta))}],
+                             'eta_nonzero': int(np.count_nonzero(eta)),
+                             # 预览层按旧整表的口径读这三个键；紧凑规格里
+                             # Ω/φ 是常量标量、δ 由 delta0·eta 给出，这里补上等价最大值，
+                             # 否则 preview_run 会 KeyError('omega_max')。
+                             'omega_max': abs(float(segments.get('omega_mhz') or 0.0)),
+                             'delta_max': 2.0 * abs(float(segments.get('delta0_mhz') or 0.0)),
+                             'phase_max': abs(float(segments.get('phase_rad') or 0.0))}],
                'traces': []}
     else:
         segments = list(segments or [])

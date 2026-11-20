@@ -18,10 +18,9 @@ AI 模式 `python app_entry.py --mcp` 自动打开本机只读页面。页面和
 ## 一次调用对应一张卡片
 
 - 同步 `run_sim`、后台 `submit_job`、GUI `ElOps.prepare/execute` 共用 mecha `RunRegistry` 的 `run_id`；构建失败也留下原因。
-- `RunRegistry` 是 status/progress 的唯一来源；`RunMonitorStore` 只缓存 EL 输入视图、摘要和可视化。
-- `/api/runs` 由 mecha cockpit 返回运行行并合并 `RunViewProvider.describe`；选中完成卡片后才请求 `/api/runs/<run_id>/result`。
-- 原始引擎结果完整保存在 pickle artifact，`/api/runs/<run_id>/artifact` 只提供该记录
-  已登记的存档，不开放任意路径。绘图 JSON 下载是有界预览，两者用途不同。
+- `RunRegistry` 是状态、进度、时间和产物引用的唯一来源。EL 只保存冻结的输入、模型、结果摘要与绘图预览。
+- `/api/runs` 由 mecha cockpit 返回运行行并合并 `RunViewProvider.describe`；选中卡片后，`/api/runs/<run_id>/result` 通过 `ResultRegistry` 读取模型与图表。只要存档还在，进程重启后也能读。
+- 原始引擎结果由 mecha `ArtifactStore` 保存，`/api/runs/<run_id>/artifact` 按同一条运行记录的引用下载。绘图 JSON 是有界预览，超限未保留或读取失败不影响运行状态或原始结果。
 - 页面静态文件仍来自本目录，由 cockpit 的 `static_root` 托管。
 - 页面没有演示结果回退。离线明确显示连接状态；原有真实卡片可继续查看。
 

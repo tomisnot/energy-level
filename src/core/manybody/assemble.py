@@ -2,7 +2,7 @@
 """4 维对空间 V_dd 全精确标定 + N 体装配（M0）。
 
 物理路线：
-- 每原子 2 能级 (g,r)；一对原子张成 4 维空间 [|gg⟩,|gr⟩,|rg⟩,|rr⟩]。
+- 每原子 2 能级 (g,r)；一对原子张成 4 维空间 [|gg⟩,|rg⟩,|gr⟩,|rr⟩]。
 - **一阶**：V_dd = (1/R³)Σ_qq' T_qq'(θ,φ)·d1_q⊗d2_q' 直接投影到 4 维
   （复用 static_pair 的球基张量与 ARC 偶极矩阵元，C3/交换不硬编码）。
 - **二阶**：Löwdin downfolding——模型外中间态 |m⟩（伙伴态，single_atom_basis
@@ -19,6 +19,8 @@ H4[p,q] = ⟨p|V|q⟩（注意 vdd_sparse 的存储是转置序 ⟨q|V|p⟩，�
 
 单位：能级/耦合 MHz，位置 µm，偶极 a.u.。本包只读复用 src.core，不改它。
 """
+from dataclasses import dataclass
+
 import numpy as np
 from scipy import sparse as sp
 
@@ -26,7 +28,6 @@ from .. import static_pair as _sp
 
 _DD_CONV = _sp._DD_CONV          # MHz·µm³/(a.u.)²
 _QS = (1, 0, -1)                 # T 指标 a ∈ {0,1,2} ↔ 球分量 q
-_H4_ORDER = ('gg', 'gr', 'rg', 'rr')
 
 
 # =====================================================================
@@ -89,7 +90,7 @@ def calibrate_pair(cache, single, D, E, pair4, R, theta_deg, phi_deg,
     """一对原子的 4 维有效哈密顿（MHz，复）。
 
     pair4 = ((ig_i, ig_j), (ir_i, ig_j), (ig_i, ir_j), (ir_i, ir_j))
-            ——单原子基下标 (原子1, 原子2)，顺序 [|gg⟩,|gr⟩,|rg⟩,|rr⟩]。
+            ——单原子基下标 (原子1, 原子2)，顺序 [|gg⟩,|rg⟩,|gr⟩,|rr⟩]。
     返回 dict(H4, delta1(一阶 4×4), delta2(二阶修正), info)。
     """
     N = len(single)
@@ -142,7 +143,7 @@ def decompose_pair_channels(single, D, pair4, R, theta_deg, phi_deg):
 
     ``matrix = (_DD_CONV/R**3) T[q1,q2] d1[q1]⊗d2[q2]``
 
-    投影到 ``pair4=[gg,gr,rg,rr]`` 后的 4×4 矩阵。``total`` 是所有通道
+    投影到 ``pair4=[gg,rg,gr,rr]`` 后的 4×4 矩阵。``total`` 是所有通道
     的和，应该等于 ``calibrate_pair(..., second_order=False)['delta1']``。
     这里明确只分解一阶偶极-偶极项；二阶 Löwdin 修正包含两个通道的交叉项，
     不应被误标为单一的 ``q,q'`` 通道。该 API 不绑定具体晶格、原子种类或
@@ -170,6 +171,81 @@ def decompose_pair_channels(single, D, pair4, R, theta_deg, phi_deg):
             total += matrix
     return dict(R_um=float(R), theta_deg=float(theta_deg), phi_deg=float(phi_deg),
                 channels=channels, total=total)
+
+
+def _level_pair(atom):
+    return tuple(atom['g']), tuple(atom['r'])
+
+
+@dataclass(frozen=True)
+class DipoleExchangeKernel:
+    """First-order exchange from a numerical snapshot of local transitions."""
+    _vectors: dict
+
+    def tensor(self, atom_i, atom_j):
+        """Return C such that J = sum(C * (I - 3*n*n.T))/R³, in MHz."""
+        reverse, _ = self._vectors[_level_pair(atom_i)]
+        _, forward = self._vectors[_level_pair(atom_j)]
+        return _DD_CONV * np.outer(reverse, forward).conj()
+
+    def __call__(self, atom_i, atom_j, displacement_um):
+        reverse, _ = self._vectors[_level_pair(atom_i)]
+        _, forward = self._vectors[_level_pair(atom_j)]
+        return complex(self._contract(reverse, forward, displacement_um))
+
+    def batch(self, atoms, images):
+        if not images:
+            return np.empty(0, complex)
+        reverse, forward = map(np.asarray, zip(*(self._vectors[_level_pair(a)] for a in atoms)))
+        first, second = ([getattr(b, key) for b in images] for key in ('i', 'j'))
+        return self._contract(reverse[first], forward[second], [b.displacement_um for b in images])
+
+    @staticmethod
+    def _contract(reverse, forward, displacement):
+        displacement = np.asarray(displacement, float)
+        if displacement.shape[-1:] != (3,) or not np.isfinite(displacement).all():
+            raise ValueError('dipole displacements must be finite 3D vectors')
+        distance = np.linalg.norm(displacement, axis=-1)
+        if np.any(distance == 0):
+            raise ValueError('dipole displacement must have nonzero length')
+        n = displacement / distance[..., None]
+        # Contract the Cartesian tensor in factored form, not as one 3×3
+        # temporary per image. Conjugation converts ARC's storage convention.
+        value = np.sum(np.multiply(reverse, forward), axis=-1)
+        value -= 3 * np.sum(reverse * n, axis=-1) * np.sum(forward * n, axis=-1)
+        return _DD_CONV * np.conj(value) / distance ** 3
+
+
+def dipole_exchange_kernel(cache, atoms, *, B_gauss=0.0):
+    """Prepare the ARC first-order exchange snapshot on the cache-owning thread.
+
+    Atoms use the same g/r level tuples as Rydberg calib. The returned kernel
+    sends only numerical data to workers and supports the periodic image
+    builder's batch interface. It does not calculate second-order shifts.
+    """
+    keys = list(dict.fromkeys(_level_pair(a) for a in atoms))
+    groups = dict.fromkeys(level[:3] for key in keys for level in key)
+    single = [row for n, l, j in groups
+              for row in _sp.core._group_sublevel_rows(cache, n, l, j, B_gauss)]
+
+    def row(level):
+        index = _sp.find_sublevel(single, *level)
+        if index is None:
+            raise ValueError(f'level {level!r} not found in ARC basis')
+        return single[index]
+
+    def vector(a, b):
+        if abs(a['l'] - b['l']) != 1 or abs(a['j'] - b['j']) > 1.0 + 1e-9:
+            return (0j, 0j, 0j)
+        spherical = [_sp.core.dipole_amplitude(cache, a, b, q) for q in _QS]
+        spherical = np.where(np.abs(spherical) > 1e-12, spherical, 0.0)
+        return tuple(spherical @ _sp._VDD_SPHERICAL_BASIS)
+
+    vectors = {}
+    for key in keys:
+        g, r = (row(level) for level in key)
+        vectors[key] = (vector(r, g), vector(g, r))
+    return DipoleExchangeKernel(vectors)
 
 
 # =====================================================================

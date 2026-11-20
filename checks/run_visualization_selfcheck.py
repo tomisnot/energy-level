@@ -1,19 +1,19 @@
 """Real small-system AI runs and bounded, identity-preserving Web projections."""
 import json
-import pickle
+from contextlib import ExitStack
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]))
 import numpy as np
 from mecha.surface import ExecutionContext
 from mecha_v2.engine import ElEngine
-from mecha_v2.bridge import ElOps
-from mecha_v2.run_monitor import RunMonitorStore
+from mecha_v2.bridge import V2Bridge
+from mecha.authority import Mode
+from mecha_v2.card_projection import input_view
 from mecha_v2.visualization import (project_result, project_input_view,
                                     sampled_indices, MAX_LINKS)
 from src.core import protocol
@@ -36,20 +36,22 @@ class VisualizationTests(unittest.TestCase):
     def test_real_ai_to_card_and_artifact(self):
         engine=ElEngine.__new__(ElEngine)
         engine._protocol=protocol; engine._cache=None; engine._pool=None
-        engine.run_monitor=RunMonitorStore()
-        with tempfile.TemporaryDirectory() as folder:
-            engine.artifact_writer=lambda run,res:ElOps._land(SimpleNamespace(root=Path(folder)),run,res)
+        with tempfile.TemporaryDirectory() as folder, ExitStack() as cleanup:
+            engine._el_root=Path(folder)
+            engine._schema = engine._build_schema()
+            bridge = V2Bridge._assembled(el_root=Path(folder), data_root=folder,
+                data_dir_name='.mecha', mode=Mode.OPEN, engine=engine, cache=None)
+            cleanup.callback(bridge.close)
             for want in ('','gs','thermal','dos'):
                 spec=dict(self.spec,**{'manybody.want':want,'manybody.eq_backend':'ed',
                     'manybody.betas':[.1,.3,1.], 'manybody.return_state':want in ('','gs')})
                 out=engine.run(spec,context=ExecutionContext())
                 self.assertTrue(out['ok'],out)
-                detail=engine.run_monitor.result(out['monitor_id'])
+                detail=bridge.runs.read_view(out['run_id'])
                 view=detail['visualization']
                 self.assertEqual(len(view['sites']),3)
-                self.assertEqual(view['artifact_id'],out['artifact_id'])
-                with (Path(folder)/(out['artifact_id']+'.pkl')).open('rb') as stream:
-                    _,raw=pickle.load(stream)
+                self.assertTrue(view['artifact_available'])
+                _,raw=bridge.ops.load_artifact(out['artifact_id'])
                 self.assertIn('data_schema',raw)
                 ds={d['id']:d for d in view['datasets']}
                 if not want:
@@ -65,26 +67,26 @@ class VisualizationTests(unittest.TestCase):
                     self.assertEqual(ds['rho']['kind'],'curve')
                     self.assertEqual(ds['rho']['x'][0],float(raw['energies'][0]))
                 json.dumps(view,allow_nan=False)
-                model=engine.run_monitor.model(out['monitor_id'])['model']
+                model=detail['model']
                 if not want:      # 含时演化：缺省初态是 |g…g⟩
                     self.assertEqual(model['initial_sz'],[1.0,1.0,1.0])
                     self.assertEqual(model['initial_label'],'|g…g⟩')
                 else:             # 基态/热力学不吃初态 ⇒ 不显示，也不该有 σᶻ 视图
                     self.assertIsNone(model['initial_label'])
                     self.assertNotIn('initial_sz',model)
-            poll=engine.run_monitor.snapshot()['runs']
+            poll=bridge.runs.list()
             self.assertEqual(len(poll),4)
-            self.assertTrue(all(r['has_visualization'] for r in poll))
+            self.assertTrue(all(any(ref['kind'] == 'el_visualization' for ref in r['result_refs']) for r in poll))
             self.assertNotIn('datasets',json.dumps(poll))
             # A build failure creates exactly one additional, failed card.
             with self.assertRaises(Exception):
                 engine.run(dict(self.spec,**{'manybody.calib':{'atoms':[], 'pairs':[]}}),
                            context=ExecutionContext())
-            self.assertEqual(len(engine.run_monitor.snapshot()['runs']),5)
-            self.assertEqual(engine.run_monitor.snapshot()['runs'][0]['status'],'failed')
+            self.assertEqual(len(bridge.runs.list()),5)
+            self.assertEqual(bridge.runs.list()[0]['status'],'failed')
 
     def test_run_card_role_labels(self):
-        from mecha_v2.run_monitor import _psi0_role, _want_label
+        from mecha_v2.card_projection import _psi0_role, _want_label
         self.assertEqual(_want_label({'want':'gs'}),'基态')
         self.assertEqual(_want_label({'want':'thermal'}),'有限温热力学')
         self.assertEqual(_want_label({'nbody':'many','method':'ed'}),'含时演化')
@@ -202,19 +204,23 @@ class VisualizationTests(unittest.TestCase):
         self.assertEqual([s['t0'] for s in view['drive']['segments']], [0., .5])
         self.assertEqual(view['observables']['pauli_count'], 2)
         self.assertEqual(len(view['drives_preview']), 4)
-        card = RunMonitorStore._view(run, {})
+        card = input_view(run, {})
         self.assertEqual(card['drive']['n_segments'], 2)
         self.assertEqual(card['observables']['pauli_count'], 2)
 
     def test_projection_failure_does_not_fail_physics(self):
-        store=RunMonitorStore()
-        rid=store.begin()
-        with patch('mecha_v2.run_monitor.project_result',side_effect=ValueError('bad plot metadata')):
-            store.finish(rid,summary=dict(ok=True),raw=dict(t=[0.,1.]))
-        record=store.snapshot()['runs'][0]
-        self.assertEqual(record['status'],'completed')
-        self.assertFalse(record['has_visualization'])
-        self.assertIn('bad plot metadata',record['projection_error'])
+        from mecha_v2.results import CardStore
+        rid = 'run-' + 'a'*16
+        with tempfile.TemporaryDirectory() as folder:
+            cards = CardStore(folder)
+            cards.begin(rid, {})
+            with patch('mecha_v2.results.project_result',side_effect=ValueError('bad plot metadata')):
+                self.assertFalse(cards.publish(rid, dict(ok=True), dict(t=[0.,1.])))
+            detail = cards.read_card(rid)
+            self.assertTrue(detail['summary']['ok'])
+            self.assertIsNone(detail['visualization'])
+            self.assertEqual(detail['preview']['status'], 'projection_failed')
+            self.assertEqual(detail['preview']['message'], 'bad plot metadata')
 
 
 if __name__=='__main__':

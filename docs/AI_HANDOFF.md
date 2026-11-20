@@ -15,7 +15,7 @@
 | 端口 | 读仓库根下 `.mcp-port` / `.monitor-port` / `.control-port`，**每次重启都会变**；运行页面就在 `.monitor-port` |
 | 配置 | `el_query_params`（权威清单）→ `el_set_config`；持久化在 `.mecha-v2/journal.jsonl`，重启后保留 |
 | 卡片 | 运行事实在 mecha `.mecha-v2/runs/`；EL 领域视图缓存 `.mecha-v2/run-cards/<run_id>.{meta,viz}.json`；页面由 mecha cockpit 提供 |
-| 模型 | `manybody.calib`（atoms + pairs 的 V/J/A）是**唯一输入**；文件/ARC 由 `build_calib` 先转成它 |
+| 模型 | RunSpec 只消费行内 `manybody.calib`。正式提交若只给 `manybody.build`，提交端先用与 `build_calib` 相同的构造器解析文件或 ARC |
 | 长任务 | `el_submit_job` → 返回 `run_id` → DSH 后台 job → 终态通知；用 `el_read_job(run_id)` 查询（不要用 `run_sim` 跑分钟级作业） |
 | 判据 | `python run_checks.py`（主干 smoke，<1 min）；`--cascade` 失败再展开 core |
 | 多体开发/取舍 | [多体开发纲领](多体开发纲领.md)（长期）；施工排期见 [施工规划](施工规划-多体观测量与共享内核.md) |
@@ -38,7 +38,7 @@
 
 ```powershell
 # 1) 状态（state 必须是 ready）
-(Get-Content "D:\code-nosync\mecha\_mecha_runtime\state.json" -Raw | ConvertFrom-Json).children |
+(Get-Content "../mecha/_mecha_runtime/state.json" -Raw | ConvertFrom-Json).children |
   Where-Object { $_.id -eq 'EL' } | Select-Object state,port,ready
 
 # 2) 端口文件（重启后端口会变，永远读文件）
@@ -48,7 +48,7 @@ Get-Content .mcp-port,.monitor-port
 curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<monitor-port>/"   # 期望 200
 ```
 
-轮询时给 5–10 秒；`starting` 是正常中间态。若 `state=failed` 或 `last_error` 非空，去读 `D:\code-nosync\mecha\_mecha_runtime\logs\EL.log`。
+轮询时给 5–10 秒，`starting` 是正常中间态。若 `state=failed` 或 `last_error` 非空，读取 mecha 工作区的 `_mecha_runtime/logs/EL.log`。
 
 ### 1.3 改了 EL 源码之后
 
@@ -104,7 +104,7 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<monitor-port>/"   # 期�
 
 ### 3.2 不在 RunSpec 里的键
 
-多体只认 `manybody.calib`；字段表/ARC 参数不是 RunSpec 输入，文件名与 ARC 参数先由
+RunSpec 只认 `manybody.calib`；字段表/ARC 参数不是 RunSpec 输入，文件名与 ARC 参数先由
 `el_build_calib` 转成数。多体运行**不读** `field.*`——B 场只属于单/两体，或 ARC 构造器。
 - 周期边界不是引擎开关：把像求和算进 `pairs` 的 J 值即可（项目侧 `calib_build.from_positions(periods_um=…, images=…)` 就是干这个的）。
 
@@ -181,7 +181,7 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<monitor-port>/"   # 期�
 
 - 结果对象是 `data_schema.quantities/axes` 描述的数组集合：`n_atom`（逐原子占据）、`corr`（连通占据关联）、`evals`、`spectral`（源态谱）、`E/C/F`（热力学）等；标量进卡片 metrics。
 - 摘要（`run_sim` / `read_job` 返回）只给标量 + 少量数组；**完整数据在 artifact**：`/api/runs/<run_id>/artifact`。
-- 卡片状态来自 mecha `RunRegistry`；EL 领域视图缓存为 `.mecha-v2/run-cards/<run_id>.meta.json` + `.viz.json`。页面 `/api/runs` 由 mecha cockpit 从 RunRegistry 列出并合并 RunViewProvider。
+- 卡片状态来自 mecha `RunRegistry`；EL 只在 `run-cards` 下保存领域快照、模型和绘图预览；通过 `ResultRegistry` 读取，原始结果由 mecha `ArtifactStore` 管理。页面 `/api/runs` 由 mecha cockpit 从 RunRegistry 列出并合并 RunViewProvider。
 - 卡片输入区有一个 **模型来源** 行：`显式 calib（不碰 ARC）` / `calib 文件引用` / `ARC 标定（真实原子）`。三者**最终都汇成同一种 calib** 进 RunSpec——ARC 只是 calib 的生产者，不是并列的执行路径。
 - 非 ARC 运行不显示「磁场 B」与「具体能级」两栏（那是 ARC 路的概念）；初态显示人话（如 `置换扇区 sign=-1（投影权重 0.5）→ MPS`），相互作用显示 `I2（交换 J）` 这类译名。
 - 卡片输入区几何取**本次运行的 calib**；节点数值在 24–48 站点且半径 ≥7px 时显示；色标默认按数据实际范围，可切回语义范围（占据 0–1 / 自旋 ±1）。
@@ -194,7 +194,8 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<monitor-port>/"   # 期�
 - 分钟级以上的作业一律 `el_submit_job`（立刻返回 `run_id`），DSH 会把它桥成后台 job 并在终态通知里带结果；`el_read_job(run_id)` 查询。
 - 分段/验步长：`manybody.checkpoint_out` 落原生 MPS（tenpy / tdvp-dense），下一段用
   `manybody.psi0_checkpoint` 接续；文件在 `<cwd>/.mecha-v2/checkpoints/`，order/charge 必须与本次一致。
-- EL 内部作业**串行**；`el_cancel_job` 在下一个步边界生效，已结束的取消无副作用。
+- `el_submit_job` 的后台作业可并发，每次冻结配置并在独立计算进程运行。用对应 `run_id` 查进度或取消。取消在求解器检查取消信号时生效。
+- CUDA 作业用 `manybody.memory_budget_fraction`（如 `0.4`）按执行设备的总显存设每进程上限。它不预留显存，同卡并发要给其他作业和驱动留余量。
 - 不要用 `run_sim` 跑长作业（会占住调用通道），也不要轮询得太密。
 
 ---
@@ -314,7 +315,7 @@ GET http://127.0.0.1:<monitor-port>/api/operations/<operation_id>
 | 引擎算法清单与边界 | `docs/多体接口与维护约定.md`、`docs/引擎能力边界.md` |
 | MPS 分析与资源契约 | `docs/有限MPS分析与资源契约.md` |
 | 改代码的约定 | `docs/开发者指南.md` |
-| 本轮数值进展与后续计划（项目侧） | `D:\desktop\数值尝试\01_QED3_质量形变与禁闭动力学\PLAN_20261031.md` |
+| 本轮数值进展与后续计划（项目侧） | QED3 质量形变与禁闭动力学研究项目的 `PLAN_20261031.md` |
 
 ---
 

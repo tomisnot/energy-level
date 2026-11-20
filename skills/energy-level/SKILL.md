@@ -122,7 +122,7 @@ set_drive(src=…, tgt=…, rabi_mhz=1.0, pulse="pi2", atom="B")
 
 - 位置 µm、能量/耦合 MHz、时间 ns；`V` 必须实数；`J/A` 可为复，JSON 里用字符串 `"0.7+0.2j"`（或实数）。
 - **没有 `terms` 输入**：V≠0→I1、J≠0→I2、A≠0→I3；不用的通道写精确 `0.0`。
-- 文件/ARC 不是 RunSpec 写法：用 `build_calib` 转成 calib。
+- RunSpec 接收行内 calib。正式提交若只给 `manybody.build`，提交端会先用同一构造器解析文件或 ARC。
 
 ```jsonc
 // 文件（读 <EL>/.mecha-v2/calib/ 下的 JSON）
@@ -134,7 +134,7 @@ build_calib(build={"source":"arc",
 ```
 
 直接 `set_config("manybody.calib", {...})` 也能写，但大 calib 的 `before` 会全量回显；
-换模型优先 `build_calib`。`manybody.build` 是构造器入参，运行时不读。
+换模型可用 `build_calib` 同时更新装配入参和结果。若已经有 `manybody.calib`，只改 `manybody.build` 不会替换它。
 
 ## 6. 多体时间演化
 
@@ -177,6 +177,7 @@ run_sim()
   24 点长程 `swap-tebd` 仍是 O(pair×distance) SVD，不建议当扫描工具。
 - `manybody.pauli_strings`：见 §9。
 - `manybody.chi_max/truncerr/max_sweeps/mps_order/mps_dtype/mps_diagnostics/return_state/memory_budget_mb/dtype/device/krylov_dim`：MPS/资源选项。
+- 支持的 CUDA 后端用 `manybody.memory_budget_fraction` 设置单作业显存比例。比例按实际 GPU 的总显存换算。例如 `0.4` 对应 40%，并发时记得给其他作业和驱动留余量。CPU 工作区继续用 `memory_budget_mb`。
   `truncerr` 在 float32 下低于 1e-6 会被自动提到 1e-6（complex64 噪声底约 1e-7）并写 warning；
   `svd_device` 缺省 **cuda**（同任务约快 4.6×），CPU 只在 complex128 大 χ 时可能更快。
 - `manybody.probe_steps`：只跑前 N 个内部步，回 `error_report.probe`（真实 χ 序列与每步耗时）——
@@ -289,9 +290,11 @@ cancel_job(run_id)              // 协作式；以 read_job 终态为准
 - **分段跑 / 验步长**（原生态交接，只接含时、只支持 tenpy 与 tdvp-dense）：
   `set_config("manybody.solver","tdvp")` → `set_config("manybody.checkpoint_out","seg_a.h5")`
   → `set_config("dynamic.t_max",<段长>)` → `run_sim`；下一段用
-  `set_config("manybody.psi0_checkpoint","seg_a.h5")` 并从 `dynamic.t_max` 重跑同一段。
-  文件在 `<cwd>/.mecha-v2/checkpoints/`（`EL_CHECKPOINT_DIR` 可改根），**已存在拒绝覆盖**，
-  order/charge 与本次不符会报错（不重排）。"验收敛"= 同一段用两个步长各跑一遍、比较两个 checkpoint。
+  `set_config("manybody.psi0_checkpoint","seg_a.h5")`，清空 `checkpoint_out` 或改用新文件名，
+  并指定下一段时长与驱动。优先选择上次执行的设备，从回执的 `checkpoints` 获取实际目录和相对文件名。
+  本机目录默认是 `<cwd>/.mecha-v2/checkpoints/`（`EL_CHECKPOINT_DIR` 可改根），远程使用与源码版本独立的目录。
+  遇 `checkpoint_not_found`，核对源设备，用脚本或 SCP 将可信 HDF5 放到报错给出的目标路径后再提交。
+  **已存在拒绝覆盖**，order/charge 不符会报错（不重排）。"验收敛"= 同一段用两个步长各跑一遍、比较两个 checkpoint。
 - `run_sim` 回执 `artifact_id`/`monitor_id`；artifact 在
   `http://127.0.0.1:<.monitor-port>/api/runs/<run_id>/artifact`（pickle 的 `(meta,res)`）。
 - 运行卡片是只读投影，不能创建/重跑/删除运行；页面和 API 在 `.monitor-port`，由 mecha cockpit 承载，EL 不再单独启动 `.run-monitor-port`。

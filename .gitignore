@@ -50,3 +50,11 @@ _mecha_runtime/
 .control-port
 
 SCNet_SSH/
+
+# Machine-local SSH device selection (including older HTTP config)
+/remote_compute/devices.json
+/remote_compute/client.json
+/remote_compute/runtime/
+
+# Local benchmark/runtime dumps
+.tmp_digest/

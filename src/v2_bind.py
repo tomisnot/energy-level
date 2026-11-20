@@ -40,22 +40,7 @@ mecha `2722f58`）——本文件只留 EL 侧的两件事：把 `V2Bridge` 适�
 from __future__ import annotations
 
 import os
-import pickle
 from pathlib import Path
-
-
-def load_artifact(root, aid):
-    """v2 artifact 读取（模块函数，兼容 GUI 的 `load_artifact(ops.root, aid)`）。
-
-    返回 (labels, arrays, manifest) 三元组——GUI 取 [1]（arrays）绘图，与 v1
-    mecha.ops.load_artifact 的元组形状对齐。
-    """
-    path = Path(root) / f"{aid}.pkl"
-    if not path.exists():
-        return None
-    with path.open("rb") as f:
-        labels, arrays = pickle.load(f)
-    return (labels, arrays, {})
 
 
 #: 产物目录的磁盘保留预算（默认 1 GiB，可用 EL_ARTIFACT_BUDGET_BYTES 覆盖）。
@@ -278,11 +263,6 @@ def make_v2_bridge(el_root, *, data_root=None, data_dir_name=".mecha-v2",
             static_root=Path(el_root) / 'web' / 'run_monitor')
         bridge._monitor_endpoint = endpoint
         bridge._monitor_port = endpoint.port
-        # EL 领域卡片视图仍缓存在 run-cards；状态/进度由 RunRegistry 提供。
-        try:
-            bridge.run_monitor.configure(Path(el_root) / ".mecha-v2" / "run-cards")
-        except OSError as exc:
-            print(f"[v2_bind] 运行卡片目录不可用（仅内存视图）：{exc}", flush=True)
         print(f"[v2_bind] MCP 服务器 :{port}/mcp（工具经同一道 Gate）；"
               f"只读观察 :{endpoint.port}（发现文件 {Path(mpf).name}；含运行页面）")
     return bridge

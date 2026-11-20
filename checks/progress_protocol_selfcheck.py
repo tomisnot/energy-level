@@ -50,17 +50,6 @@ C.check('default=0 → 准备权重',
 C.check('default=1 → 计算权重',
         abs(overall([1.0, 0, ""], 1) - (PHASES[0][1] + PHASES[1][1])) < 1e-12)
 
-# 监视层：同一个数组在 web 侧算出的百分比必须与协议一致
-from mecha_v2.run_monitor import RunMonitorStore
-store = RunMonitorStore()
-rid = store.begin(config={})
-store.attach_progress(rid, arr)
-snap = store.snapshot()['runs'][0]
-C.group('监视层与协议同源', [
-    ('100%', abs(snap['progress'] - 100.0) < 0.05),
-    ('阶段名直接透出', snap['stage'] == '收尾'),
-])
-
 # 真引擎冒烟：至少要有多次进度事件，不能整条只有一个点
 import numpy as np
 from src.core.manybody.engine_ed import evolve_manybody

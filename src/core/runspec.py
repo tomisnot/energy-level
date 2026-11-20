@@ -513,13 +513,18 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
         _w = str(p.get('manybody.want') or '').lower()
         if _w in ('gs', 'thermal', 'dos', 'spectrum'):
             from .manybody.eq_engine import build_equilibrium
-            return build_equilibrium(cache, p, want=_w,
+            run = build_equilibrium(cache, p, want=_w,
                                      method=(p.get('manybody.eq_backend')
                                              or p.get('manybody.solver')),
                                      betas=p.get('manybody.betas'))
-        from .manybody.runspec_mb import build_run_manybody
-        return build_run_manybody(cache, p, pump=pump, method=method,
-                                  diag=diag, t_grid=t_grid)
+        else:
+            from .manybody.runspec_mb import build_run_manybody
+            run = build_run_manybody(cache, p, pump=pump, method=method,
+                                     diag=diag, t_grid=t_grid)
+        fraction = p.get('manybody.memory_budget_fraction')
+        if fraction is not None:
+            run['memory_budget_fraction'] = fraction
+        return run
     is_pair = (mode == 1) if two_body is None else bool(two_body)
 
     warnings = []
@@ -658,6 +663,36 @@ def summarize_run(run):
 # 引擎调度 —— **唯一分派点**
 # =====================================================================
 def evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
+    """Run a RunSpec, resolving any CUDA budget on the executing device."""
+    fraction = run.get('memory_budget_fraction')
+    options = dict(progress_arr=progress_arr, log=log, cache=cache, cancel=cancel)
+    if fraction is None:
+        return _evolve_run(run, **options)
+
+    from .manybody.backends import ConfigConflict
+    from .manybody.resources import cuda_memory_budget
+    equilibrium = run.get('equilibrium')
+    supported = (('gpu-lanczos', 'gpu-kpm') if equilibrium
+                 else ('tdvp-cuda', 'tebd-gpu', 'swap-tebd-gpu'))
+    if run['method'] not in supported:
+        raise ConfigConflict(
+            'manybody.memory_budget_fraction 只适用于 %s；当前后端为 %s'
+            % ('、'.join(supported), run['method']),
+            keys=('manybody.memory_budget_fraction',))
+    kwargs = run.get('engine_kwargs') or {}
+    device = (run.get('device') if equilibrium else kwargs.get('device')) or 'cuda'
+    with cuda_memory_budget(device, fraction) as budget:
+        if equilibrium:
+            effective = {**run, 'memory_budget_mb': budget['memory_budget_mb']}
+        else:
+            effective = {**run, 'engine_kwargs': {**kwargs, 'memory_budget_mb': budget['memory_budget_mb']}}
+        result = _evolve_run(effective, **options)
+        if result is not None:
+            result['error_report'] = {**(result.get('error_report') or {}), **budget}
+        return result
+
+
+def _evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
     """RunSpec → 引擎结果 dict。
 
     这是全仓**唯一**的 method×n_body 分派点（引擎函数由 `_ENGINE_TABLE` 给出）。
@@ -682,7 +717,7 @@ def evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
         # 分派键用 want（→run_equilibrium）；run['method'] 存的是后端（ed/kpm/dmrg/...）。
         if run.get('equilibrium'):
             fn = engine_fn(run.get('want', 'gs'), 'many')
-            return fn(run, progress_arr=progress_arr, log=log)
+            return fn(run, progress_arr=progress_arr, log=log, cancel=cancel)
         # 多体含时：唯一分派表取 engine_fn(meth,'many')；分支只备料（透传 calib/驱动/psi0）
         fn = engine_fn(meth, 'many')
         # 取消令牌是**调用期参数**，不是选项：它内部持有 threading.Event（带 Lock），
@@ -785,6 +820,17 @@ def result_labels(run, res):
 
 
 def result_summary(run, res, top_n=8, want_labels=None):
+    """Shared result receipt for local callers, the GUI and remote jobs."""
+    out = _result_summary(run, res, top_n, want_labels)
+    if res is not None:
+        from .manybody.results import compact_diagnostics
+        diagnostics = compact_diagnostics(res)
+        if diagnostics:
+            out['diagnostics'] = diagnostics
+    return out
+
+
+def _result_summary(run, res, top_n=8, want_labels=None):
     """结果 → 紧凑摘要（不搬大数组）：top-N 平均布居 + 终态布居。
 
     want_labels：可选标签片段列表 → 额外回传匹配项的**终态布居**（A6 口径）。
@@ -884,12 +930,26 @@ def _equilibrium_summary(run, res):
     n = int(run.get('n_atoms') or res.get('n_sites') or 0)
     out = {'ok': True, 'equilibrium': True, 'want': want,
            'backend': res.get('backend'), 'n_atoms': n,
-           'dim': int(run.get('dim') or (1 << n) if n else 0)}
+           'dim': None if res.get('infinite') else int(run.get('dim') or (1 << n) if n else 0)}
     from .manybody.results import summarize_result
     summ = summarize_result(res)
     out['summary'] = summ
     r6 = lambda v: round(float(v), 6)          # noqa: E731
     if want == 'gs':
+        if res.get('infinite'):
+            out.update(infinite=True, E_per_site=float(res['E_per_site']),
+                       E_per_cell=float(res['E_per_cell']))
+            if res.get('performance'):
+                out['performance'] = res['performance']
+            if cut := res.get('schmidt'):
+                out['schmidt'] = {k: cut[k] for k in (
+                    'cut', 'side', 'q_mean', 'excitation_per_charge', 'excitation_unit', 'entropy', 'chi')
+                    if k in cut}
+            if path := res.get('pump'):
+                out['pump'] = dict(delta_Q=path['delta_Q'], cut=path['cut'],
+                                   branch_status=path['branch_status'], **path['stats'])
+                if 'checkpoint' in path:
+                    out['pump']['checkpoint'] = path['checkpoint']
         for path in ('E0', 'gap', 'chi', 'S'):
             entry = summ.get(path)
             if entry:

@@ -250,15 +250,13 @@ for name in TIME_BACKENDS:
                     for axis in quantity['axes']))
 
 # The persistence boundary must retain data semantics and optional results.
-import pickle
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
-from mecha_v2.bridge import ElOps
+from checks.checklib import bind_test_results
 with tempfile.TemporaryDirectory() as folder:
-    aid=ElOps._land(SimpleNamespace(root=Path(folder)),dict(labels=['site0','site1','site2']),r)
-    with (Path(folder)/(aid+'.pkl')).open('rb') as stream:
-        _labels,stored=pickle.load(stream)
+    _, el = bind_test_results(folder)
+    aid = el.store_artifact(dict(labels=['site0','site1','site2']), r)
+    _labels, stored = el.load_artifact(aid)
     C.check('artifact roundtrip retains projected basis, descriptors and all engine fields',
             stored.keys()==r.keys() and np.array_equal(stored['basis_states'],r['basis_states'])
             and stored['data_schema']==r['data_schema'])

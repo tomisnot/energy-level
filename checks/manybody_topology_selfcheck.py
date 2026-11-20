@@ -29,6 +29,55 @@ def qzw(tx, ty):
 r = fukui_chern(qzw, grid=(12, 12))
 assert abs(abs(r['chern_rounded']) - 1) == 0, r
 assert r['min_link_overlap'] > 0.9, r
+calls = []
+
+
+def rank_two(tx, ty):
+    calls.append((tx, ty))
+    frame = np.zeros((4, 2), complex)
+    frame[:2, 0] = frame[2:, 1] = qzw(tx, ty)
+    return frame
+
+
+plain = fukui_chern(rank_two, (12, 10))
+expected_points = calls.copy()
+calls.clear()
+rng = np.random.default_rng(32)
+
+
+def rotated_rank_two(tx, ty):
+    unitary, _ = np.linalg.qr(rng.normal(size=(2, 2)) + 1j * rng.normal(size=(2, 2)))
+    return rank_two(tx, ty) @ unitary
+
+
+stream = fukui_chern(rotated_rank_two, (12, 10), streaming=True)
+assert calls == expected_points and len(calls) == 120
+assert stream['chern_rounded'] == 2 * r['chern_rounded']
+for key in ('curvature', 'link_min_singular_values', 'link_determinant_abs'):
+    np.testing.assert_allclose(stream[key], plain[key], atol=1e-13)
+assert stream['min_link_singular_value'] > stream['min_link_overlap'] > 0.8
+
+# Constant sampled state with a winding U(1) seam. A valid directed closure
+# must see the transition function even though the interior states are equal.
+def sew_x(ty, frame):
+    return np.exp(1j * ty) * frame
+
+
+periodic = lambda tx, ty: np.array([1., 0.])
+assert fukui_chern(periodic, streaming=True)['chern_rounded'] == 0
+for streaming in (False, True):
+    sewn = fukui_chern(periodic, streaming=streaming, sewing=(sew_x, None))
+    assert sewn['chern_rounded'] == -1
+    np.testing.assert_allclose(sewn['link_determinant_abs'], 1.)
+    np.testing.assert_allclose(sewn['link_min_singular_values'], 1.)
+
+try:
+    fukui_chern(periodic, sewing=(lambda ty, frame: 2 * frame, None))
+except ValueError as exc:
+    assert 'sewing' in str(exc)
+else:
+    raise AssertionError('未拒绝非等距的边界缝合')
+
 flux = loop_flux([
     {'i': 0, 'j': 1, 'J': np.exp(0.2j)},
     {'i': 1, 'j': 2, 'J': np.exp(0.3j)},

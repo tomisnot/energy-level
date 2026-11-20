@@ -3,7 +3,7 @@
 
 守三件事：
 
-1. `mecha_v2/tools.py` 里 `define_tool(name=...)` 注册的名字，与
+1. EL 工具注册表投影到 MCP 的名字，与
    `skills/energy-level/SKILL.md` 的「工具清单」表**集合相等**（另加宿主注入的
    `read_write_authority`）；
 2. `.dsh/skills/energy-level/SKILL.md` 是权威文件的镜像是同一份内容（symlink 或逐字节）；
@@ -11,37 +11,30 @@
 
 这是文档与注册表的机械一致性检查，不评价措辞。
 """
-import ast
-import os
 import sys
 from pathlib import Path
+from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from checks.checklib import Checker
+from mecha.surface import Surface
+from mecha_v2.tools import build_tool_registry
 
 C = Checker('skill_mcp_contract')
 
-TOOLS_PY = ROOT / 'mecha_v2' / 'tools.py'
 SKILL = ROOT / 'skills' / 'energy-level' / 'SKILL.md'
 MIRROR = ROOT / '.dsh' / 'skills' / 'energy-level' / 'SKILL.md'
 ALIAS = ROOT / '.dsh' / 'skills' / 're0-mecha' / 'SKILL.md'
 
 
 def registered_tools():
-    tree = ast.parse(TOOLS_PY.read_text(encoding='utf-8'))
-    names = set()
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        func = node.func
-        if not (isinstance(func, ast.Name) and func.id == 'define_tool'):
-            continue
-        for kw in node.keywords:
-            if kw.arg == 'name' and isinstance(kw.value, ast.Constant):
-                names.add(str(kw.value.value))
-    return names
+    with TemporaryDirectory() as folder:
+        engine = SimpleNamespace(_el_root=Path(folder), schema=lambda: {'settable_keys': ()})
+        registry = build_tool_registry(engine, None, Surface(), None, None, None)
+        return {tool['name'] for tool in registry.schemas()}
 
 
 def skill_tools():

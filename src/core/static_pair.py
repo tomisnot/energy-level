@@ -161,6 +161,11 @@ def pair_indices(single, m_total=None, energy_window_mhz=None,
 
 
 # ---------------- 偶极-偶极相互作用 ----------------
+_SPH = 1.0 / np.sqrt(2)
+_VDD_SPHERICAL_BASIS = np.array([[-_SPH, -1j * _SPH, 0.0], [0.0, 0.0, 1.0],
+                                 [_SPH, -1j * _SPH, 0.0]])
+
+
 def _dipole_sparse(cache, single, q, progress=None):
     """单原子偶极矩阵 D_q（N×N，CSR）：D_q[i,i2] = ⟨i2|d_q|i⟩（a.u.）。
 
@@ -200,9 +205,7 @@ def _vdd_tensor(theta_deg, phi_deg):
     th, ph = np.deg2rad(theta_deg), np.deg2rad(phi_deg)
     n = np.array([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
     G = np.eye(3) - 3.0 * np.outer(n, n)
-    s = 1.0 / np.sqrt(2)
-    E = [np.array([-s, -1j * s, 0.0]), np.array([0.0, 0.0, 1.0]),
-         np.array([s, -1j * s, 0.0])]          # e_{+1}, e_0, e_{-1}
+    E = _VDD_SPHERICAL_BASIS
     T = np.empty((3, 3), complex)
     for a in range(3):
         for b in range(3):

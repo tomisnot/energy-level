@@ -1,159 +1,222 @@
-"""References for raw results, retained cards and visualization projections.
-
-Artifact integrity and metadata are delegated to mecha's ArtifactStore; this
-module only keeps EL's domain decoding and card summaries.
-"""
-
+"""Publish EL domain views and resolve them for mecha's runs and results."""
 import json
 import pickle
 import re
 import time
+from pathlib import Path
 
 from mecha.errors import MechaError
+from mecha.persistence import atomic_bytes, atomic_json, file_access, read_json
 from mecha.results import ArtifactResultProvider
 
-_ARTIFACT_ID = re.compile('[a-f0-9]{12}')
-_CARD_ID = re.compile('run-[a-f0-9]{12,16}')
-_CARD_FIELDS = ('id', 'status', 'stage', 'method', 'want', 'n_atoms', 'actor',
-                'createdAt', 'progress', 'operation_id', 'artifact_id',
-                'has_visualization', 'input_version', 'result_version')
+from .card_projection import input_view, jsonable
+from .visualization import model_view, project_result
+
+_CARD_ID = re.compile(r'run-[0-9a-f]{16}')
 
 
-def _read_json(path):
-    return json.loads(path.read_text(encoding='utf-8'))
+class CardStore:
+    """Disk-backed physical snapshots. Never stores run lifecycle or progress."""
+    def __init__(self, root, *, max_preview_bytes=8 * 1024**2,
+                 max_preview_disk_bytes=1024**3):
+        self.root = Path(root)
+        self.max_preview_bytes = max_preview_bytes
+        self.max_preview_disk_bytes = max_preview_disk_bytes
 
+    def path(self, run_id, part):
+        if not isinstance(run_id, str) or not _CARD_ID.fullmatch(run_id):
+            raise ValueError('invalid run identity')
+        return self.root / f'{run_id}.{part}.json'
 
-def _card_summary(value):
-    out = {key: value[key] for key in _CARD_FIELDS if key in value}
-    summary = value.get('summary')
-    if isinstance(summary, dict):
-        for key in ('artifact_id', 'result_ref'):
-            if key in summary:
-                out[key] = summary[key]
-    return out
-
-
-def bind_results(software, bridge):
-    engine = bridge._engine
-    engine.results = software.results
-    store = bridge.run_monitor
-    store.configure(software.layout.data_dir / 'run-cards')
-    monitor = getattr(software, 'monitor', None)
-    store.configure_runs(getattr(software, 'runs', None))
-    if monitor is not None and hasattr(monitor, 'query_operation'):
-        store.configure_operation_query(monitor.query_operation)
-    provider = ArtifactResultProvider(software.artifacts)
-
-    def artifact_describe(ref):
-        aid = str(ref.get('id') or '')
-        if not _ARTIFACT_ID.fullmatch(aid):
-            raise ValueError('invalid artifact identity')
-        value = dict(provider.describe(ref))
-        value.setdefault('id', aid)
-        return value
-
-    def artifact_verify(ref):
-        value = dict(provider.verify(ref))
-        value.setdefault('id', str(ref.get('id') or ''))
-        return value
-
-    def artifact_read(ref):
-        return pickle.loads(provider.read(ref))
-
-    def card_meta(ref):
-        rid = str(ref.get('id') or '')
-        if not _CARD_ID.fullmatch(rid):
-            raise ValueError('invalid card identity')
-        path = store._meta_path(rid)
-        if path is None or not path.is_file():
-            return rid, None
-        value = _read_json(path)
-        if value.get('id') != rid:
+    def meta(self, run_id):
+        value = read_json(self.path(run_id, 'meta'))
+        if value.get('id') != run_id:
             raise ValueError('card identity mismatch')
-        return rid, value
-
-    def card_describe(ref):
-        rid, value = card_meta(ref)
-        if value is None:
-            return {'availability': 'missing', 'id': rid}
-        out = {'availability': 'available', 'id': rid,
-               'metadata': _card_summary(value)}
-        if ref.get('kind') == 'el_visualization':
-            payload = store._viz_path(rid)
-            if payload is None or not payload.is_file():
-                out['availability'] = 'partial'
-            else:
-                out['visualization_size'] = payload.stat().st_size
-        return out
-
-    def card_read(ref):
-        rid, value = card_meta(ref)
-        if value is None:
-            raise MechaError('卡片不存在', kind='result_unavailable')
-        if ref.get('kind') == 'el_visualization':
-            payload = store._viz_path(rid)
-            if payload is None or not payload.is_file():
-                raise MechaError('可视化载荷缺失', kind='result_unavailable')
-            return _read_json(payload)
         return value
 
-    software.results.register('el_artifact', describe=artifact_describe,
-                              read=artifact_read, verify=artifact_verify)
-    software.results.register('el_card', describe=card_describe, read=card_read)
-    software.results.register('el_visualization', describe=card_describe,
-                              read=card_read)
+    def begin(self, run_id, config):
+        atomic_json(self.path(run_id, 'meta'), dict(id=run_id, run=input_view({}, config),
+                    input_version=0, result_version=0, preview={'status': 'pending'}))
 
-    class _CardView:
-        def describe(self, record):
-            rid, value = card_meta(record.get('view_ref') or {})
-            value = value or {}
-            out = _card_summary(value)
-            # Map the neutral run status to the page vocabulary; stage/progress
-            # remain from RunRegistry.
-            status = record.get('status')
-            out['status'] = ('completed' if status == 'succeeded'
-                             else 'running' if status in ('accepted', 'running')
-                             else status)
-            out['stage'] = record.get('stage') or out.get('stage', '')
-            progress = record.get('progress') or {}
-            if progress.get('fraction') is not None:
-                out['progress'] = round(100.0 * float(progress['fraction']), 1)
-            elif status in ('succeeded', 'failed', 'cancelled'):
-                out['progress'] = 100.0
+    def input(self, run_id, prepared):
+        value = self.meta(run_id)
+        view = prepared['view']
+        try:
+            model = model_view(prepared['calib'])
+            if model is not None:
+                if prepared['initial_sigma_z'] is not None:
+                    model['initial_sz'] = prepared['initial_sigma_z']
+                model['initial_label'] = view.get('psi0_label')
+                atomic_json(self.path(run_id, 'model'), jsonable(model))
+        except (TypeError, ValueError, OSError) as exc:
+            value['input_projection_error'] = str(exc)
+        value.update(run=view, input_version=1)
+        atomic_json(self.path(run_id, 'meta'), value)
+
+    def publish(self, run_id, summary, raw):
+        value = self.meta(run_id)
+        preview = {'status': 'no_result'}
+        if raw is not None:
+            try:
+                projection = jsonable(project_result(value['run'], raw))
+                projection.pop('model', None)
+                data = json.dumps(projection, ensure_ascii=False, allow_nan=False).encode('utf8')
+            except Exception as exc:
+                preview = {'status': 'projection_failed', 'message': str(exc)}
             else:
-                out.pop('progress', None)
-            for key in ('run', 'result', 'summary', 'createdAt', 'reason',
-                        'operation_id'):
-                if key in value:
-                    out[key] = value[key]
-            created = record.get('created_at')
-            if created:
-                finished = record.get('finished_at')
-                end = float(finished) if finished else time.time()
-                out['elapsed'] = f"{max(0.0, end - float(created)):.1f}s"
-            elif 'elapsed' in value:
-                out['elapsed'] = value['elapsed']
-            return out
+                if len(data) > self.max_preview_bytes:
+                    preview = {'status': 'not_retained', 'message': '绘图数据超过预览大小上限'}
+                else:
+                    try:
+                        atomic_bytes(self.path(run_id, 'viz'), data)
+                    except OSError as exc:
+                        preview = {'status': 'write_failed', 'message': str(exc)}
+                    else:
+                        preview = {'status': 'available'}
+        value.update(result=jsonable(summary), result_version=1, preview=preview)
+        atomic_json(self.path(run_id, 'meta'), value)
+        if preview['status'] == 'available':
+            self._prune_previews()
+        return self.path(run_id, 'viz').is_file()
+
+    def _prune_previews(self):
+        with file_access(self.root / 'previews'):
+            files = [(p.stat(), p) for p in self.root.glob('*.viz.json')]
+            total = sum(stat.st_size for stat, _ in files)
+            for stat, path in sorted(files, key=lambda entry: entry[0].st_mtime_ns):
+                if total <= self.max_preview_disk_bytes:
+                    break
+                path.unlink()
+                total -= stat.st_size
+
+    def read_preview(self, run_id):
+        return read_json(self.path(run_id, 'viz'))
+
+    def read_card(self, run_id):
+        meta = self.meta(run_id)
+        preview = meta.get('preview') or {'status': 'unavailable'}
+        visualization = None
+        try:
+            visualization = self.read_preview(run_id)
+        except FileNotFoundError:
+            if preview['status'] == 'available':
+                preview = {'status': 'not_retained', 'message': '绘图预览文件已不在存档中'}
+        except (ValueError, OSError) as exc:
+            preview = {'status': 'read_failed', 'message': str(exc)}
+        else:
+            preview = {'status': 'available'}
+        try:
+            model = read_json(self.path(run_id, 'model'))
+        except (ValueError, OSError):
+            model = (visualization or {}).get('model')
+        return dict(id=run_id, summary=meta.get('result') or {}, visualization=visualization,
+                    model=model, preview=preview,
+                    input_projection_error=meta.get('input_projection_error'))
+
+
+class ElResults:
+    """The same publication path for GUI, inline and background execution."""
+    def __init__(self, software):
+        self.cards = CardStore(software.layout.data_dir / 'run-cards')
+        self.registry = software.results
+        self.artifacts = software.artifacts
+
+    def start(self, runs, run_id, config, *, actor, reason):
+        self.cards.begin(run_id, config)
+        record = runs.public(run_id)
+        runs.update(run_id, view_ref={'kind': 'el_card', 'id': run_id},
+                    metadata={**record['metadata'], 'actor': actor, 'reason': reason})
+
+    def publish(self, run_id, run, summary, raw, *, land_artifact=True):
+        ref = self.registry.reference('el_card', run_id)
+        refs = [ref]
+        if raw is not None and land_artifact:
+            try:
+                aid = self.store_artifact(run, raw, input_ref=ref)
+            except (OSError, MechaError, pickle.PickleError, TypeError, ValueError) as exc:
+                summary.setdefault('publication_errors', {})['artifact'] = str(exc)
+            else:
+                summary['artifact_id'] = aid
+                refs.append(self.registry.reference('el_artifact', aid, input_ref=ref))
+        try:
+            saved = self.cards.publish(run_id, summary, raw)
+        except (OSError, ValueError) as exc:
+            summary.setdefault('publication_errors', {})['card'] = str(exc)
+        else:
+            if saved:
+                refs.append(self.registry.reference('el_visualization', run_id, input_ref=ref))
+        return {'namespace': self.registry.namespace, 'kind': 'collection', 'items': refs}
+
+    def store_artifact(self, run, raw, *, input_ref=None):
+        data = pickle.dumps((run.get('labels'), raw), protocol=4)
+        return self.artifacts.put(data, kind='el_result', name=str(run.get('method') or ''),
+                                  input_ref=input_ref)
+
+    def load_artifact(self, aid):
+        return self.registry.read(self.registry.reference('el_artifact', aid))
+
+
+def bind_results(software):
+    el = ElResults(software)
+    results, cards = el.registry, el.cards
+    artifacts = ArtifactResultProvider(el.artifacts)
+
+    def describe_card(ref):
+        run_id = ref['id']
+        meta = cards.meta(run_id)
+        return dict(id=run_id, metadata={k: meta[k] for k in (
+            'run', 'input_version', 'result_version', 'preview') if k in meta})
+
+    def describe_preview(ref):
+        path = cards.path(ref['id'], 'viz')
+        return dict(id=ref['id'], visualization_size=path.stat().st_size)
+
+    results.register('el_artifact', describe=artifacts.describe,
+                     read=lambda ref: pickle.loads(artifacts.read(ref)), verify=artifacts.verify)
+    results.register('el_card', describe=describe_card, read=lambda ref: cards.read_card(ref['id']))
+    results.register('el_visualization', describe=describe_preview,
+                     read=lambda ref: cards.read_preview(ref['id']))
+
+    def artifact_ref(record):
+        return next((ref for ref in record['result_refs'] if ref.get('kind') == 'el_artifact'), None)
+
+    class CardView:
+        @staticmethod
+        def _card_ref(record):
+            return results.reference('el_card', record['run_id'])
+
+        def describe(self, record):
+            summary = results.describe(self._card_ref(record))
+            view = dict(summary.get('metadata') or {})
+            view.setdefault('run', {})
+            status = record['status']
+            created = float(record['created_at'])
+            end = float(record['finished_at'] or time.time())
+            fraction = (record['progress'] or {}).get('fraction') or 0.
+            return dict(view, id=record['run_id'],
+                        status={'accepted':'running', 'succeeded':'completed'}.get(status, status),
+                        progress=100. if status == 'succeeded' else round(100.*fraction, 1),
+                        createdAt=time.strftime('%H:%M:%S', time.localtime(created)),
+                        elapsed=f'{max(0., end-created):.1f}s',
+                        reason=record['metadata'].get('reason', ''))
 
         def read(self, record):
-            rid, value = card_meta(record.get('view_ref') or {})
-            result = store.result(rid) or {}
-            result['model'] = store.model(rid) or {}
-            summary = (result.get('summary') or {})
-            aid = summary.get('artifact_id')
-            result['artifact_available'] = bool(
-                isinstance(aid, str) and (bridge.ops.root / f'{aid}.pkl').is_file())
-            if isinstance(result.get('visualization'), dict):
-                result['visualization']['artifact_available'] = result['artifact_available']
+            try:
+                result = results.read(self._card_ref(record))
+            except FileNotFoundError as exc:
+                raise MechaError('领域卡片尚未发布或已不可用', kind='result_unavailable') from exc
+            ref = artifact_ref(record)
+            available = ref is not None and results.describe(ref)['availability'] == 'available'
+            result['artifact_available'] = available
+            if result['visualization'] is not None:
+                result['visualization']['artifact_available'] = available
             return result
 
         def artifact(self, record):
-            rid, value = card_meta(record.get('view_ref') or {})
-            result = store.result(rid) or {}
-            aid = (result.get('summary') or {}).get('artifact_id')
-            if not isinstance(aid, str):
-                raise MechaError('没有原始结果', kind='artifact_unavailable')
-            return (bridge.ops.root / f'{aid}.pkl').read_bytes()
+            ref = artifact_ref(record)
+            if ref is None:
+                raise MechaError('没有原始结果引用', kind='artifact_unavailable')
+            return artifacts.read(ref)
 
-    if getattr(software, 'runs', None) is not None:
-        software.runs.register_view('el_card', _CardView())
+    software.runs.register_view('el_card', CardView())
+    return el

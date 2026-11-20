@@ -24,6 +24,11 @@ def number_sector_basis(n, number):
         return np.zeros(1, np.int64)
     if k == n:
         return np.array([(1 << n) - 1], np.int64)
+    if k > n // 2:
+        # Enumerate the smaller hole sector and reverse the order after
+        # complementing. Otherwise filling 62 of 63 sites enumerates 2**63
+        # partial bit strings to produce a basis of only 63 states.
+        return np.int64((1 << n) - 1) ^ number_sector_basis(n, n - k)[::-1]
     codes = np.zeros(1, np.int64)
     counts = np.zeros(1, np.int8)
     for i in range(n):
@@ -39,7 +44,7 @@ def number_sector_basis(n, number):
 
 def check_number_conserving(calib, Om=None, terms=None):
     """Refuse dropping transitions out of a declared fixed-number space."""
-    use = set(calib.get('terms', ()) if terms is None else terms)
+    use = set(active_terms(calib) if terms is None else terms)
     if Om is not None and np.any(np.asarray(Om, complex) != 0):
         raise ValueError('固定 charge_sector 要求 Omega=0')
     if 'I3' in use and any(complex(p.get('A', 0)) != 0

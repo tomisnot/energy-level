@@ -95,8 +95,10 @@ TIME_BACKENDS = {
                                  ('krylov_dim','krylov_dim'), ('mps_order','mps_order'),
                                  ('memory_budget_mb','memory_budget_mb'),
                                  ('checkpoint_every_ns','checkpoint_every_ns'),
-                                 ('probe_steps','probe_steps')),
+                                 ('probe_steps','probe_steps'),
+                                 ('env_every','env_every')),
                              segments=True, return_state=True, pauli='mps',
+                             charge=True,
                              native_state='tdvp-dense', order=True, algorithm='tdvp-cuda',
                              checkpoint=True, probe=True, periodic_checkpoint=True,
                              interp=True, compact_drive=True,
@@ -272,3 +274,4 @@ def validate_time_capabilities(name, *, segments=None, plan=None, gamma=None,
             raise ValueError('MPS 初态需要匹配的 %s 后端' % psi0.get('backend'))
         if kind in ('peps', 'tensor_network') and name != 'peps-real-time':
             raise ValueError('PEPS 初态需要 peps-real-time')
+

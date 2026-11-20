@@ -92,3 +92,18 @@ def require_ai_server(port, why=''):
     print('  [SKIP] AI 接口未启动（EL_NO_AI_SERVER 置位 / .mcp-port 指向活实例 / '
           '无 mcp SDK）→ 跳过本自检 %s' % why)
     _sys.exit(0)
+
+def bind_test_results(folder):
+    """A real file-backed mecha results stack in a caller-owned test directory."""
+    from pathlib import Path
+    from types import SimpleNamespace
+    from mecha.artifacts import LocalArtifactStore
+    from mecha.results import ResultRegistry
+    from mecha.runs import RunRegistry
+    from mecha_v2.results import bind_results
+
+    layout = SimpleNamespace(data_dir=Path(folder))
+    runs = RunRegistry(layout.data_dir / 'runs')
+    el = bind_results(SimpleNamespace(layout=layout, results=ResultRegistry('el-test'),
+                                      artifacts=LocalArtifactStore(layout), runs=runs))
+    return runs, el

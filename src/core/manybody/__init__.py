@@ -16,8 +16,12 @@ from .topology import (fukui_chern, loop_flux, twist_pairs, twist_calibration, w
 from .spectrum import source_spectrum, lanczos, quadrature, lorentz_spectrum  # noqa: F401
 from .calib_build import (lattice_positions, distance_pairs, from_positions)  # noqa: F401
 from .ensemble import run_ensemble, ensemble_stats  # noqa: F401
-from .idmrg import (idmrg_ground_state, infinite_model, validate_infinite_spec,
+from .idmrg import (idmrg_ground_state, infinite_model, validate_infinite_spec, schmidt_cut,
                     from_rydberg_cell)  # noqa: F401
+from .pump import pump_sweep
+from .periodic_geometry import periodic_bonds, evaluate_bonds, finite_calib, infinite_spec, infinite_flux_spec
+from .assemble import dipole_exchange_kernel
+from .fixed_charge import compile_fixed_charge
 
 __all__ = ['solve_equilibrium', 'build_equilibrium', 'run_equilibrium',
            'build_plan', 'compile_sparse', 'plan_summary',
@@ -28,7 +32,9 @@ __all__ = ['solve_equilibrium', 'build_equilibrium', 'run_equilibrium',
            'source_spectrum', 'lanczos', 'quadrature', 'lorentz_spectrum',
            'lattice_positions', 'distance_pairs', 'from_positions',
            'run_ensemble', 'ensemble_stats', 'idmrg_ground_state',
-           'infinite_model', 'validate_infinite_spec', 'from_rydberg_cell']
+           'infinite_model', 'validate_infinite_spec', 'from_rydberg_cell', 'schmidt_cut',
+           'pump_sweep', 'periodic_bonds', 'evaluate_bonds', 'finite_calib', 'infinite_spec', 'infinite_flux_spec',
+           'dipole_exchange_kernel', 'compile_fixed_charge']
 
 from .classical_spin import evolve_classical_spin
 from .engine_trajectories import evolve_trajectories

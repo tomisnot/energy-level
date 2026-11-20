@@ -16,6 +16,7 @@ import numpy as np
 from checks.checklib import Checker                              # noqa: E402
 from src.core import runspec as RS                               # noqa: E402
 from src.core import static_atom as core                         # noqa: E402
+from src.core.manybody.runspec_mb import build_calib               # noqa: E402
 
 C = Checker('equibench_product')
 
@@ -40,13 +41,16 @@ if not HAS_ARC:
     C.skip('产品路径 build_run→evolve_run(平衡态)', '无 ARC/cache')
     sys.exit(0 if C.summary() else 1)
 
+CALIB = build_calib(cache, {'source': 'arc',
+    'atoms': [_atom((0., 0., 0.)), _atom((6., 0., 0.))],
+    'arc': {'B_gauss': 21.7, 'second_order': False, 'n_window': 0}})
+CALIB.pop('terms', None)  # The public RunSpec infers active terms from the numerical coefficients.
+
 
 def _params(want, betas=None):
     p = {'dynamic.mode': 2, 'dynamic.t_max': 50.0, 'dynamic.npts': 51,
-         'field.B_gauss': 21.7, 'manybody.template': 'ising',
-         'manybody.terms': ['I1', 'I2'],
-         'manybody.atoms': [_atom((0., 0., 0.)), _atom((6., 0., 0.))],
-         'manybody.solver': 'auto', 'manybody.want': want}
+         'manybody.calib': CALIB, 'manybody.want': want,
+         'manybody.eq_backend': 'kpm' if want == 'thermal' else 'auto'}
     if betas is not None:
         p['manybody.betas'] = betas
     return p
@@ -86,7 +90,7 @@ C.group('② 产品路径：快照→build_run→evolve_run→平衡态 Result�
 # ---------------- 平衡态走通 GUI/AI 的三个消费点 + artifact 落地 ----------------
 # 旧代码里这三处都只认含时 RunSpec：check_run 取 run['t'] KeyError、
 # summarize_run 取 run['t_max'] KeyError、result_summary 只要 pops（否则报“契约被破坏”），
-# 而 _land 只落 pops/t ⇒ 平衡态数组全丢。本组把四个坑钉住。
+# 而 publish_result 只落 pops/t ⇒ 平衡态数组全丢。本组把四个坑钉住。
 try:
     probs_gs = RS.check_run(spec)
     ok_chk = (isinstance(probs_gs, list)
@@ -111,33 +115,31 @@ try:
     ok_beta_guard = any('betas' in str(x) for x in probs_nb)
 except Exception:
     ok_beta_guard = False
-# _land：平衡态数组必须进 artifact 并能取回
+# publish_result：平衡态数组必须进 artifact 并能取回
 try:
     import tempfile
-    from pathlib import Path
-    from mecha_v2.bridge import ElOps
-
-    class _Stub:
-        root = Path(tempfile.mkdtemp(prefix='eq_land_'))
+    from checks.checklib import bind_test_results
 
     _res_arr = dict(res)
     _res_arr.update(betas=np.array([0.5, 1.0]), E=np.array([1.0, 0.5]),
                     energies=np.array([-1.0, 0.0, 1.0]), rho=np.array([0.1, 0.9, 0.2]))
-    aid = ElOps._land(_Stub(), spec, _res_arr)
-    loaded = ElOps.load_artifact(_Stub(), aid)
+    with tempfile.TemporaryDirectory(prefix='eqpublish_result_') as root:
+        _, el = bind_test_results(root)
+        aid = el.store_artifact(spec, _res_arr)
+        loaded = el.load_artifact(aid)
     arrs = loaded[1] if loaded else {}
-    ok_land = all(k in arrs for k in ('betas', 'E', 'energies', 'rho', 'n_atom'))
+    okpublish_result = all(k in arrs for k in ('betas', 'E', 'energies', 'rho', 'n_atom'))
 except Exception:
     import traceback; traceback.print_exc()
-    ok_land = False
-C.group('平衡态走通 GUI/AI 消费点（check_run/summarize_run/result_summary/_land）', [
+    okpublish_result = False
+C.group('平衡态走通 GUI/AI 消费点（check_run/summarize_run/result_summary/publish_result）', [
     ('check_run(平衡态) 不报 KeyError/不误报含时判据（%s）' % (probs_gs,), ok_chk),
     ('summarize_run(平衡态) 报 equilibrium/want/n_atoms（%s）'
      % {k: smry.get(k) for k in ('equilibrium', 'want', 'n_atoms')}, ok_sum),
     ('result_summary(平衡态 gs) ok 且带 E₀（%s）'
      % {k: rsum.get(k) for k in ('ok', 'backend', 'E0')}, ok_rsum),
     ('thermal 空 betas 被 check_run 拦住（不静默用默认）', ok_beta_guard),
-    ('_land 把平衡态数组落进 artifact 且可取回', ok_land),
+    ('publish_result 把平衡态数组落进 artifact 且可取回', okpublish_result),
 ])
 
 sys.exit(0 if C.summary() else 1)

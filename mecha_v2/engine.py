@@ -12,13 +12,12 @@ MCP anyio worker / 主线程）随便换，cache 永不跨线程。
 
 - 取消是尽力而为：监视线程把 EL progress_arr 的取消槽置 1；引擎不响应时跑完
   为止（同进程无法强杀）。
-- run_sim 同步执行；长运行的 job 化（ctx.jobs 接线）待真实部署授权后进行。
+- run_sim 同步执行；submit_job 为每份后台任务启动独立计算进程。
 - validate 只到"类型/枚举/值域/wave_list 结构"层；物理合理性（基组够不够）
   由 preview/check_run 表达，不重复造第二份判据。
 - check_run 的非致命问题（如空演化）作为 warnings 如实带出而非硬拦——与 EL
   自身语义一致（GUI 也照跑）；硬拦会造出生产路径不存在的输入（假绿判据）。
-- 引擎线程串行执行所有调用：两个并发 run 排队而非并行（EL 单计算本来就是重
-  活；真并发需求出现时按 ADR 流程加 job 队列，不在此预建）。
+- 共享 ARC cache 的查询和模型装配保留线程亲和；后台求解不占用这条线程。
 """
 
 from __future__ import annotations
@@ -34,7 +33,24 @@ from pathlib import Path
 
 from mecha.errors import GateDenied, InvalidSpec, MechaError, UnknownKey
 from mecha.surface import ExecutionContext
-from .run_monitor import RunMonitorStore
+from .card_projection import capture_input
+
+
+def _watch_run_progress(runs, run_id, progress_arr, stop):
+    from src.core.progress import label_of, overall
+
+    published = None
+    while not stop.wait(0.5):
+        try:
+            snapshot = list(progress_arr)
+            current = overall(snapshot, 1), label_of(snapshot, 1)
+            if current == published:
+                continue
+            fraction, stage = current
+            runs.progress(run_id, fraction=fraction, stage=stage)
+        except Exception:
+            continue
+        published = current
 
 
 def import_el(el_root: str | Path):
@@ -91,9 +107,9 @@ class ElEngine:
 
     def __init__(self, el_root: str | Path, *, atom: str = "Rubidium87",
                  own_thread: bool = True) -> None:
-        self.run_monitor = RunMonitorStore()
-        self.artifact_writer = None
+        self.el_results = None
         self._atom = atom
+        self._el_root = Path(el_root).resolve()
         self._own_thread = own_thread
         if own_thread:
             self._pool = ThreadPoolExecutor(max_workers=1,
@@ -167,133 +183,148 @@ class ElEngine:
         # stop 事件让 watcher 在 run 正常结束时也能退出（外部深研 P0：
         # 只等 cancel_event 的旧写法每次成功 run 泄漏一个等待线程）。
         # Single/two-body Numba drivers require a shared numeric buffer.
-        # Manybody solvers additionally publish the optional text stage label.
+        # Remote progress is a mirror, so it can also display connection status.
         import numpy as np
-        progress_arr = ([0.0, 0, 0.0, ""] if snap.get("dynamic.mode") == 2
+        device = opts.get("device", "local")
+        progress_arr = ([0.0, 0, 0.0, ""] if snap.get("dynamic.mode") == 2 or device != "local"
                         else np.zeros(3, dtype=float))
         stop = threading.Event()
         watcher = threading.Thread(
             target=self._watch_cancel, args=(context, progress_arr, stop),
             daemon=True)
         watcher.start()
+        isolated = bool(opts.get("isolated")) or device != "local"
         try:
-            return self._on_engine(self._run_on_engine, snap, progress_arr,
-                                   str(opts.get('reason') or
-                                       (current_operation().reason if current_operation() else '运行演化')),
-                                   context.cancel_event, context)
+            operation = current_operation()
+            reason = str(opts.get("reason") or (operation.reason if operation else "运行演化"))
+            args = (snap, progress_arr, reason, context.cancel_event, context, device, isolated)
+            result = (self._run_on_engine(*args) if isolated
+                      else self._on_engine(self._run_on_engine, *args))
+            if result.get("ok"):
+                context.report_progress(1.0, "evolve done")
+            return result
         finally:
             stop.set()
             watcher.join(timeout=1.0)
-            context.report_progress(1.0, "evolve done")
-            # 取消/异常也必须回收显存缓存：后端里的 release 只写在"正常返回前"，
-            # 用户一取消（check_cancel 抛错）那几行就执行不到。
-            try:
-                from src.core.manybody.gpu_memory import release_all_if_cuda
-                release_all_if_cuda()
-            except Exception:                                  # noqa: BLE001
-                pass
+            # Child exit reclaims its allocator. Only inline solves use ours.
+            if not isolated:
+                try:
+                    from src.core.manybody.gpu_memory import release_all_if_cuda
+                    release_all_if_cuda()
+                except Exception:                              # noqa: BLE001
+                    pass
 
     @staticmethod
-    def _truncation_guard_error(exc):
-        """TeNPy 的截断守卫中止 -> 可教学错误（不只看 traceback 摘要）。
+    def _execution_failure(device, exc):
+        """Translate the same domain failure for either execution device."""
+        from remote_compute.client import RemoteRunCancelled, RemoteRunError
+        from src.core.manybody.runtime import RunCancelled
 
-        守卫（max_trunc_err）中止是**正确行为**：放宽阈值只会产出"看起来正常、
-        实际未 χ 收敛"的结果。所以这里给出"加 χ 重做"的出路，不提供放宽开关。
-        """
-        if type(exc).__name__ != 'TenpyInconsistencyError':
-            return None
-        return InvalidSpec(
-            f"DMRG 截断守卫中止：{exc}",
-            kind='truncation_guard',
-            hint='某次 sweep 的截断误差超过守卫阈值 ⇒ 当前 chi_max 不足，结果不可信',
-            suggest='把 chi_max 加倍后重跑；本仓不开放放宽守卫（放宽会把未收敛结果当值）')
+        if isinstance(exc, RemoteRunCancelled):
+            return RunCancelled(exc.message)
+        is_remote = isinstance(exc, RemoteRunError)
+        kind = exc.kind if is_remote else type(exc).__name__
+        message = exc.message if is_remote else str(exc)
+        if kind == 'CheckpointNotFound':
+            location = exc.checkpoint if is_remote else exc.location
+            if location:
+                return ElEngine._checkpoint_missing(device, location)
+        if kind == 'ConfigConflict':
+            keys = ', '.join(exc.keys) or '未知'
+            return InvalidSpec(f"配置冲突：{message}", kind='config_conflict',
+                               hint=f"冲突键：{keys}",
+                               suggest='用 query_params 查看后端能力，或清掉冲突键')
+        if kind == 'RunBuildError':
+            return InvalidSpec(f"配置无法组装成运行规格：{message}", kind='build_failed',
+                               hint='先 query_params 查看配置契约',
+                               suggest='estimate_run 可先检查规模')
+        if kind == 'TenpyInconsistencyError':
+            return InvalidSpec(
+                f"DMRG 截断守卫中止：{message}", kind='truncation_guard',
+                hint='某次 sweep 的截断误差超过守卫阈值，当前 chi_max 不足，结果不可信',
+                suggest='把 chi_max 加倍后重跑')
+        return exc
 
     @staticmethod
-    def _config_conflict(exc):
-        from mecha.errors import InvalidSpec
-        keys = ', '.join(getattr(exc, 'keys', ())) or '未知'
+    def _checkpoint_missing(device, location):
+        file, path = location["file"], location["path"]
         return InvalidSpec(
-            f"配置冲突：{exc}", kind='config_conflict',
-            hint=f"冲突键：{keys}",
-            suggest='用 query_params 查看后端能力，或清掉冲突键')
+            f"运行设备 {device!r} 找不到 checkpoint {file!r}。应放在 {path}。"
+            f"请确认文件原来保存在哪台设备，用脚本或 SCP 将可信的 HDF5 文件放到上述位置，"
+            f"然后在 {device!r} 上用 manybody.psi0_checkpoint={file!r} 重新提交。",
+            kind="checkpoint_not_found",
+            hint=f"目标设备 {device} 的 checkpoint 目录为 {location['directory']}",
+            suggest="如文件已在另一台可用设备，也可以选那台设备续跑。",
+        )
 
     def _run_on_engine(self, snap: dict, progress_arr: list, reason='AI 运行',
-                       cancel=None, context=None) -> Mapping[str, object]:
-        """build → check → evolve → summary，全程在引擎线程（cache 亲和）。"""
+                       cancel=None, context=None, device="local", isolated=False) -> Mapping[str, object]:
+        """Record one task; isolated jobs keep solver and allocator state in their worker."""
         p = self._protocol
-        store = self.run_monitor
+        el = getattr(self, "el_results", None)
         op = current_operation()
         runs = getattr(self, "runs", None)
         external_run = str(getattr(context, "run_id", "") or "") if context is not None else ""
         run_id = external_run
         if runs is not None and not run_id:
             run_id = runs.begin(operation_id=op.id if op else "", capability="el.run")
-        rid = store.begin(config=snap, actor=op.actor if op else "ai", reason=reason,
-                          operation_id=op.id if op else "", call_id=op.call_id if op else "",
-                          source=op.source if op else "", run_id=run_id)
-        if runs is not None and run_id:
-            runs.update(run_id, view_ref={"kind": "el_card", "id": rid},
-                       status="running", stage="running")
-        results = getattr(self, "results", None)
-        if context is not None:
-            context.set_stage("running")
-            if results is not None:
-                context.publish_result(results.reference("el_card", rid, input_ref=deepcopy(snap)))
-        execution = getattr(self, "execution", None)
-        if execution is not None and op is not None:
-            execution.record("running", "el.run", channel=Channel(op.actor or "el-engine", "ai"),
-                             facts={"monitor_id": rid, "executor": "el-engine"})
-        store.attach_progress(rid,progress_arr)
         progress_stop = threading.Event()
         progress_thread = None
-        if runs is not None and run_id:
-            def _watch_run_progress():
-                from src.core.progress import label_of, overall
-                while not progress_stop.wait(0.5):
-                    try:
-                        runs.progress(run_id, fraction=overall(progress_arr, 1),
-                                      stage=label_of(progress_arr, 1))
-                    except Exception:
-                        pass
-            progress_thread = threading.Thread(target=_watch_run_progress,
-                                               name="el-run-progress", daemon=True)
-            progress_thread.start()
-        res = None
-        summ = None
         try:
-            from src.core.manybody.backends import ConfigConflict
-            try:
-                run = p.build_run(self._cache,snap)
-            except ConfigConflict as exc:
-                raise self._config_conflict(exc) from None
-            except ValueError as exc:
-                raise InvalidSpec(f"配置无法组装成运行规格：{exc}",kind='build_failed',
-                                  hint='先 query_params 查看配置契约',
-                                  suggest='estimate_run 可先检查规模') from None
-            store.update_run(rid,run,snap)
-            problems = p.check_run(run)
-            # 取消令牌独立于进度数组：后端在长循环的**两站点步边界**检查它。
-            res = p.evolve_run(run,progress_arr=progress_arr,cache=self._cache,
-                               cancel=cancel)
-            summ = dict(p.result_summary(run,res))
+            if el is not None:
+                el.start(runs, run_id, snap, actor=op.actor if op else "ai", reason=reason)
+            if run_id:
+                runs.update(run_id, status="running", stage="running")
+            if context is not None:
+                context.set_stage("running")
+            execution = getattr(self, "execution", None)
+            if execution is not None and op is not None:
+                execution.record("running", "el.run", channel=Channel(op.actor or "el-engine", "ai"),
+                                 facts={"run_id": run_id, "executor": "el-engine"})
+            if runs is not None and run_id:
+                progress_thread = threading.Thread(target=_watch_run_progress,
+                                                   args=(runs, run_id, progress_arr, progress_stop),
+                                                   name="el-run-progress", daemon=True)
+                progress_thread.start()
+            from remote_compute.execution import execute_run, prepare_inputs
+
+            if isolated and snap.get("manybody.build") and snap.get("manybody.calib") is None:
+                snap = self._on_engine(prepare_inputs, self._cache, snap)
+            else:
+                snap = prepare_inputs(self._cache, snap)
+
+            def publish_input(data):
+                if el is not None:
+                    el.cards.input(run_id, data)
+
+            if device == "local" and not isolated:
+                run, data = execute_run(
+                    p, self._cache, snap, progress=progress_arr, cancel=cancel,
+                    on_prepared=lambda run: publish_input(capture_input(run, snap)),
+                )
+            else:
+                from remote_compute.client import RemoteClient
+                from remote_compute.device import SshDevice
+
+                worker = RemoteClient(None if device == "local" else SshDevice.load(device, self._el_root))
+
+                run, data = worker.run(snap, atom=self._atom, progress=progress_arr,
+                                       cancel=cancel, on_prepared=publish_input)
+            res, summ, problems = data["result"], data["summary"], data["problems"]
             summ['method'] = str(run.get('method',''))
-            summ['monitor_id'] = rid
+            summ['device'] = device
+            if "checkpoints" in summ:
+                summ["checkpoints"]["device"] = device
+            if run_id:
+                summ['run_id'] = run_id
             if not summ.get('ok'):
                 summ['hint'] = '运行无有效结果；可检查取消状态或引擎诊断'
             if problems:
                 summ['warnings'] = problems
-            if self.artifact_writer and res is not None:
-                summ['artifact_id'] = self.artifact_writer(run,res)
-            store.finish(rid,summary=summ,raw=res)
-            if results is not None:
-                card_ref = results.reference("el_card", rid)
-                refs = [card_ref]
-                if summ.get('artifact_id'):
-                    refs.append(results.reference("el_artifact", summ['artifact_id'],
-                                                  input_ref=card_ref))
-                summ['result_ref'] = {"namespace": results.namespace, "kind": "collection", "items": refs}
+            if el is not None:
+                summ['result_ref'] = el.publish(run_id, run, summ, res)
                 if context is not None:
-                    for reference in refs:
+                    for reference in summ['result_ref']['items']:
                         context.publish_result(reference)
             if run_id and not external_run:
                 refs = []
@@ -303,22 +334,16 @@ class ElEngine:
                             error="" if summ.get('ok') else str(summ.get('hint') or ""),
                             result_refs=refs)
             return summ
-        except ConfigConflict as exc:
-            store.finish(rid,summary=summ,raw=res,error=exc)
-            if run_id and not external_run:
-                runs.finish(run_id, "failed", error=str(exc))
-            raise self._config_conflict(exc) from None
         except Exception as exc:
-            store.finish(rid,summary=summ,raw=res,error=exc)
-            from .run_monitor import cancellation_confirmed
+            from remote_compute.execution import cancellation_confirmed
+            failure = self._execution_failure(device, exc)
+            cancelled = cancellation_confirmed(failure)
             if run_id and not external_run:
-                runs.finish(run_id, "cancelled" if cancellation_confirmed(exc) else "failed",
-                            error=str(exc))
-            if context is not None and cancellation_confirmed(exc):
-                context.confirm_cancelled(str(exc))
-            mapped = self._truncation_guard_error(exc)
-            if mapped is not None:
-                raise mapped from exc
+                runs.finish(run_id, "cancelled" if cancelled else "failed", error=str(failure))
+            if context is not None and cancelled:
+                context.confirm_cancelled(str(failure))
+            if failure is not exc:
+                raise failure from exc
             raise
         finally:
             progress_stop.set()
@@ -382,9 +407,7 @@ class ElEngine:
         return dict(self._on_engine(self._build_calib_on_engine, dict(payload)))
 
     def _build_calib_on_engine(self, payload: dict) -> Mapping[str, object]:
-        import importlib
-        base = self._protocol.__name__.rsplit('.', 1)[0]
-        mb = importlib.import_module(base + '.manybody.runspec_mb')
+        from src.core.manybody import runspec_mb as mb
         build = dict(payload.get('build') or {})
         # 显式参数优先，并归一成同一份 build（写回快照的就是它，不存第二份）
         if payload.get('file'):
@@ -393,22 +416,7 @@ class ElEngine:
             build = dict(build, source='arc', atoms=payload['atoms'])
         if payload.get('arc'):
             build = dict(build, source='arc', arc=dict(payload['arc']))
-        source = str(build.get('source') or '').lower()
-        if source == 'file' or build.get('file'):
-            name = build.get('file')
-            if not name:
-                raise ValueError('manybody.build 缺 file（source=file）')
-            calib = mb.build_calib_from_file(str(name))
-        elif source == 'arc' or build.get('atoms'):
-            atoms, arc = build.get('atoms'), build.get('arc')
-            if not atoms or not arc:
-                raise ValueError('manybody.build 的 ARC 路需要 atoms 与 arc')
-            calib = mb.build_calib_from_arc(self._cache,
-                                            {'atoms': atoms, 'arc': dict(arc),
-                                             'terms': build.get('terms')})
-        else:
-            raise ValueError('manybody.build 需要 {source:"file",file} 或 '
-                             '{source:"arc",atoms,arc}')
+        calib = mb.build_calib(self._cache, build)
         return {'calib': calib, 'build': build,
                 'summary': mb.calib_summary(calib),
                 'receipt': mb.calib_receipt(calib)}

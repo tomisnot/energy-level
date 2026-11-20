@@ -36,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
+from dataclasses import replace
 from mecha.execution import ExecutionBoundary
 from mecha.operations import operation
 
@@ -89,9 +90,6 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     reg = ToolRegistry()
     schema = engine.schema()
     settable = list(schema["settable_keys"])
-    # submit_job must freeze the configuration at acceptance, before the job
-    # thread runs; the command-job wrapper itself starts after this point.
-    submit_snapshot: dict = {}
 
     def _coerce(rec: dict, value):
         tname = (rec or {}).get("type")
@@ -125,8 +123,9 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         return {'ok': True, 'calib_summary': out['summary'],
                 'build_receipt': out['receipt'], 'build': out['build']}
 
-    def _input_ref():
-        payload = json.dumps(gate.snapshot, sort_keys=True, default=str).encode()
+    def _input_ref(snapshot=None):
+        payload = json.dumps(gate.snapshot if snapshot is None else snapshot,
+                             sort_keys=True, default=str).encode()
         return {"kind": "el_config", "namespace": "el", "id": "current",
                 "revision": hashlib.sha256(payload).hexdigest()[:16]}
 
@@ -142,8 +141,6 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         commands.register(spec, handler)
 
         def tool_execute(**kwargs):
-            if name == "submit_job":
-                submit_snapshot["value"] = dict(gate.snapshot)
             out = commands.invoke(name, kwargs, context=ExecutionContext(),
                                   gate=gate, channel=channel, input_ref=_input_ref())
             if out.get("is_error"):
@@ -164,33 +161,52 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         return handler
 
     def _add_run():
+        from remote_compute.device import device_names
+        devices = device_names(engine._el_root)
         spec = CommandSpec(
             name="run",
             description=(
                 "按当前配置真正跑一次演化，返回终态布居摘要（top 态 + 平均布居）。"
                 "同步用 run_sim；长任务用 submit_job 提交，立即返回 run_id。"),
             parameters={"type": "object", "properties": {
+                "device": {"type": "string", "enum": devices, "default": "local",
+                           "description": "本次运行设备，默认 local（本机）"},
                 "cancel_after_sec": {"type": "number",
                                      "description": "可选：超过此秒数自动请求取消"}},
                         "required": []},
             output_schema={"type": "object", "required": ["ok"]},
             side_effect=True, execution="inline", recording="minimal", input=True)
-        commands.register(spec, lambda *, context, cancel_after_sec=None:
-                          _run_sim(engine, gate, context, cancel_after_sec,
-                                   spec=submit_snapshot.get("value")))
+        # mecha captures the command arguments in each job's closure. Keep the
+        # frozen snapshot there, while projecting only public inputs to AI.
+        internal = replace(spec, parameters={
+            **spec.parameters, "properties": {
+                **spec.parameters["properties"], "_submission": {"type": "object"},
+            },
+        })
+
+        def run(*, context, cancel_after_sec=None, device="local", _submission=None):
+            submission = _submission or {}
+            return _run_sim(engine, gate, context, cancel_after_sec,
+                            spec=submission.get("snapshot"), device=device,
+                            isolated=submission.get("isolated", False))
+
+        commands.register(internal, run)
 
         def make_execute(mode):
             def tool_execute(**kwargs):
-                submit_snapshot["value"] = dict(gate.snapshot)
-                out = commands.invoke("run", kwargs, context=ExecutionContext(),
+                snapshot = deepcopy(dict(gate.snapshot))
+                args = {**kwargs, "_submission": {"snapshot": snapshot, "isolated": mode == "job"}}
+                out = commands.invoke("run", args, context=ExecutionContext(),
                                       gate=gate, channel=channel, execution=mode,
-                                      input_ref=_input_ref())
+                                      input_ref=_input_ref(snapshot))
                 if out.get("is_error"):
                     error = out.get("error") or {}
                     info = error.get("info") or {}
                     raise MechaError(error.get("message", "run failed"),
-                                     kind=info.get("kind", "tool_error"))
+                                     kind=info.get("kind", "tool_error"),
+                                     hint=info.get("hint", ""), suggest=info.get("suggest", ""))
                 value = dict(out.get("value") or {})
+                value.setdefault("device", kwargs.get("device", "local"))
                 if out.get("operation_id"):
                     value.setdefault("operation_id", out["operation_id"])
                 return value
@@ -383,7 +399,7 @@ def _run_status_view(value):
     fraction = progress.get("fraction")
     if fraction is not None:
         out["progress_percent"] = round(100.0 * float(fraction), 2)
-    elif status in ("succeeded", "failed", "cancelled"):
+    elif status == "succeeded":
         out["progress_percent"] = 100.0
     else:
         out["progress_percent"] = 0.0
@@ -394,9 +410,6 @@ def _run_status_view(value):
         out["eta_s"] = round(elapsed * (1.0 - float(fraction)) / float(fraction), 1)
     if status in ("accepted", "running"):
         out["note"] = "协作式取消：在下一个两站点步边界生效"
-    view_ref = value.get("view_ref") or {}
-    if isinstance(view_ref, dict) and view_ref.get("id"):
-        out["monitor_id"] = view_ref["id"]
     return out
 
 
@@ -456,7 +469,8 @@ def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
                 raise MechaError("run 动作需要 args['spec'] 映射", kind="bad_action")
             with operation("el.scan.run", child=True, actor=actor,
                            call_id=CURRENT_CALL_ID.get(), source="el.run_actions") as child:
-                output = dict(engine.run(deepcopy(spec), context=ctx))
+                output = dict(engine.run(deepcopy(spec), context=ctx,
+                                         device=args.get("device", "local")))
                 gate.record("scan.run", "", {"input": deepcopy(spec),
                     "operation_id": child.id, "parent_id": child.parent_id,
                     "result_ref": output.get("result_ref"), "ok": output.get("ok")},
@@ -555,7 +569,7 @@ def _step_digest(out) -> str:
 
 
 def _run_sim(engine: ElEngine, gate: Gate, context=None, cancel_after_sec=None,
-             spec=None):
+             spec=None, device="local", isolated=False):
     ctx = context or ExecutionContext()
     timer = None
     if cancel_after_sec:
@@ -563,7 +577,8 @@ def _run_sim(engine: ElEngine, gate: Gate, context=None, cancel_after_sec=None,
         timer = threading.Timer(float(cancel_after_sec), ctx.request_cancel)
         timer.start()
     try:
-        result = engine.run(spec if spec is not None else gate.snapshot, context=ctx)
+        result = engine.run(spec if spec is not None else gate.snapshot, context=ctx,
+                            device=device, isolated=isolated)
     finally:
         if timer is not None:
             timer.cancel()

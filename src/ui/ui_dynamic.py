@@ -1453,12 +1453,11 @@ class DynamicPanel(QWidget):
         # 从 artifact 取回演化数组（人机同产物；I3 大载荷不内联）
         res = None
         try:
-            from src.v2_bind import load_artifact
             aid = (result or {}).get('artifact_id')
             _ops = self.main.app_bridge.ops
-            loaded = load_artifact(_ops.root, aid) if aid else None
+            loaded = _ops.load_artifact(aid) if aid else None
             if loaded is not None:
-                res = loaded[1]                     # (run, arrays, manifest) → arrays
+                res = loaded[1]                     # (labels, arrays) → arrays
         except Exception as e:                       # noqa: BLE001
             self.main.log('结果载入失败：%s' % e, 10000)
         self._last_res = res

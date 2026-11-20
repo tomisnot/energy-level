@@ -70,6 +70,12 @@ def main():
         dup = True
     C.check('重复基编码被拒绝', dup)
 
+    large = dict(atoms=[{}] * 26, pairs=[])
+    drive = [1.0] + [0.0] * 25
+    projected = hamiltonian_linear_operator(large, drive, basis_indices=[2, 0, 1])
+    C.check('searchsorted 路径丢弃超过基中最大码的目标',
+            np.allclose(projected @ np.ones(3), 0.))
+
     # 球基通道分解必须无损重构一阶 4×4 块（原 channel_api 判据并入本文件）。
     single = [dict(n=1, l=0, j=0.5, kind='mJ', mj=0.5, E_mhz=0.0),
               dict(n=1, l=1, j=0.5, kind='mJ', mj=1.5, E_mhz=10.0)]

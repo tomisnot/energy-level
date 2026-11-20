@@ -19,7 +19,8 @@ import numpy as np
 from ..evolve_util import CONV
 from .couplings import active_terms
 
-__all__ = ['ChannelSpec', 'ChannelKernel', 'channel_spec', 'selector_mask']
+__all__ = ['ChannelSpec', 'ChannelKernel', 'channel_spec', 'selector_mask',
+           'channel_indices']
 
 #: 默认通道缓存预算（惰性；超预算就退回按需计算，绝不静默改变结果）。
 DEFAULT_CACHE_BYTES = 128 * 1024 ** 2
@@ -86,6 +87,32 @@ def selector_mask(bits, selector):
     if mask is None:
         return np.ones(len(bits[0]), bool)
     return mask
+
+
+def channel_indices(channel, basis, bits, *, dtype=np.int32,
+                    full=False, pos=None, sorted_basis=None, order=None):
+    """Row/column indices of one projected XOR channel.
+
+    Without an explicit position table, the basis must be sorted or be
+    accompanied by its sorted copy and permutation, as in ChannelKernel.
+    """
+    selector, mask, _ = channel
+    cols = np.flatnonzero(selector_mask(bits, selector)).astype(dtype, copy=False)
+    targets = basis[cols] ^ mask
+    if full:
+        return targets.astype(dtype), cols
+    if pos is not None:
+        rows = pos[targets]
+        valid = rows >= 0
+    else:
+        codes = basis if sorted_basis is None else sorted_basis
+        rows = np.searchsorted(codes, targets)
+        valid = rows < len(codes)
+        valid[valid] &= codes[rows[valid]] == targets[valid]
+    rows = rows[valid]
+    if order is not None:
+        rows = order[rows]
+    return rows.astype(dtype, copy=False), cols[valid]
 
 
 def channel_spec(calib, Om=None, delta=None, gamma=None, terms=None):
@@ -158,10 +185,11 @@ class ChannelKernel:
             if np.unique(self.basis).size != self.basis.size:
                 raise ValueError('basis 不能重复')
         self.dim = len(self.basis)
+        self._index_dtype = (np.int32 if self.dim <= np.iinfo(np.int32).max else np.int64)
         self.bits = [((self.basis >> (self.n - 1 - i)) & 1).astype(np.int8)
                      for i in range(self.n)]
         self.diag = spec.diagonal(self.bits)
-        self.pos = None
+        self.pos = self.sorted_basis = self.order = None
         if not self.full:
             if self.n <= 25:
                 self.pos = np.full(1 << self.n, -1, np.int32)
@@ -175,21 +203,10 @@ class ChannelKernel:
         self._cache_enabled = None
 
     def _indices(self, ch):
-        selector, mask, _amp = ch
-        cols = np.flatnonzero(selector_mask(self.bits, selector)).astype(np.int32)
-        targets = self.basis[cols] ^ mask
-        if self.full:
-            loc = targets.astype(np.int32)
-            valid = np.ones(cols.size, bool)
-        elif self.pos is not None:
-            loc = self.pos[targets]
-            valid = loc >= 0
-        else:
-            loc = np.searchsorted(self.sorted_basis, targets)
-            valid = loc < self.dim
-            valid[valid] &= self.sorted_basis[loc[valid]] == targets[valid]
-            loc = self.order[loc]
-        return cols[valid], loc[valid].astype(np.int64)
+        loc, cols = channel_indices(ch, self.basis, self.bits, full=self.full,
+                                    dtype=self._index_dtype, pos=self.pos,
+                                    sorted_basis=self.sorted_basis, order=self.order)
+        return cols, loc
 
     def _data(self, idx, ch):
         hit = self._cache.get(idx)
@@ -198,7 +215,7 @@ class ChannelKernel:
         data = self._indices(ch)
         if self._cache_enabled is None:
             # 估算“全缓存”是否放得下；放不下就一颗都不缓存，行为可预测。
-            per = max(1, self.dim) * 12
+            per = max(1, self.dim) * 2 * np.dtype(self._index_dtype).itemsize
             self._cache_enabled = per * max(1, len(self.spec.channels)) <= self._budget
         if self._cache_enabled:
             need = data[0].nbytes + data[1].nbytes

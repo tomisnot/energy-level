@@ -19,7 +19,7 @@ sys.path.insert(0, str(ROOT))
 
 from src.core import protocol                                      # noqa: E402
 from src.core.manybody import runspec_mb                           # noqa: E402
-from mecha_v2.run_monitor import RunMonitorStore                   # noqa: E402
+from mecha_v2.card_projection import input_view                   # noqa: E402
 
 FAILED = []
 
@@ -83,7 +83,7 @@ def main():
           receipt.get('n_atoms') == 4 and receipt.get('n_pairs') == 3, receipt)
     check('回执没有 built_at 这类不可推导字段', 'built_at' not in receipt)
 
-    view = RunMonitorStore._view(spec, snap())
+    view = input_view(spec, snap())
     check('卡片视图带 build 与回执',
           view.get('build') == build() and (view.get('build_receipt') or {}).get('n_pairs') == 3)
     check('卡片视图带 label/notes',

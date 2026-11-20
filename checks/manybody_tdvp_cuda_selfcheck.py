@@ -30,13 +30,20 @@ def parameters():
 def main():
     p=parameters()
     C.check('schema advertises tdvp-cuda','tdvp-cuda' in protocol.config_schema()['manybody.solver']['enum'])
-    for extra in ({'manybody.charge_sector':12},{'manybody.constraint':{'kind':'blockade','mode':'project','edges':[[0,1]]}}):
-        try:
-            protocol.build_run(None,dict(p,**extra))
-        except (ConfigConflict,ValueError):
-            C.check('unsupported model rejected',True)
-        else:
-            C.check('unsupported model rejected',False)
+    # charge_sector 现在是 tdvp-cuda 的**受支持**能力（U(1) 分辨），必须被接受；
+    # 约束类（blockade）仍然不支持，必须当场拒。
+    try:
+        protocol.build_run(None,dict(p,**{'manybody.charge_sector':12}))
+    except (ConfigConflict,ValueError):
+        C.check('charge_sector accepted by tdvp-cuda',False)
+    else:
+        C.check('charge_sector accepted by tdvp-cuda',True)
+    try:
+        protocol.build_run(None,dict(p,**{'manybody.constraint':{'kind':'blockade','mode':'project','edges':[[0,1]]}}))
+    except (ConfigConflict,ValueError):
+        C.check('unsupported model rejected',True)
+    else:
+        C.check('unsupported model rejected',False)
     try:
         import torch
     except ImportError:
@@ -49,7 +56,13 @@ def main():
     from src.core.manybody import tdvp_cuda_kernel
     C.check('prototype and product share the same kernel',legacy_kernel.sweep is tdvp_cuda_kernel.sweep)
     with threadpool_limits(limits=2):
-        out=protocol.evolve_run(protocol.build_run(None,p))
+        budgeted=dict(p,**{'manybody.device':'cuda','manybody.memory_budget_fraction':0.5})
+        budgeted_run=protocol.build_run(None,budgeted)
+        out=protocol.evolve_run(budgeted_run)
+        budget=protocol.result_summary(budgeted_run,out)['diagnostics']
+        C.check('unindexed CUDA uses half of the current device memory',
+                budget['device']==f'cuda:{torch.cuda.current_device()}'
+                and budget['memory_budget_mb']==0.5*budget['device_total_mb'])
         run=protocol.build_run(None,p)
         ref=evolve_tdvp_dense(run['calib'],psi0=run['psi0'],Om=run['Om'],delta=run['delta'],
                              t_grid=run['t'],chi_max=16,max_step_ns=1.,mps_order=p['manybody.mps_order'],

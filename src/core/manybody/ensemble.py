@@ -10,9 +10,20 @@
 结果区分 ``unconditional`` 与 ``conditional``；后选均值不得冒充无条件均值。
 """
 import copy
+from operator import index
+
 import numpy as np
 
-__all__ = ['run_ensemble', 'ensemble_stats']
+__all__ = ['run_ensemble', 'ensemble_stats', 'sample_seed']
+
+
+def sample_seed(seed, sample_index):
+    """Stable 128-bit seed for an indexed sample, independent of job order."""
+    seed, sample_index = index(seed), index(sample_index)
+    if seed < 0 or sample_index < 0:
+        raise ValueError('seed 和 sample_index 必须为非负整数')
+    words = np.random.SeedSequence(seed, spawn_key=(sample_index,)).generate_state(4)
+    return sum(int(word) << (32 * i) for i, word in enumerate(words))
 
 
 def _path(value, path):

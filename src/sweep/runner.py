@@ -119,6 +119,15 @@ def _set_env_single_thread():
         os.environ.setdefault(k, '1')
 
 
+def _spawn_pool(workers, initializer, *initargs):
+    """The same spawn boundary for headless scans and sampled studies."""
+    import multiprocessing as mp
+    from concurrent.futures import ProcessPoolExecutor
+
+    return ProcessPoolExecutor(max_workers=workers, mp_context=mp.get_context('spawn'),
+                               initializer=initializer, initargs=initargs)
+
+
 def _worker_init(light, shared, logdir):
     """worker 进程初始化：装共享内存句柄、环境、缓存（懒建）。"""
     _set_env_single_thread()
@@ -337,7 +346,7 @@ def _status_try(sweep_id, spec, n, state, prog, t0, st, status_path, log,
 def run_spec(spec, spec_path=None, log=print):
     """执行一份扫描规格（阻塞直到全部结束）。返回退出码。"""
     import multiprocessing as mp
-    from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
+    from concurrent.futures import wait, FIRST_COMPLETED
 
     sweep_id = spec['sweep_id']
     sdir = spec['dir']
@@ -406,9 +415,7 @@ def run_spec(spec, spec_path=None, log=print):
     rc = 0
     cancelled = False
     _warned = {}                                   # 状态写盘失败只报一次
-    ex = ProcessPoolExecutor(max_workers=workers, mp_context=ctx,
-                             initializer=_worker_init,
-                             initargs=(light, shared, logdir))
+    ex = _spawn_pool(workers, _worker_init, light, shared, logdir)
     try:
         futs = {ex.submit(_run_point, i, d): i for i, d in enumerate(deltas)}
         pending = set(futs)

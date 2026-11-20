@@ -57,14 +57,12 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
     warnings = []
     backend = normalize_equilibrium_backend(
         method or _mb.mb_get(p, 'manybody.eq_backend'), want)
-    # 原生态交接只接了含时演化（build_run_manybody）；平衡态给了这两个键就必须
-    # 说出来，不能静默忽略一个"我设了却没生效"的初态/落盘点。
     # 低激发态只对 DMRG 定义（逐级正交化），且只在 want=gs 时有意义；早失败，
     # 静默改路由会让"这个 E1 是谁算的"变得不可知。
     for key in ('manybody.psi0_checkpoint', 'manybody.checkpoint_out'):
-        if p.get(key):
+        if p.get(key) and backend != 'idmrg':
             raise ConfigConflict(
-                '%s 只用于含时演化；平衡态请用 manybody.psi0（Python API 可传 '
+                '%s 只用于含时演化或 iDMRG；其他平衡态请用 manybody.psi0（Python API 可传 '
                 'kind=mps 的原生态），或改用含时路径' % key,
                 keys=(key,))
     n_excited = int(_mb.mb_get(p, 'manybody.n_excited') or 0)
@@ -88,14 +86,35 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
             raise ValueError('iDMRG 只支持 want=gs（得到 %r）' % want)
         if p.get('manybody.calib') is not None:
             raise ValueError('iDMRG 使用 manybody.idmrg；不能同时给 manybody.calib')
-        if p.get('manybody.return_state'):
-            raise ValueError('iDMRG 暂不支持 return_state（无限 MPS 无有限态快照）')
         raw = p.get('manybody.idmrg')
         if not raw:
             raise ValueError('eq_backend=idmrg 需要 manybody.idmrg')
-        from .idmrg import validate_infinite_spec
+        from .idmrg import idmrg_solver_options, validate_infinite_spec
         spec = validate_infinite_spec(raw)
         n = len(spec['cell'])
+        psi0, checkpoint = p.get('manybody.psi0'), p.get('manybody.psi0_checkpoint')
+        if psi0 is not None and checkpoint:
+            raise ConfigConflict('manybody.psi0 与 manybody.psi0_checkpoint 互斥',
+                                 keys=('manybody.psi0', 'manybody.psi0_checkpoint'))
+        if p.get('manybody.checkpoint_every_ns'):
+            raise ConfigConflict('iDMRG 没有时间轴，请使用 checkpoint_out 或泵浦路径检查点',
+                                 keys=('manybody.checkpoint_every_ns',))
+        path = raw.get('path')
+        if path is not None:
+            allowed = {'phis', 'reverse', 'reverse_to', 'reverse_warm', 'adaptive',
+                       'max_dq_step', 'min_step', 'max_halvings', 'fidelity_min',
+                       'checkpoint_prefix', 'resume', 'cold_mixer'}
+            if not isinstance(path, dict) or 'phis' not in path or path.keys() - allowed:
+                raise ValueError('manybody.idmrg.path 需要 phis，可选字段：%s'
+                                 % ', '.join(sorted(allowed - {'phis'})))
+            if p.get('manybody.return_state') or p.get('manybody.checkpoint_out') or raw.get('resume'):
+                raise ConfigConflict('泵浦路径用 path.checkpoint_prefix / path.resume 保存和恢复',
+                                     keys=('manybody.idmrg', 'manybody.return_state',
+                                           'manybody.checkpoint_out'))
+            if p.get('manybody.charge_sector') is None:
+                raise ValueError('泵浦路径需要显式的 manybody.charge_sector')
+            for normalized, source in zip(spec['terms'], raw['terms']):
+                normalized['winding'] = source.get('winding', source.get('w', 0))
         return {
             'version': 1, 'nbody': 'many', 'equilibrium': True,
             'two_body': False, 'want': 'gs', 'method': 'idmrg',
@@ -104,8 +123,14 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
             'chi_max': int(_mb.mb_get(p, 'manybody.chi_max')),
             'truncerr': float(_mb.mb_get(p, 'manybody.truncerr')),
             'max_sweeps': int(_mb.mb_get(p, 'manybody.max_sweeps')),
-            'mixer': bool(raw.get('mixer', True)),
+            'mixer': raw.get('mixer', True),
+            'idmrg_solver_options': idmrg_solver_options(raw.get('solver_options')),
             'charge_sector': p.get('manybody.charge_sector'),
+            'psi0': psi0, 'psi0_checkpoint': checkpoint,
+            'return_state': bool(p.get('manybody.return_state')),
+            'checkpoint_out': p.get('manybody.checkpoint_out'),
+            'idmrg_cut': raw.get('cut'), 'idmrg_resume': bool(raw.get('resume', False)),
+            'idmrg_path': dict(path) if path is not None else None,
             'pauli_strings': _mb.validate_pauli_strings(
                 p.get('manybody.pauli_strings'), n_atoms=n),
             'mps_dtype': _mb.mb_get(p, 'manybody.mps_dtype'),
@@ -206,21 +231,35 @@ def build_equilibrium(cache, params, want='gs', method=None, betas=None,
     }
 
 
-def run_equilibrium(spec, log=None, progress_arr=None):
+def run_equilibrium(spec, log=None, progress_arr=None, cancel=None):
     """平衡态 RunSpec → 统一 Result（`evolve_run` 的 many+equilibrium 分支入口）。"""
     log = log or (lambda *a: None)
     want = spec.get('want', 'gs')
     if spec.get('idmrg') is not None:
         from .idmrg import idmrg_ground_state
-        res = idmrg_ground_state(
-            spec['idmrg'], charge_sector=spec.get('charge_sector'),
+        options = dict(charge_sector=spec.get('charge_sector'),
             chi_max=int(spec.get('chi_max', 128)),
             truncerr=float(spec.get('truncerr', 1e-10)),
             max_sweeps=int(spec.get('max_sweeps', 20)),
-            mixer=bool(spec.get('mixer', True)),
-            mps_dtype=spec.get('mps_dtype', 'complex'),
-            progress_arr=progress_arr,
-            pauli_strings=spec.get('pauli_strings'))
+            mixer=spec.get('mixer', True), progress_arr=progress_arr, cancel=cancel)
+        path = spec.get('idmrg_path')
+        if path is None:
+            res = idmrg_ground_state(
+                spec['idmrg'], **options, mps_dtype=spec.get('mps_dtype', 'complex'),
+                psi0=spec.get('psi0'), psi0_checkpoint=spec.get('psi0_checkpoint'),
+                return_state=spec.get('return_state', False), checkpoint_out=spec.get('checkpoint_out'),
+                cut=spec.get('idmrg_cut'), resume=spec.get('idmrg_resume', False),
+                pauli_strings=spec.get('pauli_strings'), **spec.get('idmrg_solver_options', {}))
+        else:
+            from .pump import pump_sweep
+            from .state import load_state_checkpoint
+            checkpoint = spec.get('psi0_checkpoint')
+            initial = load_state_checkpoint(checkpoint) if checkpoint else spec.get('psi0')
+            pump = pump_sweep(lambda phi: spec['idmrg'], **path, **options, psi0=initial,
+                              cut=spec.get('idmrg_cut') if spec.get('idmrg_cut') is not None else 0,
+                              pauli_strings=spec.get('pauli_strings'), retain_states=False,
+                              solver_options=spec.get('idmrg_solver_options'))
+            res = dict(pump['forward'][-1], pump=pump)
         res['method'] = 'gs'
         res['want'] = 'gs'
         res['states'] = spec.get('states')
