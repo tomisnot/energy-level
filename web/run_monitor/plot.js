@@ -145,6 +145,32 @@ export function drawHistogram(canvas, hist, win, alpha = 0.85) {
 }
 export const palette=['#0f766e','#2563eb','#b45309','#be185d','#7c3aed','#0369a1']
 /**
+ * 频率 → 颜色（与旧 GUI 动态页同一口径：log 频率映射到 plasma 色标）。
+ * 任意波形（freq<=0）用灰；只有单一频率时取色标中段。
+ * 输入面板的波形曲线与结果页的场尺共用它 —— 同一束光永远同色。
+ */
+/** 能级组 → 颜色：输入表格与能级图共用，保证同一组在两处同色。 */
+export function groupColors(groups){
+  const map={}
+  ;[...new Set(groups||[])].forEach((g,i)=>{map[String(g)]=palette[i%palette.length]})
+  return map
+}
+export function freqPalette(freqs){
+  const ok=(freqs||[]).map(Number).filter(v=>v>0&&Number.isFinite(v))
+  const lo=ok.length?Math.log10(Math.min(...ok)):0
+  const hi=ok.length?Math.log10(Math.max(...ok)):0
+  const plasma=[[13,8,135],[70,3,159],[114,1,168],[156,23,158],[189,55,134],[216,87,107],[237,121,83],[251,159,58],[254,202,38],[240,249,33]]
+  const pick=t=>{const x=Math.max(0,Math.min(1,t))*(plasma.length-1),i=Math.floor(x),j=Math.min(plasma.length-1,i+1),u=x-i
+    return `rgb(${plasma[i].map((v,k)=>Math.round(v+(plasma[j][k]-v)*u)).join(',')})`}
+  return f=>{
+    const v=Number(f)
+    if(!(v>0)||!Number.isFinite(v))return '#8a8a8a'
+    if(!(hi>lo))return pick(0.55)
+    return pick((Math.log10(v)-lo)/(hi-lo))
+  }
+}
+
+/**
  * 分位数阈值：按"有多少比例的值在它下面"取数，而不是按"最大值的一个比例"。
  *
  * 为什么：值分布常常又密又偏（大量小 |值| + 少数尖峰）。用 max*pct 时，
@@ -197,16 +223,29 @@ export function color(value,lo,hi,phase=false,signed=false) {
 }
 export function drawLines(canvas, curves, options={}) {
   const box=canvasContext(canvas);if(!box)return
-  const {ctx,w,h}=box, left=53,right=19,top=options.compact?25:43,bottom=options.compact?29:52
+  const {ctx,w,h}=box, left=options.compact?48:58,right=19,top=options.compact?22:50,bottom=options.compact?29:52
   if(!curves.some(c=>(c.y||[]).some(finite))){ctx.textAlign='center';ctx.fillStyle='#64748b';ctx.fillText('没有返回此观测量的含时序列',w/2,h/2);return}
   const all=curves.flatMap(c=>(c.y||[]).flatMap((y,i)=>finite(y)?[y-(c.error?.[i]||0),y+(c.error?.[i]||0)]:[]))
   let [lo,hi]=extent(all); if(options.yRange)[lo,hi]=options.yRange
   if(options.histogram)lo=0
+  const rawLo=lo, rawHi=hi
   if(lo===hi){const d=Math.max(.05,Math.abs(lo)*.1);lo-=d;hi+=d}else{const d=(hi-lo)*.08;lo-=d;hi+=d}
   if(options.histogram)lo=0
+  // 概率/布居类量（原值≥0）不该因为 8% 留白出现负轴
+  if(rawLo>=0&&lo<0&&lo>-(hi-lo)*0.25)lo=0
+  // 取整刻度：1/2/5×10^k，最多约 6 格；轴端点也吸附到整刻度
+  const niceStep=span=>{const raw=(span||1)/4,p=10**Math.floor(Math.log10(raw)),e=raw/p
+    return (e>=7.5?10:e>=3.5?5:e>=1.5?2:1)*p}
+  // 概率/占据这类 [0,1] 量：轴就取 0…1，不让留白吃掉五分之一高度
+  if(rawLo>=-1e-9&&rawHi<=1.0001&&(rawLo<=0.05||rawHi>=0.95)){lo=0;hi=1}
+  const step=niceStep(hi-lo)||1
+  lo=Math.floor(lo/step)*step; hi=Math.ceil(hi/step)*step
   const [xlo,xhi]=extent(curves.flatMap(c=>c.x||[])), x=v=>xhi===xlo?(left+w-right)/2:left+(w-left-right)*(v-xlo)/(xhi-xlo), y=v=>h-bottom-(h-top-bottom)*(v-lo)/(hi-lo||1)
-  ctx.textAlign='right';ctx.fillStyle='#475569'
-  for(let i=0;i<=3;i++){const v=lo+(hi-lo)*i/3,yy=y(v);ctx.strokeStyle='#cbd5e1';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(left,yy);ctx.lineTo(w-right,yy);ctx.stroke();ctx.fillText(fmt(v,3),left-8,yy+4)}
+  ctx.textAlign='right';ctx.fillStyle='#475569';ctx.font='11px "Segoe UI", sans-serif'
+  for(let v=lo;v<=hi+step*1e-9;v+=step){const yy=y(v);ctx.strokeStyle='#e2e8f0';ctx.lineWidth=1
+    ctx.beginPath();ctx.moveTo(left,yy);ctx.lineTo(w-right,yy);ctx.stroke()
+    ctx.fillText(fmt(v,3),left-8,yy+4)}
+  ctx.font='12px "Segoe UI", sans-serif'
   ctx.textAlign='center'
   for(let i=0;i<=(xlo===xhi?0:4);i++){const v=xlo+(xhi-xlo)*i/4;ctx.fillText(fmt(v,2),x(v),h-bottom+18)}
   ctx.textAlign='right';ctx.font='10px sans-serif';ctx.fillText(options.xLabel||'',w-right,h-bottom+28);ctx.font='12px sans-serif'

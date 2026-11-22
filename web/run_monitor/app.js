@@ -1,9 +1,10 @@
 import {ResultView} from './visualization.js'
-import {escape,fmt,finite,canvasContext,projection,bestPlane,drawLines,palette,quantileCut} from './plot.js'
+import {escape,fmt,finite,canvasContext,projection,bestPlane,drawLines,palette,quantileCut,freqPalette,groupColors} from './plot.js'
 const $=s=>document.querySelector(s)
 const statusNames={running:'计算中',completed:'已完成',failed:'运行失败',cancelled:'已取消'}
 const results=new Map(),inflight=new Map(),saved=new Map(),inputState=new Map()
 let records=[],selected=null,filter='all',page='runs',widget=null,signature='',lastWheel=0,connected=false,renderToken=0,renderedId=null
+const drilled=new Set()   // 用户从组卡片里点开过的成员：不再显示组卡片
 const bodyName=r=>r.nbody==='many'?(r.equilibrium?'多体平衡态':'多体演化'):r.two_body||r.nbody==='pair'?'两体演化':'单体演化'
 const filtered=()=>records.filter(r=>(filter==='all'||filter==='attention'?filter==='all'||['failed','cancelled'].includes(r.status):r.status===filter)&&`${r.id} ${r.reason||''} ${r.run.method||''} ${r.run.want||''} ${((r.run.setup||{}).intent||{}).label||''}`.toLowerCase().includes($('#search').value.trim().toLowerCase()))
 function dispose(){if(widget){saved.set(renderedId,{...widget.state,playing:false});widget.destroy();widget=null}}
@@ -18,7 +19,14 @@ function levels(run){
     for(const atom of run.atoms||[])for(const role of ['g','r']){const q=atom[role];if(!q)continue;const key=JSON.stringify(q);if(seen.has(key))continue;seen.add(key);const group=Array.isArray(q)?`${q[0]} / l=${q[1]} / j=${fraction(q[2])}`:'局部能级';if(!grouped.has(group))grouped.set(group,[]);grouped.get(group).push(`${role} · ${level(q)}`)}
   }else for(const s of run.states||[]){const group=s.group_label||(finite(s.n)?`${s.n} / l=${s.l} / j=${fraction(s.j)}`:'具体能级');if(!grouped.has(group))grouped.set(group,[]);grouped.get(group).push(s.label||s.qstr||'未命名态')}
   const total=[...grouped.values()].reduce((sum,values)=>sum+values.length,0)
-  return [...grouped].map(([name,values])=>`<details data-group="${escape(name)}"${total<16?' open':''}><summary>${escape(name)} · ${values.length}</summary><div class="level-rows">${values.map(s=>`<span>${escape(s)}</span>`).join('')}</div></details>`).join('')||'<div class="small-note">没有返回局部能级身份</div>'
+  // 组色与能级图共用同一套（同一组在两处同色）
+  const gcolor=groupColors([...grouped.keys()])
+  const dot=n=>`<i class="gdot" style="background:${gcolor[n]||'#94a3b8'}"></i>`
+  // 每组只有一条时不折叠：折叠头在“一个能级一组”时纯属噪声
+  if([...grouped.values()].every(v=>v.length===1)){
+    return [...grouped].map(([name,values])=>`<div class="level-flat"><span class="level-tag">${dot(name)}${escape(name)}</span><span>${escape(values[0])}</span></div>`).join('')
+  }
+  return [...grouped].map(([name,values])=>`<details data-group="${escape(name)}"${total<16?' open':''}><summary>${dot(name)}${escape(name)} · ${values.length}</summary><div class="level-rows">${values.map(s=>`<span>${escape(s)}</span>`).join('')}</div></details>`).join('')||'<div class="small-note">没有返回局部能级身份</div>'
 }
 function initial(run){const value=run.psi0??run.config?.['manybody.psi0'];if(value==null)return run.nbody==='many'?'|g…g⟩':'未指定';if(typeof value==='object')return value.kind?`${value.kind}${value.backend?' / '+value.backend:''}`:JSON.stringify(value).slice(0,100);return String(value)}
 // ---- 装配：`manybody.build` 是构造器**真正用掉的入参**；回执由 calib 现算 ----
@@ -26,11 +34,16 @@ const buildOf=run=>(run&&run.build)||{}
 const SOURCE_LABEL={arc:'ARC 标定',file:'文件'}
 function chip(text,cls=''){return `<span class="chip ${cls}">${escape(String(text))}</span>`}
 function qchip(label,value,state){return `<span class="q ${state||''}">${escape(label)} ${escape(String(value))}</span>`}
-function runTitle(r){const label=((r.run.label)||'').trim();const reason=(r.reason||'').trim();return label||((reason&&reason!=='AI 运行')?reason:null)||r.run.want||r.run.method||'准备配置'}
+const GENERIC_REASON=new Set(['AI 运行','command run','CLI 运行','MCP 运行'])
+function runTitle(r){const label=((r.run.label)||'').trim();const reason=(r.reason||'').trim()
+  if(label)return label
+  if(reason&&!GENERIC_REASON.has(reason))return reason
+  const run=r.run||{}
+  return run.method?`${bodyName(run)} · ${run.method}`:(run.want||'准备配置')}
 function captionMarkup(run,record){
   const label=((run.label)||'').trim(),reason=((record&&record.reason)||'').trim()
   const b=buildOf(run),source=SOURCE_LABEL[b.source]||null
-  const titleText=label||((reason&&reason!=='AI 运行')?reason:null)
+  const titleText=label||((reason&&!GENERIC_REASON.has(reason))?reason:null)
   if(!titleText&&!source)return ''
   const title=titleText?`<div class="title">${escape(titleText)}</div>`:''
   return `<div class="caption">${title}${source?`<div class="chips">${chip(source,'accent')}${b.file?chip(b.file):''}</div>`:''}</div>`
@@ -59,8 +72,12 @@ function buildMarkup(run){
 function inputMarkup(run,record){
   const cfg=run.config||{},many=run.nbody==='many',drives=run.drives_preview||[]
   const cs=run.calib_summary||{}
-  const model=many?`calib · ${cs.n_atoms??run.atoms?.length??'—'} 原子 · ${cs.n_pairs??'—'} 对${cs.fingerprint?' · 指纹 '+escape(cs.fingerprint):''}`:null
-  const levelBlock=`<h3>具体能级 · 可按能级组折叠</h3>${levels(run)}`
+  // 模型槽：**每种运行**都有一句摘要 + 同一套指纹算法（多体 = calib，单/两体 = 能级/几何/波数）
+  const ms=run.model_summary||{}
+  const model=many?('calib · '+(cs.n_atoms??run.atoms?.length??'—')+' 原子 · '+(cs.n_pairs??'—')+' 对'+(cs.fingerprint?' · 指纹 '+escape(cs.fingerprint):''))
+    :(ms.fingerprint?((ms.kind==='pair'?'两体':'单体')+' · '+(ms.n_levels??'—')+' 能级'+(ms.geometry?' · R '+fmt(ms.geometry.R_um,3)+' µm · θ '+fmt(ms.geometry.theta_deg,2)+'°':'')+' · '+(ms.n_waves??0)+' 波 · 指纹 '+escape(ms.fingerprint)):null)
+  // 能级表只对单体/两体有意义：多体的第一等对象是原子阵列与构型，能级表在那里是噪声
+  const levelBlock=many?'':`<h3>具体能级 · 可按能级组折叠</h3>${levels(run)}`
   const build=buildMarkup(run)
   const hBlock=many?`<h3>哈密顿量</h3><div class="model-formula"><code>载入中…</code></div>`:''
   const geo=`${many?`<h3>原子几何 · 系数视图</h3><div class="geo-tools"><label>原子 <select class="atom-quantity" disabled><option value="delta">δ</option><option value="omega">Ω</option><option value="initial">初态 ⟨σᶻ⟩</option><option value="none">不显示</option></select></label><label>耦合 <select class="pair-quantity" disabled><option value="J">J</option><option value="V">V</option><option value="none">不显示</option></select></label><label>隐藏弱关联<input class="pair-threshold" type="range" min="0" max="90" step="5" value="0" aria-label="隐藏弱关联（按 |系数| 阈值）"></label></div><canvas class="input-geometry" role="img" aria-label="原子几何与系数"></canvas><div class="geo-legend"></div>`:''}<div class="geo-readout"></div>`
@@ -71,8 +88,10 @@ function inputMarkup(run,record){
   if(steps)timeline.push(chip(`${steps} 内部步`))
   const algorithm=run.algorithm
   const headRow=chipRow('体系 / 方法 / 请求',[chip(bodyName(run),'accent'),chip(run.method||'准备中'),chip(run.want_label||run.want||'含时演化')])
-  const algorithmRow=algorithm?chipRow('算法参数 · '+(algorithm.label||algorithm.name),(algorithm.params||[]).map(p=>chip(`${p.label} ${p.value}${p.unit?' '+p.unit:''}`))):''
-  return `${captionMarkup(run,record)}<div class="section-label">输入 / RUNSPEC</div><dl class="params">${headRow}${many?pair('模型',model,true):''}${build.row}${pair(many?'有效维度':'能级数',many?`${run.dim??'—'}`:run.states?.length)}${chipRow('时间轴',timeline)}${algorithmRow}${run.field?pair('磁场 B',fmt(run.field.B_gauss)+' G'):''}${run.psi0_label&&(!many||run.psi0_role==='warm_start')?pair(run.psi0_role==='warm_start'?'初态（仅初始猜测）':'初态',run.psi0_label,true):''}${run.plan_summary?.kind&&run.plan_summary.kind!=='none'?pair('约束',run.plan_summary.kind+' · '+run.plan_summary.mode,true):''}${!many&&run.drive?.kind==='segments'?pair('分段驱动',`${run.drive.n_segments} 段 · t0 ${run.drive.segments.map(s=>fmt(s.t0)).join(' / ')}${run.drive.interp==='midpoint'?' · 中点':''}`,true):''}${run.observables?.pauli_count?pair('Pauli 串',`${run.observables.pauli_count} 条`):''}</dl>${hBlock}${geo}${many?'':levelBlock}${run.equilibrium?'':`<h3>${many?'驱动 Ω / δ':'波形光强包络'}</h3>${drives.length?'<canvas class="drive-mini" role="img" aria-label="真实输入波形"></canvas><div class="small-note">'+escape(drives.slice(0,3).map(d=>d.label).join(' · '))+(drives.length>3?' …':'')+'</div>':'<div class="small-note">'+escape(run.drive_preview_note||'静态驱动 / 无光场波形')+'</div>'}`}${build.details}<h3>耗散与配置提醒</h3><div class="small-note">${escape((run.warnings||[]).join('；')||((run.decays||run.decays_A||[]).length+' 条显式衰减通道'))}</div><details class="input-detail"><summary>输入详情（RunSpec 节选）</summary><div class="small-note">下面是这次运行真正落地的 RunSpec 中可读的几块；完整数值在运行存档里。</div><div class="detail-block"><b>模型摘要 · calib_summary</b><span>原子数/对数/指纹；只由 calib 现算，不含通道</span><pre class="small-note">${escape(JSON.stringify(cs,null,2))}</pre></div><div class="detail-block"><b>装配入参 · manybody.build</b><span>构造器真正用掉的那份入参（文件/ARC → calib）</span><pre class="small-note">${escape(JSON.stringify(run.build||null,null,2))}</pre></div><div class="detail-block"><b>装配回执 · build_receipt</b><span>由 calib 现算的核对用事实：指纹、Σ|J|、丢弃对数、guard 剔除数、尾界；运行路径不使用</span><pre class="small-note">${escape(JSON.stringify(run.build_receipt||null,null,2))}</pre></div><div class="detail-block"><b>引擎参数 · engine_kwargs</b><span>后端实际收到的选项（求解器/容差/预算等）</span><pre class="small-note">${escape(JSON.stringify(run.engine_kwargs||{},null,2))}</pre></div></details>`
+  // 时长/采样点已经在「时间轴」一行里了，算法卡不再重复
+  const seenTimeline=new Set(['时长','采样点','引擎'])
+  const algorithmRow=algorithm?chipRow('引擎',[(algorithm.label||algorithm.name)].concat((algorithm.params||[]).filter(p=>!seenTimeline.has(p.label)).map(p=>`${p.label} ${p.value}${p.unit?' '+p.unit:''}`)).map((t,i)=>chip(t,i===0?'accent':''))):''
+  return `${captionMarkup(run,record)}<div class="section-label">输入 / RUNSPEC</div><dl class="params">${headRow}${pair('模型',model||'—',true)}${build.row}${pair(many?'有效维度':'能级数',many?`${run.dim??'—'}`:run.states?.length)}${chipRow('时间轴',timeline)}${algorithmRow}${run.field?pair('磁场 B',fmt(run.field.B_gauss)+' G'):''}${run.psi0_label&&(!many||run.psi0_role==='warm_start')?pair(run.psi0_role==='warm_start'?'初态（仅初始猜测）':'初态',run.psi0_label,true):''}${run.plan_summary?.kind&&run.plan_summary.kind!=='none'?pair('约束',run.plan_summary.kind+' · '+run.plan_summary.mode,true):''}${!many&&run.drive?.kind==='segments'?pair('分段驱动',`${run.drive.n_segments} 段 · t0 ${run.drive.segments.map(s=>fmt(s.t0)).join(' / ')}${run.drive.interp==='midpoint'?' · 中点':''}`,true):''}${run.observables?.pauli_count?pair('Pauli 串',`${run.observables.pauli_count} 条`):''}</dl>${hBlock}${geo}${many?'':levelBlock}${run.equilibrium?'':`<h3>${many?'驱动 Ω / δ':'波形光强包络'}</h3>${drives.length?'<canvas class="drive-mini" role="img" aria-label="真实输入波形"></canvas><div class="small-note">'+escape(drives.slice(0,3).map(d=>d.label).join(' · '))+(drives.length>3?' …':'')+'</div>':'<div class="small-note">'+escape(run.drive_preview_note||'静态驱动 / 无光场波形')+'</div>'}`}${build.details}<h3>耗散与配置提醒</h3><div class="small-note">${escape((run.warnings||[]).join('；')||((run.decays||run.decays_A||[]).length+' 条显式衰减通道'))}</div><details class="input-detail"><summary>输入详情（RunSpec 节选）</summary><div class="small-note">下面是这次运行真正落地的 RunSpec 中可读的几块；完整数值在运行存档里。</div><div class="detail-block"><b>模型摘要 · calib_summary</b><span>原子数/对数/指纹；只由 calib 现算，不含通道</span><pre class="small-note">${escape(JSON.stringify(cs,null,2))}</pre></div>${!many&&ms.fingerprint?'<div class="detail-block"><b>模型摘要 · model_summary</b><span>与多体 calib_summary 同一套算法：能级/场/驱动/几何 → 指纹；只认数，不认来源</span><pre class="small-note">'+escape(JSON.stringify(ms,null,2))+'</pre></div>':''}<div class="detail-block"><b>装配入参 · manybody.build</b><span>构造器真正用掉的那份入参（文件/ARC → calib）</span><pre class="small-note">${escape(JSON.stringify(run.build||null,null,2))}</pre></div><div class="detail-block"><b>装配回执 · build_receipt</b><span>由 calib 现算的核对用事实：指纹、Σ|J|、丢弃对数、guard 剔除数、尾界；运行路径不使用</span><pre class="small-note">${escape(JSON.stringify(run.build_receipt||null,null,2))}</pre></div><div class="detail-block"><b>引擎参数 · engine_kwargs</b><span>后端实际收到的选项（求解器/容差/预算等）</span><pre class="small-note">${escape(JSON.stringify(run.engine_kwargs||{},null,2))}</pre></div></details>`
 }
 // ---- 哈密顿量可视化：单原子项（节点）+ 两原子项（边）同时画，各自独立选择 ----
 let currentModel=null,atomMode='delta',pairMode='J',geoRun=null
@@ -220,7 +239,80 @@ function paintInput(run){
   if(pairSel)pairSel.onchange=()=>{pairMode=pairSel.value;paintGeometry(geoRun)}
   const thr=$('.pair-threshold')
   if(thr){thr.value=String(geoThreshold);thr.oninput=()=>{geoThreshold=Number(thr.value)||0;paintGeometry(geoRun)}}
-  const wave=$('.drive-mini');if(wave)drawLines(wave,(run.drives_preview||[]).slice(0,3).map((d,i)=>({x:d.x,y:d.values,label:d.label,color:palette[i]})),{compact:true,xLabel:'ns'})
+  // 输入曲线按**频率**上色，与结果页场尺同一套色（同一束光两处同色）
+  const wave=$('.drive-mini')
+  if(wave){
+    const traces=(run.drives_preview||[]).slice(0,3)
+    const colorOf=freqPalette(traces.map(d=>d.freq_mhz))
+    // 有频率就按频率上色（与结果页场尺同色）；旧卡片没带 freq 时退回按序号，
+    // 至少不会把几束光画成同一色。
+    drawLines(wave,traces.map((d,i)=>({x:d.x,y:d.values,label:d.label,
+      color:Number(d.freq_mhz)>0?colorOf(d.freq_mhz):palette[i%palette.length]})),{compact:true,xLabel:'ns'})
+  }
+}
+// ---- 编排组：一组参数扫描的成员卡片折叠成一张组卡片 -------------------------
+const groupOf=r=>(r&&r.group&&r.group.id&&Array.isArray(r.group.points))?r.group:null
+const groupAnchor=g=>(g.points||[]).map(p=>p.run_id).find(Boolean)||null
+const statusCn={completed:'完成', failed:'失败', cancelled:'取消', running:'计算中'}
+function groupBadge(g){const c=g.counts||{};const parts=[]
+  if(c.done)parts.push(`${c.done} 完成`);if(c.running)parts.push(`${c.running} 计算中`);if(c.failed)parts.push(`${c.failed} 失败`)
+  return parts.join(' · ')||'—'}
+function groupPlot(canvas,g){
+  if(!canvas)return
+  const box=canvasContext(canvas);if(!box)return
+  const {ctx,w,h}=box, pts=(g.points||[]).slice().sort((a,b)=>(Number(a.x)||0)-(Number(b.x)||0))
+  const xs=pts.map(p=>Number(p.x)).filter(Number.isFinite), ys=pts.map(p=>Number(p.y)).filter(Number.isFinite)
+  const padL=54,padR=16,padT=16,padB=34
+  const xlo=xs.length?Math.min(...xs):0, xhi=xs.length?Math.max(...xs):1
+  const ylo=ys.length?Math.min(...ys):0, yhi=ys.length?Math.max(...ys):1
+  const X=v=>padL+(xhi===xlo?(w-padL-padR)/2:(w-padL-padR)*(v-xlo)/(xhi-xlo))
+  const Y=v=>h-padB-(h-padT-padB)*(yhi===ylo?0.5:(v-ylo)/(yhi-ylo))
+  ctx.fillStyle='#475569';ctx.font='11px "Segoe UI", sans-serif';ctx.textAlign='right'
+  for(let k=0;k<=3;k++){const v=ylo+(yhi-ylo)*k/3,yy=Y(v)
+    ctx.strokeStyle='#e2e8f0';ctx.beginPath();ctx.moveTo(padL,yy);ctx.lineTo(w-padR,yy);ctx.stroke()
+    ctx.fillText(fmt(v,3),padL-6,yy+4)}
+  ctx.textAlign='center'
+  for(let k=0;k<=3;k++){const v=xlo+(xhi-xlo)*k/3;ctx.fillText(fmt(v,3),X(v),h-padB+16)}
+  ctx.fillStyle='#64748b';ctx.textAlign='center'
+  ctx.fillText(String((g.axis||{}).name||''),padL+(w-padL-padR)/2,h-6)
+  ctx.strokeStyle='#0f766e';ctx.lineWidth=1.8;ctx.beginPath();let open=false
+  pts.forEach(p=>{const x=Number(p.x),y=Number(p.y)
+    if(!Number.isFinite(x)||!Number.isFinite(y)){open=false;return}
+    const px=X(x),py=Y(y);open?ctx.lineTo(px,py):ctx.moveTo(px,py);open=true})
+  ctx.stroke()
+  pts.forEach(p=>{const x=Number(p.x),y=Number(p.y)
+    if(!Number.isFinite(x))return
+    const px=X(x)
+    if(!Number.isFinite(y)){ctx.strokeStyle='#dc2626';ctx.lineWidth=1.6;ctx.beginPath()
+      ctx.moveTo(px-4,h-padB-4);ctx.lineTo(px+4,h-padB+4);ctx.moveTo(px+4,h-padB-4);ctx.lineTo(px-4,h-padB+4);ctx.stroke();return}
+    ctx.fillStyle='#0f766e';ctx.beginPath();ctx.arc(px,Y(y),3.2,0,Math.PI*2);ctx.fill()})
+}
+function renderGroup(g){
+  const pts=(g.points||[]).slice().sort((a,b)=>(Number(a.x)||0)-(Number(b.x)||0))
+  const rows=pts.map(p=>{const st=String(p.status||'running')
+    const y=Number.isFinite(Number(p.y))?fmt(Number(p.y),5):'—'
+    return `<tr class="grp-row" data-run="${escape(p.run_id||'')}">
+      <td>${escape(p.label||'')}</td><td>${escape(Number.isFinite(Number(p.x))?String(p.x):'—')}</td>
+      <td>${escape(y)}</td>
+      <td><span class="dot ${escape(st)}"></span>${escape(statusCn[st]||st)}</td>
+      <td class="why">${escape(p.error||'')}</td></tr>`}).join('')
+  const axis=(g.axis||{}), metric=(g.metric||{})
+  return `<article class="run-card group-card"><header class="card-head">
+    <span class="id">${escape(g.id)}</span><span>${escape(g.label||'参数扫描')}</span>
+    <span class="reason">${escape(groupBadge(g))}</span>
+    <span class="status completed">编排组 · ${(g.points||[]).length} 点</span></header>
+    <div class="card-content group-content">
+      <div class="group-plot-wrap"><canvas class="group-plot" role="img" aria-label="扫描曲线"></canvas></div>
+      <div class="group-side">
+        <div class="section-label">扫描</div>
+        <div class="group-meta"><b>${escape(axis.name||'参数')}</b>${axis.unit?` / ${escape(axis.unit)}`:''}
+          · <b>${escape(metric.label||'指标')}</b></div>
+        ${g.note?`<div class="small-note">${escape(g.note)}</div>`:''}
+        <div class="section-label" style="margin-top:10px">成员卡片</div>
+        <table class="group-table"><thead><tr><th>点</th><th>x</th><th>y</th><th>状态</th><th>原因</th></tr></thead>
+        <tbody>${rows}</tbody></table>
+        <div class="small-note">点一行 → 打开该点的完整卡片</div>
+      </div></div></article>`
 }
 function saveInput(){const panel=$('.input-panel');if(panel&&renderedId)inputState.set(renderedId,{scroll:panel.scrollTop,groups:new Map([...panel.querySelectorAll('[data-group]')].map(d=>[d.dataset.group,d.open]))})}
 function restoreInput(){const panel=$('.input-panel'),old=inputState.get(selected);if(!panel||!old)return;panel.scrollTop=old.scroll;panel.querySelectorAll('[data-group]').forEach(d=>{if(old.groups.has(d.dataset.group))d.open=old.groups.get(d.dataset.group)})}
@@ -250,11 +342,24 @@ async function render(){
   const list=filtered();if(!list.some(r=>r.id===selected)){dispose();selected=list[0]?.id||null;signature=''}updateNavigation(list)
   const record=list.find(r=>r.id===selected)
   if(!record){dispose();signature='';$('#card-host').innerHTML=`<div class="empty"><b>${connected?'等待 AI 发起运行':'等待连接 EL'}</b><p>${connected?'每次运行都会在这里生成卡片。':'请从 EL 的 AI 模式打开本页。服务不可用时不会展示示例计算结果。'}</p></div>`;return}
+  // 编排组：默认显示折叠的组卡片；点开某个成员才显示它的完整卡片
+  const grp=groupOf(record)
+  if(grp&&!drilled.has(record.id)){
+    const gkey=`group|${grp.id}|${JSON.stringify(grp.counts||{})}|${(grp.points||[]).length}`
+    if(signature===gkey)return
+    saveInput();dispose();signature=gkey;renderedId=record.id
+    $('#card-host').innerHTML=renderGroup(grp)
+    groupPlot($('.group-plot'),grp)
+    $('#card-host').querySelectorAll('.grp-row').forEach(tr=>{tr.onclick=()=>{const rid=tr.dataset.run;if(!rid)return;drilled.add(rid);choose(rid)}})
+    return
+  }
   const key=`${record.id}|${record.status}|${record.result_version}|${record.input_version}`
   if(signature===key){const progress=$('.progress-track i');if(progress)progress.style.width=Math.max(0,Math.min(100,record.progress||0))+'%';if($('.progress-text'))$('.progress-text').textContent=fmt(record.progress||0,1)+'% · '+(record.elapsed||'—');if($('.stage-text')&&record.status==='running')$('.stage-text').textContent=record.stage;return}
   saveInput();dispose();signature=key;renderedId=record.id;const token=++renderToken
   currentModel=null;atomMode='delta';pairMode='J';geoThreshold=0;geoZoom=1;geoPanX=0;geoPanY=0
-  $('#card-host').innerHTML=`<article class="run-card"><header class="card-head"><span class="id">${escape(record.id)}</span><span>${escape(record.createdAt)}</span><span class="reason">${escape(record.reason||bodyName(record.run))}</span>${record.operation_id?`<a class="facts" href="/api/operations/${encodeURIComponent(record.operation_id)}" target="_blank" rel="noopener" title="该次操作的执行事实与结果引用">操作事实</a>`:''}<span class="status ${escape(record.status)}">${escape(statusNames[record.status]||record.status)} · ${escape(record.elapsed||'—')}</span></header><div class="card-content"><aside class="input-panel">${inputMarkup(record.run,record)}</aside><section class="result-panel"><div class="result-header"><span class="section-label">输出 / ENGINE RESULT</span><span class="source">${escape(record.run.method||'')} · 真实运行</span></div>${record.error?`<div class="error">${escape(record.error)}</div>`:''}<div class="result-mount">${pending(record)}</div></section></div></article>`
+  $('#card-host').innerHTML=`<article class="run-card"><header class="card-head">${grp?`<button class="back-group" type="button">← 组卡片</button>`:''}<span class="id">${escape(record.id)}</span><span>${escape(record.createdAt)}</span><span class="reason">${escape(GENERIC_REASON.has((record.reason||"").trim())?bodyName(record.run):(record.reason||bodyName(record.run)))}</span>${record.operation_id?`<a class="facts" href="/api/operations/${encodeURIComponent(record.operation_id)}" target="_blank" rel="noopener" title="该次操作的执行事实与结果引用">操作事实</a>`:''}<span class="status ${escape(record.status)}">${escape(statusNames[record.status]||record.status)} · ${escape(record.elapsed||'—')}</span></header><div class="card-content"><aside class="input-panel">${inputMarkup(record.run,record)}</aside><section class="result-panel"><div class="result-header"><span class="section-label">输出 / ENGINE RESULT</span><span class="source">${escape(record.run.method||'')} · 真实运行</span></div>${record.error?`<div class="error">${escape(record.error)}</div>`:''}<div class="result-mount">${pending(record)}</div></section></div></article>`
+  const backBtn=$('.back-group')
+  if(backBtn)backBtn.onclick=()=>{drilled.delete(record.id);signature='';choose(record.id)}
   restoreInput();requestAnimationFrame(()=>{if(token!==renderToken)return;paintInput(record.run);if(!currentModel)paintModel(null,record.status==='running')})
   if(!record.input_version&&!record.result_version&&record.status!=='completed')return
   const mount=$('.result-mount')

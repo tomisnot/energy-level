@@ -78,3 +78,51 @@
   transform:translateX(-50%);appearance:textfield}
 .cb-tag::-webkit-outer-spin-button,.cb-tag::-webkit-inner-spin-button{-webkit-appearance:none;margin:0}
 .cb-tag:focus{outline:1px solid var(--teal);border-radius:3px;background:#ffffff;color:var(--text)}
+
+/* ---- 2026-11-22 视觉精修 ---- */
+.plot-label{position:absolute;left:14px;top:10px;pointer-events:none;font-size:12px;color:var(--muted);
+  max-width:calc(100% - 150px);line-height:1.45;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+  background:rgba(255,255,255,.82);border-radius:5px;padding:2px 8px;backdrop-filter:blur(2px)}
+.plot-label b{color:#1b2838;font-weight:600}
+.plot-legend{display:flex;flex-wrap:wrap;gap:2px 14px;font-size:11px;color:#475569;
+  align-items:center;flex-basis:100%;min-width:0;max-width:100%;margin-top:1px}
+.plot-legend span{display:inline-flex;align-items:center;white-space:nowrap;max-width:190px;overflow:hidden;text-overflow:ellipsis}
+.plot-legend i{display:inline-block;width:10px;height:3px;border-radius:2px;margin-right:5px;flex:0 0 auto}
+/* 能级表：一行一个，紧凑；组头带计数 */
+.level-rows{gap:2px!important}
+.level-rows span{background:transparent!important;border-radius:0;padding:2px 2px!important;font-size:12.5px;
+  color:var(--text);border-bottom:1px dashed #e6edf5}
+details[data-group]>summary{font-size:11.5px;color:var(--muted);padding:3px 0;letter-spacing:.2px}
+/* 参数区：行高与分隔线更轻 */
+.params>div{padding:3px 0!important;border-bottom:1px solid #e8eef6!important}
+.params dt{font-size:12px}
+.params dd{font-size:12.5px}
+/* 指标条与播放条更安静 */
+.metrics{padding:0 0 2px!important}
+.metric b{font-size:14px!important}
+.playback{min-height:26px!important;font-size:11.5px}
+.playback .duration{color:#94a3b8}
+.trace-box{height:112px!important}
+
+.level-flat{display:flex;align-items:baseline;gap:8px;padding:3px 2px;border-bottom:1px dashed #e6edf5}
+.level-flat .level-tag{font-size:10.5px;color:#94a3b8;white-space:nowrap;letter-spacing:.2px}
+.level-flat>span:last-child{font-size:12.5px;color:var(--text);overflow:hidden;text-overflow:ellipsis}
+
+.gdot{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:6px;vertical-align:middle;flex:0 0 auto}
+.level-tag{display:inline-flex;align-items:center}
+
+/* ---- 编排组卡片 ---- */
+.group-card .card-content{}
+.group-content{display:grid;grid-template-columns:minmax(0,1.15fr) minmax(0,1fr);gap:14px;padding:10px 12px}
+.group-plot-wrap{position:relative;border:1px solid var(--line);border-radius:7px;background:radial-gradient(ellipse at center,#f8fafc,#f1f5f9 80%);min-height:260px}
+.group-plot{display:block;width:100%;height:100%;min-height:260px}
+.group-side{min-width:0;display:flex;flex-direction:column;gap:6px}
+.group-meta{font-size:12px;color:var(--muted)}
+.group-table{width:100%;border-collapse:collapse;font-size:12px}
+.group-table th{text-align:left;color:var(--muted);font-weight:400;font-size:11px;padding:2px 6px;border-bottom:1px solid var(--line)}
+.group-table td{padding:3px 6px;border-bottom:1px dashed #e8eef6;white-space:nowrap}
+.group-table td.why{color:#b91c1c;white-space:normal;max-width:180px}
+.group-table tr.grp-row{cursor:pointer}
+.group-table tr.grp-row:hover td{background:#f1f5f9}
+.back-group{font-size:11px;padding:1px 8px;margin-right:8px}
+@media(max-width:980px){.group-content{grid-template-columns:1fr}}

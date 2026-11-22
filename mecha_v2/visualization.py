@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import numpy as np
 from src.core.manybody.results import compact_diagnostics
+from src.core import run_model as _run_model
 
 FRAMES = 160
 MAX_CELLS = 240_000
@@ -28,11 +29,16 @@ LABELS = {
     'observables.pauli_strings': 'Pauli 串期望',
     'observables.E_xy': '交换能 ⟨H_XY⟩', 'observables.P_z': '交错极化 P_z',
     'observables.n_exc': '激发数 Σ⟨nᵢ⟩', 'observables.S_ent': '中点纠缠熵 S',
+    'loss': '布居损失（离场）', 'loss_A': 'A 原子损失', 'loss_B': 'B 原子损失',
+    'pops_A': 'A 原子约化布居', 'pops_B': 'B 原子约化布居',
     'physical_loss': '物理损失', 'norm_drift': '数值范数漂移',
     'no_jump_weight_deficit': '无跳跃权重亏损', 'survival_weight': '无跳跃存活权重',
     'spins': '局部自旋向量', 'gaps': '能隙', 'ns': '平均激发密度',
     'Om_t': '驱动 Ω', 'de_t': '失谐 δ', 'evals': '本征能谱',
     'one_particle_energies': '单粒子能谱', 'jump_counts': '跳跃次数分布',
+    'observables.z_mean_um':'平均位置 ⟨z⟩', 'observables.k_mean_per_um':'平均动量 ⟨k⟩',
+    'observables.k_var_per_um2':'动量方差 Var(k)', 'observables.k2_mean_per_um2':'⟨k²⟩',
+    'observables.k_ens_var_per_um2':'系综动量方差', 'observables.internal_norm':'内态总布居',
     'E0':'基态能量 E₀','gap':'能隙 Δ',
     'average_sign':'平均符号','samples':'统计样本数',
     'spectral':'源态谱 S(ω)','spectrum_weights':'谱权重','source_norm':'源态权重',
@@ -64,16 +70,25 @@ def project_drives(run, config):
         return []
     t=np.linspace(0,float(end),160)
     traces=[]
-    if run.get('nbody')=='many':
+    if _run_model.is_many_kind(_run_model.kind_of_run(run)):
         from src.core.manybody.runtime import describe_drive
         interp = (config or {}).get('manybody.drive_interp') or 'left'
         return describe_drive(run.get('segments'), run.get('Om'), run.get('delta'),
                               run.get('n_atoms', 0), run.get('t_max'),
                               interp=interp)['traces']
     from src.core.waveforms import restore_waves
+    # 只画**这次 RunSpec 真正用到的**通道：GUI 单原子模式不清 A/B 键，
+    # 无条件遍历三代面板会把上一次两体配置残留的波形画进单体卡片。
+    counts = (run or {}).get('n_waves') or {}
     for channel in ('single','A','B'):
+        if counts and not int(counts.get(channel) or 0):
+            continue
         for wave in restore_waves(config.get('dynamic.waves_'+channel) or []):
-            traces.append(dict(label=channel+' · '+wave.name,x=numbers(t),
+            # freq/pol 随曲线一起下发：前端按**频率**上色（与尺子同一套色），
+            # 而不是按第几条曲线取色板——同一束光在两处必须同色。
+            traces.append(dict(label=channel+' · '+wave.name, name=wave.name,
+                channel=channel, freq_mhz=float(wave.freq_mhz),
+                pol=getattr(wave, 'pol', None), x=numbers(t),
                 values=numbers(wave.intensity_mwcm2*np.asarray(wave.waveform(t))),unit='mW/cm²'))
     return traces
 
@@ -141,6 +156,10 @@ _ALGORITHM_NAME = {
     'peps-real-time': 'PEPS 实时演化', 'ed': 'ED 精确传播',
     'dmrg': '有限 DMRG', 'idmrg': '无限 iDMRG',
     'classical-spin': '经典自旋',
+    # 单体/两体：引擎是按"内态处理方式"分的，卡片上必须能读出是哪一种
+    'mixed': '混合光子块 · DOP853', 'sambe': 'Sambe 光子块 · 免 RWA',
+    'hard': '硬积分 · 逐对耦合', 'twofield': '双场解析',
+    'reference': '参考解', 'grid': '三维外态 · 网格传播',
 }
 
 
@@ -161,7 +180,7 @@ def algorithm_view(run, config):
     run = run or {}
     method = str(run.get('method') or '')
     table = _ALGORITHM_CARD.get(method)
-    if table is None and run.get('nbody') == 'many' and not run.get('equilibrium'):
+    if table is None and _run_model.kind_of_run(run) == 'many-time':
         table = _ALGORITHM_CARD['tdvp']
     if not table:
         return None
@@ -185,6 +204,73 @@ def algorithm_view(run, config):
                 params=params) if params else None
 
 
+_ENV_TEXT = {'gauss': '高斯', 'square': '方波', 'file': '文件波形', 'arb': '任意波形'}
+
+
+def _env_text(env):
+    # 序列化包络 -> 一句人话（参数保留数值，不做二次换算）
+    if not isinstance(env, (list, tuple)) or not env:
+        return None
+    kind = _ENV_TEXT.get(str(env[0]), str(env[0]))
+    if str(env[0]) == 'gauss' and len(env) >= 4:
+        return '%s · 中心 %g ns · σ %g ns · 峰值 %g' % (kind, env[1], env[2], env[3])
+    if str(env[0]) == 'square' and len(env) >= 5:
+        return '%s · %g→%g ns · 边沿 %g ns' % (kind, env[1], env[4], env[2])
+    return kind
+
+
+def elementary_algorithm_view(run, config):
+    # 单体/两体的算法与数值口径卡：只列输入侧已声明的东西。
+    # 多体的算法卡读 engine_kwargs/calib；单体的对应物是
+    # dynamic.method / dynamic.external / dynamic.decays 这组间接参数——
+    # 它们在 build 之前就定了，正是人看懂 / AI 复现需要的那几句。
+    run = run or {}
+    config = config or {}
+    method = str(run.get('method') or config.get('dynamic.method') or '')
+    params = []
+    if method:
+        params.append(dict(label='引擎', value=_ALGORITHM_NAME.get(method, method), unit=None))
+    t_max = run.get('t_max')
+    if t_max is not None:
+        params.append(dict(label='时长', value=_card_number(float(t_max)), unit='ns'))
+    npts = run.get('npts')
+    if npts is not None:
+        params.append(dict(label='采样点', value=_card_number(int(npts)), unit=None))
+    ext = config.get('dynamic.external')
+    if isinstance(ext, dict) and ext:
+        n_xyz = ext.get('n_xyz')
+        if n_xyz:
+            params.append(dict(label='外态网格', value='×'.join(str(int(v)) for v in n_xyz), unit=None))
+        if ext.get('z_max_um') is not None:
+            params.append(dict(label='盒长 z', value=_card_number(2.0 * float(ext['z_max_um'])), unit='µm'))
+        if ext.get('dt_ns') is not None:
+            params.append(dict(label='步长', value=_card_number(float(ext['dt_ns'])), unit='ns'))
+        if ext.get('sigma_z_um') is not None:
+            params.append(dict(label='初态 σz', value=_card_number(float(ext['sigma_z_um'])), unit='µm'))
+        if ext.get('n_traj') is not None:
+            params.append(dict(label='轨迹', value=_card_number(int(ext['n_traj'])), unit=None))
+        if ext.get('thermal_K') is not None:
+            params.append(dict(label='初态温度', value=_card_number(float(ext['thermal_K'])), unit='µK'))
+        if ext.get('gpu'):
+            params.append(dict(label='后端', value='GPU', unit=None))
+        if ext.get('single_precision'):
+            params.append(dict(label='精度', value='complex64', unit=None))
+    decays = run.get('decays')
+    if isinstance(decays, (list, tuple)):
+        params.append(dict(label='衰变通道', value=_card_number(len(decays)), unit=None))
+    if run.get('field_loss'):
+        params.append(dict(label='场损失', value='开', unit=None))
+    if str(run.get('kind') or '') == 'pair':
+        a = len(run.get('decays_A') or []) if isinstance(run.get('decays_A'), (list, tuple)) else None
+        b = len(run.get('decays_B') or []) if isinstance(run.get('decays_B'), (list, tuple)) else None
+        if a is not None or b is not None:
+            params.append(dict(label='A/B 衰变通道', value='%s / %s' % (a, b), unit=None))
+    if not params:
+        return None
+    return dict(name=method or 'elementary',
+                label=_ALGORITHM_NAME.get(method, method or '单体'), params=params)
+
+
 def project_input_view(run, config):
     """Declared input view shared by the run card and MCP-side summaries.
 
@@ -193,7 +279,7 @@ def project_input_view(run, config):
     """
     n = int((run or {}).get('n_atoms') or 0)
     from src.core.manybody.runtime import describe_drive
-    if (run or {}).get('nbody') == 'many' and n:
+    if _run_model.is_many_kind(_run_model.kind_of_run(run)) and n:
         interp = ((run or {}).get('engine_kwargs') or {}).get('drive_interp')
         if interp is None:
             interp = (config or {}).get('manybody.drive_interp') or 'left'
@@ -218,13 +304,100 @@ def project_input_view(run, config):
         },
         'drives_preview': (drive['traces'] if drive is not None
                            else project_drives(run or {}, config or {})),
-        'algorithm': algorithm_view(run, config),
+        'algorithm': (algorithm_view(run, config)
+                      or (None if _run_model.is_many_kind(
+                              _run_model.kind_of_run(run or {}))
+                          else elementary_algorithm_view(run, config))),
     }
 
 
-def model_view(calib):
-    """模型本体 → 卡片可视化需要的三个数组（耦合/δ/Ω）。不做展示加工。"""
-    if not isinstance(calib, dict) or not (calib.get('atoms') or []):
+def _jtext(j):
+    # j 显示成 1/2、3/2 这种（避免 0.5/1.5 与 m 混淆）
+    try:
+        v = float(j)
+    except (TypeError, ValueError):
+        return str(j)
+    if abs(v * 2 - round(v * 2)) < 1e-9:
+        return '%d/2' % int(round(v * 2))
+    return ('%g' % v)
+
+
+def _elementary_model_view(model):
+    # 单体/两体的模型视图：能级行 + 驱动边（谁耦合谁）+ 静场/衰变/几何。
+    # 与多体的 delta/omega/pairs 同槽位，但内容按单体的物理来：能级是第一等对象。
+    kind = _run_model.kind_of_model(model)
+    levels = list(model.get('levels') or [])
+    rows, energies = [], []
+    for lv in levels[:64]:
+        try:
+            energies.append(float(lv.get('E_mhz') or 0.0))
+        except (TypeError, ValueError):
+            energies.append(0.0)
+    base = min(energies) if energies else 0.0
+    for i, lv in enumerate(levels[:64]):
+        # m 是能级图的**横轴**（静态页同一口径：F 态用 m_F，否则 m_J）——
+        # 有了它，π 跃迁竖直、σ± 斜一格，选择定则直接变成几何。
+        mval = lv.get('m')
+        if mval is None:
+            mval = lv.get('mF') if lv.get('kind') == 'F' else lv.get('m')
+        rows.append(dict(i=i, label=str(lv.get('label', i)), E_mhz=energies[i],
+                         E_rel_mhz=energies[i] - base,
+                         m=None if mval is None else float(mval),
+                         n=lv.get('n'), l=lv.get('l'), j=lv.get('j'),
+                         group='%s / l=%s / j=%s' % (lv.get('n'), lv.get('l'),
+                                                    _jtext(lv.get('j')))))
+    try:
+        from src.core.atomic_levels import find_state_index
+    except Exception:                                   # noqa: BLE001 - 展示层不拖垮运行
+        find_state_index = None
+    edges = []
+    for atom, waves in (model.get('drives') or {}).items():
+        for w in (waves or []):
+            if not isinstance(w, dict):
+                continue
+            dr = w.get('drive') or {}
+            i = j = -1
+            if find_state_index is not None and dr:
+                try:
+                    i = int(find_state_index(levels, dr.get('g')))
+                    j = int(find_state_index(levels, dr.get('e')))
+                except (TypeError, ValueError, KeyError):
+                    i = j = -1
+            edges.append(dict(atom=str(atom), name=str(w.get('name') or ''),
+                              i=i, j=j,
+                              freq_mhz=_num_or_none(w.get('freq_mhz')),
+                              intensity=_num_or_none(w.get('intensity')),
+                              pol=w.get('pol'), env=_env_text(w.get('env'))))
+    return dict(kind=kind, n_levels=len(levels),
+                levels=[[r['label'], _card_number(r['E_mhz'])] for r in rows],
+                level_rows=rows, drive_edges=edges,
+                field=dict(model.get('field') or {}),
+                drives={str(k): len(v or []) for k, v in (model.get('drives') or {}).items()},
+                n_decays=len(model.get('decays') or []),
+                decay_index=model.get('decay_index'),
+                geometry=model.get('geometry'))
+
+
+def _num_or_none(value):
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if np.isfinite(out) else None
+
+
+def model_view(model):
+    """模型槽 → 卡片要的小数组。**按 kind 分派**：每种运行都有自己的模型视图。
+
+    多体：逐原子 δ/Ω + 成对 J/V（画阵列）；
+    单/两体：能级表 + 逐通道波数 + 两体几何（R/θ/φ）。
+    """
+    if not isinstance(model, dict):
+        return None
+    if not _run_model.is_many_kind(_run_model.kind_of_model(model)):
+        return _elementary_model_view(model)
+    calib = model
+    if not (calib.get('atoms') or []):
         return None
     atoms = calib.get('atoms') or []
     pairs = calib.get('pairs') or []
@@ -252,7 +425,8 @@ def project_result(run, result):
     n = len(sites)
     # Compatibility for single/pair results and results produced before v1.
     if not descriptors:
-        for key in ('pops_atom','n_atom','S','energy','E','C','F','rho','corr','spins'):
+        for key in ('pops_atom','n_atom','S','energy','E','C','F','rho','corr',
+                    'spins','loss','loss_A','loss_B'):
             value = result.get(key)
             if value is None:
                 continue
@@ -274,6 +448,7 @@ def project_result(run, result):
             'energy': result.get('energies'), 'tau': result.get('taus')}
     datasets, scalars, notes, represented = [], [], [], set()
     remaining = MAX_CELLS
+    semantics = (result.get('basis') or {}).get('semantics')
 
     def encode(a):
         nonlocal remaining
@@ -297,6 +472,8 @@ def project_result(run, result):
                 continue
             axis_names = meta.get('axes',[])
             label = LABELS.get(path,path)
+            if path == 'pops' and semantics == 'level':
+                label = '能级布居'   # 同一份数据：列语义是能级时就不是构型概率
             if a.ndim == 0:
                 scalars.append(dict(id=path,label=label,value=numbers(a),unit=meta.get('unit','1')))
                 represented.add(path)
@@ -390,7 +567,7 @@ def project_result(run, result):
                 err=result.get('stderr') if path=='pops_atom' else None
                 if err is not None and ids is not None and np.asarray(err).shape==np.asarray(value).shape:
                     ds['stderr']=numbers(np.asarray(err)[ids])
-            elif 'basis' in axis_names:
+            elif {'basis', 'level', 'configuration'} & set(axis_names):
                 if a.ndim!=2:
                     continue
                 ranking=np.nanmax(np.abs(a),axis=0)
@@ -398,10 +575,11 @@ def project_result(run, result):
                 a=a[:,chosen]
                 basis=result.get('basis_states')
                 labels=result.get('states') or []
+                _unit = {'level': '能级', 'site': '原子'}.get(semantics, '构型')
                 ds.update(kind='basis',codes=[str(int(basis[i])) if basis is not None else str(int(i)) for i in chosen],
                     labels=[str(labels[i].get('label',i)) if i<len(labels) and isinstance(labels[i],dict) else str(i) for i in chosen],
-                    sampling=(f'主要 {len(chosen)} / {len(ranking)} 个构型；不是完整分布'
-                              if len(chosen)<len(ranking) else f'完整 {len(chosen)} 个构型'))
+                    sampling=(f'主要 {len(chosen)} / {len(ranking)} 个{_unit}；不是完整分布'
+                              if len(chosen)<len(ranking) else f'完整 {len(chosen)} 个{_unit}'))
             elif path=='jump_counts':
                 unique,counts=np.unique(a[np.isfinite(a)],return_counts=True)
                 if len(unique)<=40:
@@ -442,6 +620,40 @@ def project_result(run, result):
             datasets.append(ds); represented.add(path)
         except (ValueError,TypeError,IndexError) as exc:
             notes.append(path+'：无法映射（'+str(exc)[:120]+'）')
+
+    # 单体/两体的分项量不进 data_schema：loss 已由上面的 1-D 白名单覆盖，
+    # pops_A/pops_B（每原子约化布居，N 列）在这里逐列展开成曲线。标签取
+    # **RunSpec 的单原子态名**（run['states']），不是 result['states'] 里的
+    # N² 个 product 态名。
+    t_axis = result.get('t')
+    if t_axis is not None:
+        t_arr = np.asarray(t_axis, float).reshape(-1)
+        spec_states = (run or {}).get('states') or []
+        atom_labels = [str(s.get('label', i)) if isinstance(s, dict) else str(i)
+                       for i, s in enumerate(spec_states)]
+        for key in ('pops_A', 'pops_B'):
+            arr = result.get(key)
+            if arr is None:
+                continue
+            a = np.asarray(arr, float)
+            if a.ndim != 2 or a.shape[0] != t_arr.size or not a.size:
+                continue
+            tag = key[-1]
+            chosen = np.argsort(-np.nanmax(np.abs(a), axis=0), kind='stable')[:6]
+            ids = sampled_indices(a.shape[0],
+                                  min(FRAMES, max(2, remaining // max(1, 2 * len(chosen)))))
+            for q in chosen:
+                enc = encode(a[ids, q])
+                if enc is None:
+                    notes.append(key + '：逐原子布居超出卡片预算，未绘制')
+                    break
+                q = int(q)
+                datasets.append(dict(
+                    id='%s.%d' % (key, q), kind='curve', unit='1',
+                    label='%s · %s' % (tag, atom_labels[q] if q < len(atom_labels)
+                                       else '#%d' % q),
+                    shape=[len(ids)], axis='time', axis_unit=None,
+                    x=numbers(t_arr[ids]), **enc))
 
     # Entropy belongs to a bipartition, never to individual atoms. Only show
     # groups when the solver supplies the actual cut and site ordering.
@@ -503,11 +715,113 @@ def project_result(run, result):
             phases=numbers(np.angle(vec[chosen])),codes=[str(int(basis[i])) if basis is not None else str(int(i)) for i in chosen],
             labels=[],sampling=f'主要 {len(chosen)} / {len(vec)} 个构型；概率为 |振幅|²'))
         remaining-=len(chosen)*2
+    # 单体/两体：能级图（结构）+ 逐能级布居曲线。
+    # 多体**不**生成能级视图——不是数据结构不允许，而是多体的能级表没有物理意义：
+    # 它的第一等对象是原子阵列/构型，单体才是能级。
+    run_kind = _run_model.kind_of_run(run or {}) if isinstance(run, dict) else 'single'
+    if run_kind in ('single', 'pair'):
+        mview = (run or {}).get('model_view')
+        if not isinstance(mview, dict):
+            try:
+                mview = model_view((run or {}).get('model'))
+            except (TypeError, ValueError):
+                mview = None
+        if isinstance(mview, dict) and mview.get('level_rows'):
+            datasets.append(dict(id='levels', kind='levels', label='能级与驱动', unit='MHz',
+                                 axis=None, levels=mview['level_rows'],
+                                 drives=mview['drive_edges'],
+                                 sampling='能级相对最低态；箭头是驱动耦合（i→j）'))
+        pops_raw = result.get('pops')
+        if pops_raw is not None and t_axis is not None:
+            a = np.asarray(pops_raw, float)
+            if a.ndim == 2 and a.shape[0] == t_arr.size and a.size:
+                labels = [str(s.get('label', i)) if isinstance(s, dict) else str(i)
+                          for i, s in enumerate(result.get('states') or [])]
+                chosen = np.argsort(-np.nanmax(np.abs(a), axis=0), kind='stable')[:8]
+                ids = sampled_indices(a.shape[0], min(FRAMES, max(2, remaining // max(1, 2 * len(chosen)))))
+                for q in chosen:
+                    enc = encode(a[ids, int(q)])
+                    if enc is None:
+                        notes.append('布居曲线：超出卡片预算，未绘制')
+                        break
+                    datasets.append(dict(id='pops.curve.%d' % int(q), kind='curve', unit='1',
+                        label='布居 · %s' % (labels[int(q)] if int(q) < len(labels) else '#%d' % int(q)),
+                        shape=[len(ids)], axis='time', axis_unit=None,
+                        x=numbers(t_arr[ids]), **enc))
+    # ---- 外态：三维 → 切片 + 时空瀑布 + 边缘曲线 -----------------------------
+    # 内态是离散的、外态是连续的，所以这里用**图像**而不是能级/柱状。
+    ev = result.get('external_view') if isinstance(result, dict) else None
+    if isinstance(ev, dict) and ev.get('slice') is not None:
+        ax = ev.get('axes') or {}
+        idx = np.asarray(ev.get('frame_index', []), int)
+        tt = np.asarray(t_axis, float).reshape(-1)[idx] if t_axis is not None and idx.size else None
+        xg = np.asarray(ax.get('x', []), float); zg = np.asarray(ax.get('z', []), float)
+        kzg = np.asarray(ax.get('kz', []), float)
+        def _map(id_, label, arr, rows, cols, rlabel, clabel, rr, cr, frame_axis,
+                 unit='1/µm', plane=None):
+            return dict(kind='map', id=id_, label=label, unit=unit, frame_axis=frame_axis,
+                        plane=plane,
+                        axis=('time' if frame_axis and tt is not None else None),
+                        x=(numbers(tt) if frame_axis and tt is not None else None),
+                        shape=[int(rows), int(cols)], values=numbers(np.asarray(arr, float)),
+                        grid=dict(rows=int(rows), cols=int(cols), row_label=rlabel, col_label=clabel,
+                                  rows_range=[float(rr[0]), float(rr[1])],
+                                  cols_range=[float(cr[0]), float(cr[1])]),
+                        note=ev.get('note'))
+        sl = np.asarray(ev['slice'], float)          # (F, nz, nx)
+        F = sl.shape[0]
+        if F and sl.shape[1] and sl.shape[2]:
+            yg = np.asarray(ax.get('y', []), float)
+            planes = (('ext.slice.xz', '位置分布 · x–z（沿 y 积分）', sl,
+                       'z / µm', 'x / µm', (zg[0], zg[-1]), (xg[0], xg[-1])),
+                      ('ext.slice.yz', '位置分布 · y–z（沿 x 积分）',
+                       np.asarray(ev.get('slice_yz', sl), float),
+                       'z / µm', 'y / µm', (zg[0], zg[-1]), (yg[0], yg[-1])),
+                      ('ext.slice.xy', '位置分布 · x–y（沿 z 积分）',
+                       np.asarray(ev.get('slice_xy', sl), float),
+                       'y / µm', 'x / µm', (yg[0], yg[-1]), (xg[0], xg[-1])))
+            for pid, plabel, parr, rl, cl, rr, cr in planes:
+                if parr.ndim == 3 and parr.shape[0] == F:
+                    datasets.append(_map(pid, plabel, parr, parr.shape[1], parr.shape[2],
+                                         rl, cl, rr, cr, True, plane=pid.rsplit('.', 1)[-1]))
+        rz = np.asarray(ev['rho_z'], float)          # (F, nz) → 时空图 rows=nz, cols=F
+        if rz.size:
+            datasets.append(_map('ext.z_t', 'z–t 密度', rz.T[:, :, None].transpose(0, 1, 2).reshape(rz.shape[1], F),
+                                 rz.shape[1], F, 'z / µm', 't / ns',
+                                 (zg[0], zg[-1]), (float(tt[0]) if tt is not None else 0.0,
+                                                   float(tt[-1]) if tt is not None else F - 1), False))
+        kz = np.asarray(ev['kz_marg'], float)
+        if kz.size:
+            datasets.append(_map('ext.kz_t', 'k_z–t 动量分布', kz.T.reshape(kz.shape[1], F),
+                                 kz.shape[1], F, 'k_z / µm⁻¹', 't / ns',
+                                 (kzg[0], kzg[-1]), (float(tt[0]) if tt is not None else 0.0,
+                                                     float(tt[-1]) if tt is not None else F - 1), False,
+                                 unit='µm'))
+        kp = np.asarray(ev.get('kperp', []), float)
+        kpe = np.asarray(ev.get('kperp_edges', []), float)
+        if kp.ndim == 2 and kp.shape[1] and kpe.size == kp.shape[1]:
+            datasets.append(_map('ext.kperp_t', 'k⊥–t 动量分布', kp.T.reshape(kp.shape[1], F),
+                                 kp.shape[1], F, 'k⊥ / µm⁻¹', 't / ns',
+                                 (float(kpe[0]), float(kpe[-1])),
+                                 (float(tt[0]) if tt is not None else 0.0,
+                                  float(tt[-1]) if tt is not None else F - 1), False, unit='µm'))
+        for key, lab, unit in (('z2', '⟨z²⟩', 'µm²'), ('x2', '⟨x²⟩', 'µm²'),
+                               ('y2', '⟨y²⟩', 'µm²'), ('kz_v', 'Var(k_z)', '1/µm²'),
+                               ('kx_v', 'Var(k_x)', '1/µm²'), ('ky_v', 'Var(k_y)', '1/µm²')):
+            arr = ev.get(key)
+            if arr is None or not np.asarray(arr).size or tt is None:
+                continue
+            v = np.asarray(arr, float).reshape(-1)
+            ids = sampled_indices(v.size, FRAMES)
+            datasets.append(dict(id='ext.' + key, kind='curve', unit=unit, label=lab,
+                                 shape=[len(ids)], axis='time', axis_unit=None,
+                                 x=numbers(tt[ids]), values=numbers(v[ids])))
     diagnostics=compact_diagnostics(result)
     # 模型本身（哈密顿量）随结果一起下发：卡片要能**看见**它在算什么，
     # 而不只是"N 原子 · P 对"。只给渲染用得到的三个数组，不做展示加工。
-    model = model_view(run.get('calib') if isinstance(run, dict) else None)
-    return dict(version=1,sites=sites,datasets=datasets,scalars=scalars,notes=notes,
+    model = model_view(((run or {}).get('model') or (run or {}).get('calib'))
+                       if isinstance(run, dict) else None)
+    return dict(version=1,sites=sites,datasets=datasets,scalars=scalars,notes=notes,basis=semantics,
                 state=state_info,diagnostics=diagnostics,playback_seconds=8,
                 model=model,
                 backend=result.get('backend') or result.get('method'),

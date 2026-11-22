@@ -137,12 +137,13 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                         "required": list(required)},
             output_schema={"type": "object", "required": list(output_required)},
             side_effect=side_effect, execution=execution,
-            recording="minimal", input=True)
+            recording="minimal")
         commands.register(spec, handler)
 
         def tool_execute(**kwargs):
             out = commands.invoke(name, kwargs, context=ExecutionContext(),
-                                  gate=gate, channel=channel, input_ref=_input_ref())
+                                  gate=gate, channel=channel,
+                                  input_ref=_input_ref() if side_effect else None)
             if out.get("is_error"):
                 error = out.get("error") or {}
                 info = error.get("info") or {}
@@ -175,7 +176,7 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                                      "description": "可选：超过此秒数自动请求取消"}},
                         "required": []},
             output_schema={"type": "object", "required": ["ok"]},
-            side_effect=True, execution="inline", recording="minimal", input=True)
+            side_effect=True, execution="inline", recording="minimal", run_record=True)
         # mecha captures the command arguments in each job's closure. Keep the
         # frozen snapshot there, while projecting only public inputs to AI.
         internal = replace(spec, parameters={
@@ -222,6 +223,84 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                 overrides=ProjectionOverrides(
                     rename={spec.name: name}, description=desc)))
 
+    def _submit_group(name=None, axis=None, points=None, metric=None, plan=None,
+                      group_id=None, reason='AI 编排', device='local', note=None):
+        """一次提交一组参数扫描，跑完把组清单写回每条成员卡片。"""
+        from mecha.surface import ExecutionContext
+        from mecha_v2.groups import PLANS, manifest, metric_value
+        ctx = ExecutionContext()
+        pts = list(points or [])
+        if not pts:
+            raise MechaError('points 为空：至少给一个点', kind='bad_group',
+                             hint='每点 {label, x, spec_patch}；spec_patch 覆盖当前配置')
+        preset = dict(PLANS.get(str(plan or '')) or {})
+        axis = dict(axis or preset.get('axis') or {})
+        metric = dict(metric or preset.get('metric') or
+                      dict(path='final_top_pop', key=None, label='末态布居', unit='1'))
+        name = str(name or preset.get('label') or '参数扫描')
+        gid = str(group_id or '') or None
+        base = deepcopy(dict(gate.snapshot))
+        results = []
+        from mecha_v2.groups import new_id
+        gid = gid or new_id()
+        for i, raw in enumerate(pts):
+            p = dict(raw or {})
+            patch = dict(p.get('spec_patch') or p.get('spec') or {})
+            snap = {**base, **patch}
+            label = str(p.get('label') or ('点 %d' % (i + 1)))
+            meta = dict(id=gid, label=name, plan=plan, index=i,
+                        axis=dict(axis), value=p.get('x'),
+                        n_points=len(pts), point_label=label)
+            row = dict(x=p.get('x'), label=label, run_id=None, status='failed',
+                       y=None, error=None)
+            try:
+                out = engine.run(snap, context=ctx, device=device, reason=reason,
+                                 group=meta)
+            except Exception as exc:                                # noqa: BLE001
+                row['error'] = str(exc)[:200]
+                results.append(row)
+                continue
+            row['run_id'] = out.get('run_id')
+            row['status'] = 'completed' if out.get('ok') else 'failed'
+            if not out.get('ok'):
+                row['error'] = str(out.get('hint') or out.get('msg') or '运行无有效结果')[:200]
+            row['y'] = metric_value(out, metric)
+            results.append(row)
+        group = manifest(name, axis, metric, results, plan=plan, group_id=gid, note=note)
+        el = getattr(engine, 'el_results', None)
+        if el is not None:
+            for row in results:
+                if row.get('run_id'):
+                    try:
+                        el.cards.set_group(row['run_id'], group)
+                    except (OSError, ValueError):
+                        pass
+        return dict(ok=all(r['status'] == 'completed' for r in results),
+                    group_id=group['id'], label=name, plan=plan,
+                    n_points=len(results), counts=group['counts'],
+                    points=[{k: r[k] for k in ('x', 'label', 'run_id', 'status', 'y', 'error')}
+                            for r in results],
+                    axis=group['axis'], metric=group['metric'])
+
+    _add('submit_group',
+         '一次提交一组参数扫描（编排）：points 里每点给 {label, x, spec_patch}，'
+         'EL 顺序跑完并把组清单写回每条成员卡片，供组卡片折叠展示。'
+         '适合固定形态的扫描（超参数网格）；需要按中间结果自适应补点，'
+         '就在自己的沙箱里循环调用本工具，用同一个 group_id 追加。',
+         {'name': {'type': 'string', 'description': '组名（显示在组卡片上）'},
+          'axis': {'type': 'object', 'description': '参数轴 {name, unit}'},
+          'points': {'type': 'array', 'description':
+                     '[{label, x, spec_patch}]；spec_patch 覆盖当前配置的键'},
+          'metric': {'type': 'object', 'description':
+                     '取哪个标量 {path, key?, label?, unit?}；缺省取 final_top_pop 最大值'},
+          'plan': {'type': 'string', 'enum': sorted(['rr_curve', 'stirab']),
+                   'description': '已知形态的预设（可省：再传 metric/axis 覆盖）'},
+          'group_id': {'type': 'string', 'description': '追加到已有组时传它'},
+          'note': {'type': 'string', 'description': '一句话备注（写在组卡片上）'},
+          'device': {'type': 'string', 'default': 'local'}},
+         ['points'],
+         ['ok', 'group_id', 'points'],
+         _call(_submit_group), side_effect=True)
     _add("build_calib",
          "把外部模型**转换成 calib**：写出 manybody.calib，并把这次真正用掉的入参写进 "
          "manybody.build（同一份数据，不存副本）。两种来源："
@@ -605,6 +684,22 @@ def _set_drive(engine: ElEngine, gate: Gate, channel: Channel, src, tgt, **kw):
     gate.set(channel, key, waves, reason=reason,
              call_id=CURRENT_CALL_ID.get())
     out = {"ok": True, "key": key, "wave": wave, "n_waves": len(waves)}
+    # mode 与 atom 不一致 = 这条波**本次演化不会用到**（build_run 只读对应通道），
+    # 静默写进去等于让 AI 以为设好了驱动。当场对账，不拦止。
+    try:
+        run_mode = int(gate.snapshot.get("dynamic.mode"))
+    except (TypeError, ValueError):
+        run_mode = None
+    if run_mode == 1 and atom == "single":
+        out["mode_note"] = ("dynamic.mode=1（两体）只读 waves_A / waves_B；"
+                            "本波写进了 waves_single，本次演化不会用到它。"
+                            "驱动 A/B 原子请带 atom=\"A\"/\"B\" 重设。")
+    elif run_mode == 0 and atom in ("A", "B"):
+        out["mode_note"] = ("dynamic.mode=0（单体）只读 waves_single；"
+                            "本波写进了 waves_%s，本次演化不会用到它。" % atom)
+    elif run_mode == 2:
+        out["mode_note"] = ("dynamic.mode=2（多体）的驱动来自 calib 的 Ω/δ，"
+                            "波形键不参与演化。")
     # 实测第二轮 4-3：t_max 不跟随脉冲时长是**实验设计陷阱**（终态布居读的是
     # "脉冲结束后又自由演化了一段"或"脉冲被掐断"）。回执如实对账：波结束时刻
     # =offset+平台长，与当前 t_max 不等就给一句提示（不拦止——自由演化/截断

@@ -17,6 +17,7 @@ import os
 import numpy as np          # 静态查询（P1-6）要回列数组（让库的体积闸无损转指针）
 
 from . import runspec as _runspec
+from . import run_model as _run_model
 from .manybody import schema_mb as _mb_schema   # 多体配置契约（schema_mb 只 import param，无环）
 # P1-7（2026-09-22）：AC-Stark **静态**精度旋钮的引擎默认。CONFIG_SCHEMA 的
 # `field.window` / `field.n_photon` 默认值**派生**自这里（不手抄数字 ⇒ 不会漂）。
@@ -76,7 +77,7 @@ CONFIG_SCHEMA = {
              '**只影响静态查询，不参与演化**'),
     'dynamic.mode': dict(type='int', enum=[0, 1, 2],
                          desc='0=单体 / 1=两体 / 2=多体（N 原子阵列，走 manybody.*）'),
-    'dynamic.method': dict(type='str', enum=['mixed', 'sambe', 'hard'],
+    'dynamic.method': dict(type='str', enum=['mixed', 'sambe', 'hard', 'grid'],
                            desc='引擎；sambe 遇耗散转 reference、遇任意波形改道 hard'),
     'dynamic.t_max': dict(type='float', unit='ns', required=True, lo=0.0,
                           exclusive_lo=True, desc='演化总时长（必须 > 0）'),
@@ -96,6 +97,15 @@ CONFIG_SCHEMA = {
     'dynamic.waves_single': dict(type='wave_list', desc='单体波形（serialize_waves 同构；建场层构造）'),
     'dynamic.waves_A': dict(type='wave_list', desc='两体 A 波形'),
     'dynamic.waves_B': dict(type='wave_list', desc='两体 B 波形'),
+    # 三维外态：method='grid' 时消费。
+    'dynamic.external': dict(type='dict',
+                             desc='外态网格参数：n_xyz/z_min_um/z_max_um/x_max_um/y_max_um/'
+                                  'sigma_z_um/dt_ns/n_traj/seed/thermal_K/gpu/single_precision/'
+                                  'force_slow/M/bbr_temperature_K/bbr_n_max/initial_mI。'
+                                  'prepare/recapture 可指定光镊波形 field 和探测态 state_labels。'
+                                  'method=grid：三维外态（光子块 + 分裂传播）；'
+                                  '已验证 Rabi 对拍、反冲 ±ħk、自由飞行、Gaussian 空间因子、'
+                                  '远失谐光场（光镊）的精确缀饰位移、自发辐射反冲（偶极图样）'),
     'dynamic.field_loss': dict(type='dict',
                                desc='场致加热与损失配置（opt-in；缺省 None=关，逐位不变）'),
 }
@@ -257,6 +267,19 @@ def validate_wave_list(waves, err=None):
                     and {'alpha_deg', 'theta_deg', 'eps_deg'} <= set(ell)):
                 raise err("%s pol='椭圆偏' 必须带 elliptical={alpha_deg,theta_deg,eps_deg}"
                           % tag)
+        space = w.get('space')
+        if space is not None:
+            if not isinstance(space, dict) or space.get('kind', 'uniform') not in ('uniform', 'gaussian'):
+                raise err("%s space 须是 {'kind':'uniform'} 或 "
+                          "{'kind':'gaussian','w0_um':>0}（得到 %r）" % (tag, space))
+            if space.get('kind') == 'gaussian' and not _num_gt0(space.get('w0_um')):
+                raise err('%s gaussian 场需要 space.w0_um > 0（得到 %r）'
+                          % (tag, space.get('w0_um')))
+            from .evolve_grid import spatial_geometry
+            try:
+                spatial_geometry(space)
+            except (TypeError, ValueError) as exc:
+                raise err('%s %s' % (tag, exc)) from exc
         inten = w.get('intensity', w.get('intensity_mwcm2'))
         if inten is not None and not _num_gt0(inten):
             raise err('%s intensity 须 > 0（得到 %r）' % (tag, inten))
@@ -370,7 +393,8 @@ def address_cfg_from_snapshot(snap, atom=None):
 #    多体（dynamic.mode==2）走 _mb_* 分支（委托 manybody 的 cost_mb/runspec_mb）
 # =====================================================================
 def _is_many(snap):
-    return int((snap or {}).get('dynamic.mode') or 0) == 2
+    """快照是不是多体（= 运行 kind 属于 many-*）。判据只有一处：run_model.run_kind。"""
+    return _run_model.is_many_kind(_run_model.run_kind(snap))
 
 
 def _mb_estimate(cache, snap):

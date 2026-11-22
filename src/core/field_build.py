@@ -171,6 +171,33 @@ def sublevel_row(s):
                 mj=s.get('mj'), mF=s.get('mF'), amps=s.get('amps'))
 
 
+def _spatial_polarization(wave, coefficients, elliptical):
+    """Rotate the Jones basis into the lab frame of the declared beam."""
+    from .evolve_grid import spatial_geometry
+
+    space = dict(wave.space or {})
+    if wave.pol == '椭圆偏':
+        if 'direction' not in space:
+            alpha = np.deg2rad(float(elliptical.get('alpha_deg', 0.0)))
+            space['direction'] = [float(np.sin(alpha)), 0.0, float(np.cos(alpha))]
+        direction, _, _ = spatial_geometry(space)
+        alpha = np.rad2deg(np.arccos(np.clip(direction[2], -1.0, 1.0)))
+        phi = np.arctan2(direction[1], direction[0])
+        cp, c0, cm = core.elliptical_coeffs(
+            alpha, float(elliptical.get('theta_deg', 0.0)),
+            float(elliptical.get('eps_deg', 0.0)))
+        coefficients = ((1, cp * np.exp(1j * phi)), (0, c0),
+                        (-1, cm * np.exp(-1j * phi)))
+    elif 'direction' in space:
+        direction, _, _ = spatial_geometry(space)
+        longitudinal = (abs(direction[2]) if wave.pol == 'π'
+                        else np.linalg.norm(direction[:2]))
+        if longitudinal > 1e-8:
+            raise ValueError('%s 场的 %s 偏振不垂直于传播方向；请指定椭偏'
+                             % (wave.name, wave.pol))
+    return space, coefficients
+
+
 # ---------------- 光场 ----------------
 
 
@@ -238,7 +265,7 @@ def field_geometry(states, f):
                 omega_L_mhz=omega_L, waveform=f['waveform'])
 
 
-def build_fields_exact(cache, states, waves):
+def build_fields_exact(cache, states, waves, *, spatial=False):
     """波形列表 → 第一性原理场列表（每波形一个全偶极耦合算符）。
 
     每个波形 (freq, intensity, pol, envelope) → A[i,j] = 峰值光强下该对的
@@ -276,6 +303,31 @@ def build_fields_exact(cache, states, waves):
         else:
             _qs = ((_POL_Q.get(w.pol, 0), 1.0 + 0.0j),)
         E0_sq = core.field_e0_sq(float(w.intensity_mwcm2))
+        if spatial:
+            from .grid_atom import dipole_q
+
+            space, _qs = _spatial_polarization(w, _qs, ell)
+            coeffs = np.zeros(3, complex)
+            for q, value in _qs:
+                coeffs[q + 1] = value
+            A_plus = np.zeros((N, N), complex)
+            factor = -core.rabi_mhz(1.0, E0_sq)
+            for i, first in enumerate(states):
+                for j in range(i + 1, N):
+                    second = states[j]
+                    lo, hi = (i, j) if first['E_mhz'] <= second['E_mhz'] else (j, i)
+                    dipole = dipole_q(cache, states[lo], states[hi])
+                    A_plus[hi, lo] = factor * (coeffs @ dipole)
+                    reverse = dipole[::-1].conj() * np.array([-1, 1, -1])
+                    A_plus[lo, hi] = factor * (coeffs @ reverse)
+            if not np.any(A_plus):
+                continue
+            out.append(dict(kind='exact', A=np.abs(A_plus), A_plus=A_plus,
+                            omega_L_mhz=float(w.freq_mhz), waveform=w.waveform,
+                            label=w.name, intensity_mwcm2=w.intensity_mwcm2,
+                            pol=w.pol, elliptical=ell, space=space,
+                            edges_ns=w.time_edges()))
+            continue
         A = np.zeros((N, N))
         for i in range(N):
             ri = sublevel_row(states[i])
@@ -295,7 +347,9 @@ def build_fields_exact(cache, states, waves):
                     'waveform': w.waveform,
                     'label': getattr(w, 'name', '波'),
                     'intensity_mwcm2': float(w.intensity_mwcm2),
-                    'pol': w.pol, 'elliptical': ell})
+                    'pol': w.pol, 'elliptical': ell,
+                    # 空间强度分布（内态引擎忽略；外态 grid 引擎消费）
+                    'space': getattr(w, 'space', None)})
     return out
 
 

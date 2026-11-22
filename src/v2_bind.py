@@ -144,6 +144,9 @@ class _BridgeMonitorSource:
         """全史事件（升序）。框架按 seq/key/value/actor/reason/call_id 取字段。"""
         return self._b.history.events()
 
+    def query_history(self, **options):
+        return self._b.history.query(**options)
+
     def snapshot(self):
         """当前权威快照（`V2Bridge.effective()` = gate 快照的只读投影）。"""
         return self._b.effective()
@@ -181,6 +184,8 @@ def start_monitor_endpoint(bridge, host="127.0.0.1", port=0, port_file=None,
         runs=getattr(software, 'runs', None),
         operation_query=getattr(getattr(software, 'monitor', None),
                                'query_operation', None),
+        operation_list=getattr(getattr(software, 'monitor', None),
+                               'list_operations', None),
         static_root=static_root)
     endpoint.start()
     return endpoint

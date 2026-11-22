@@ -178,6 +178,7 @@ class ElEngine:
 
     def _run_fixed(self, spec, *, context, **opts):
         snap = deepcopy(dict(spec))
+        group = opts.get('group')
         # EL 的 progress_arr 三槽约定在**这里**适配（约定不外泄给框架）：
         # [0]=进度 [1]=取消标志 [2]=阶段。取消监视线程独立于引擎线程翻标志位。
         # stop 事件让 watcher 在 run 正常结束时也能退出（外部深研 P0：
@@ -197,7 +198,7 @@ class ElEngine:
         try:
             operation = current_operation()
             reason = str(opts.get("reason") or (operation.reason if operation else "运行演化"))
-            args = (snap, progress_arr, reason, context.cancel_event, context, device, isolated)
+            args = (snap, progress_arr, reason, context.cancel_event, context, device, isolated, group)
             result = (self._run_on_engine(*args) if isolated
                       else self._on_engine(self._run_on_engine, *args))
             if result.get("ok"):
@@ -258,7 +259,8 @@ class ElEngine:
         )
 
     def _run_on_engine(self, snap: dict, progress_arr: list, reason='AI 运行',
-                       cancel=None, context=None, device="local", isolated=False) -> Mapping[str, object]:
+                       cancel=None, context=None, device="local", isolated=False,
+                       group=None) -> Mapping[str, object]:
         """Record one task; isolated jobs keep solver and allocator state in their worker."""
         p = self._protocol
         el = getattr(self, "el_results", None)
@@ -272,7 +274,8 @@ class ElEngine:
         progress_thread = None
         try:
             if el is not None:
-                el.start(runs, run_id, snap, actor=op.actor if op else "ai", reason=reason)
+                el.start(runs, run_id, snap, actor=op.actor if op else "ai", reason=reason,
+                         group=group)
             if run_id:
                 runs.update(run_id, status="running", stage="running")
             if context is not None:

@@ -2,6 +2,7 @@
 import math
 
 from .visualization import project_input_view
+from src.core import run_model as _run_model
 
 
 def jsonable(value):
@@ -85,6 +86,27 @@ def _psi0_label(run):
             return '原生 MPS（%s）' % (psi0.get('backend') or '—')
         if psi0.get('kind'):
             return str(psi0['kind'])
+    if run.get('two_body') and psi0 is None:
+        # 两体 RunSpec **没有** psi0（只有 psi0_A / psi0_B / psi0_pair）。
+        # 旧写法在这里直接落到 |g…g⟩，而实际初态可能是任意逐原子态——那是
+        # 错误陈述，不是缺失。按身份键索引换成基组态名。
+        st = run.get('states') or []
+        names = []
+        for key in ('psi0_A', 'psi0_B'):
+            v = run.get(key)
+            if isinstance(v, int) and 0 <= v < len(st):
+                names.append(str(st[v].get('label', v))
+                             if isinstance(st[v], dict) else str(v))
+            elif (isinstance(v, (list, tuple)) and len(v) == 2
+                    and v[0] == 'sup'):
+                names.append('叠加 %d 项' % len(v[1] or []))
+            else:
+                names.append('未指定')
+        pair = run.get('psi0_pair')
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            return '纠缠初态（%d 分量）｜ A: %s · B: %s' % (
+                len(pair[1] or []), names[0], names[1])
+        return 'A: %s · B: %s' % (names[0], names[1])
     if psi0 is None:
         return '|g…g⟩'
     if isinstance(psi0, str):
@@ -120,6 +142,16 @@ def input_view(run, config):
             'psi0_B','psi0_pair','terms','plan_summary','decays','decays_A','decays_B',
             'quench', 'template', 'calib_summary', 'build', 'build_receipt', 'label', 'notes')
     view = {key:jsonable(run[key]) for key in keys if key in run}
+    # 运行层统一：kind 是唯一判别子；模型槽对**每种**运行都给一句摘要
+    # （多体 = calib 摘要；单/两体 = 能级数/波数/几何 + 同一套指纹算法）。
+    kind = _run_model.kind_of_run(run)
+    view['kind'] = kind
+    model = run.get('model') if isinstance(run.get('model'), dict) else None
+    if model is not None:
+        try:
+            view['model_summary'] = jsonable(_run_model.model_summary(model))
+        except (TypeError, ValueError, KeyError):
+            view['model_summary'] = None
     # 几何取本次 RunSpec 的 calib（多体唯一模型）；单/两体没有 calib 时留空。
     view['atoms'] = jsonable((run.get('calib') or {}).get('atoms') or [])
     # Only the small, JSON-facing configuration is exposed. Native state
@@ -134,7 +166,7 @@ def input_view(run, config):
     else:
         view['psi0'] = jsonable(run.get('psi0'))
     # 磁场只属于单/两体的物理设置；多体模型里没有"场"这个概念（场已被标定进 calib）。
-    view['field'] = (None if run.get('nbody') == 'many' else
+    view['field'] = (None if _run_model.is_many_kind(kind) else
                      {'B_gauss': config.get('field.B_gauss', 0),
                       'E_vpcm': config.get('field.E_vpcm', 0)})
     role = _psi0_role(run)
@@ -154,5 +186,6 @@ def input_view(run, config):
 
 def capture_input(run, config):
     return dict(view=input_view(run, config), calib=run.get("calib"),
+                model=run.get("model"),
                 initial_sigma_z=_initial_sigma_z(run), labels=run.get("labels"),
                 method=str(run.get("method", "")))

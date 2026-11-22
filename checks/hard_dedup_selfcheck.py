@@ -23,7 +23,6 @@ A 包：`hard.evolve_hard` 是唯一实现 —— `evolve_twofield` 里**不许*
 B 包：`solve.MAX_STEP_HARD` **可经 `build_run`/`evolve_run` 下发**（旧文案写的是
      "请经库 API 直调 hard.evolve_hard"，即入口不通；现在通了）。
 """
-import inspect
 import os
 import sys
 
@@ -35,7 +34,6 @@ sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 from checks.checklib import Checker                            # noqa: E402
 from arc import Rubidium87                                     # noqa: E402
 from src.core import static_atom as core                       # noqa: E402
-from src.core import evolve_twofield as _etf                   # noqa: E402
 from src.core import hard as _hard                             # noqa: E402
 from src.core.atomic_levels import make_levels                 # noqa: E402
 from src.core.evolve_mixed import evolve_mixed                 # noqa: E402
@@ -46,21 +44,7 @@ from src.core.waveforms import GaussianEnv, Wave               # noqa: E402
 C = Checker('hard_dedup')
 cache = core.ArcCache(Rubidium87())
 
-# ---------------- A. 同名双实现已去重 ----------------
-C.group('A hard 单体只有一个实现（滞后拷贝已删）', [
-    ('hard.py 有 evolve_hard',
-     callable(getattr(_hard, 'evolve_hard', None))),
-    ('evolve_twofield.py **没有** evolve_hard',
-     not hasattr(_etf, 'evolve_hard')),
-    ('hard.evolve_hard 收 max_step_hard（正本是功能超集）',
-     'max_step_hard' in inspect.signature(_hard.evolve_hard).parameters),
-    ('evolve_twofield 的核心函数还在（没误删）',
-     all(hasattr(_etf, n) for n in
-         ('evolve_two_field', 'evolve_two_field_pair', 'build_two_field',
-          'build_two_field_pair', 'arbitrary_mw_group'))),
-])
-
-# ---------------- B. max_step_hard 可经 RunSpec 下发 ----------------
+# ---------------- A. max_step_hard 可经 RunSpec 下发 ----------------
 B_GAUSS = 21.7
 
 

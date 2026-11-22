@@ -40,8 +40,10 @@ from .atomic_levels import make_levels, find_state_index, state_key
 from . import waveforms as _wf
 from .field_build import build_fields_exact, build_field_loss
 from .evolve_twofield import build_two_field, arbitrary_mw_group
-from .evolve_util import decay, auto_decays
+from .evolve_util import as_vector, decay, auto_decays
 from . import static_pair as pair_core
+from . import run_model as _rm
+from . import result_schema as _rschema
 
 from .evolve_mixed import DEFAULT_ATOL
 from .evolve_mixed import DEFAULT_RTOL
@@ -83,6 +85,8 @@ _ENGINE_TABLE = {
     ('sambe', 'single'): ('.sambe', 'evolve_sambe'),
     ('sambe', 'pair'): ('.sambe', 'evolve_sambe_pair'),
     ('hard', 'single'): ('.hard', 'evolve_hard'),
+    # 外态（z 一维网格）：内态 + 质心运动，与其它单体引擎同一条 H（无 RWA）
+    ('grid', 'single'): ('.evolve_grid', 'evolve_grid'),
     ('hard', 'pair'): ('.hard', 'evolve_hard_pair'),
     # 平衡态产品入口（manybody.eq_engine）：method 即请求量，走 eq_route 路由到
     # ed/gpu-batch/lanczos/kpm/dmrg。spec['equilibrium']=True 时由 evolve_run 旁路。
@@ -363,8 +367,8 @@ def build_fields_single(cache, method, states, waves, t_end_ns):
     返回 (fields, extra_kwargs, notes)。
     """
     ek, notes = {}, []
-    if method == 'sambe':
-        return build_fields_exact(cache, states, waves), ek, notes
+    if method in ('sambe', 'grid'):
+        return build_fields_exact(cache, states, waves, spatial=method == 'grid'), ek, notes
     if method == 'mixed':
         reg, arb = _split_arb(waves)
         fields = build_fields_exact(cache, states, reg)
@@ -524,7 +528,9 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
         fraction = p.get('manybody.memory_budget_fraction')
         if fraction is not None:
             run['memory_budget_fraction'] = fraction
-        return run
+        # 运行层统一：kind / model / payload 由**这一处**产出（run_model.attach）。
+        # 多体的 model 就是 calib 本身（加一个 kind 标签）——同槽位、同操作。
+        return _rm.attach(run, p)
     is_pair = (mode == 1) if two_body is None else bool(two_body)
 
     warnings = []
@@ -542,6 +548,16 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
     meth, note = effective_method(meth_in, wl)
     if note:
         warnings.append(note)
+    external = dict(p.get('dynamic.external') or {})
+    grid = meth == 'grid' and not is_pair
+    original_states = states
+    if grid:
+        from .grid_atom import resolve_nuclear_spin
+        states, grid_indices = resolve_nuclear_spin(
+            cache, states, float(p.get('field.B_gauss') or 0.0))
+        if len(states) != len(original_states):
+            warnings.append('grid：无超精细常数的能级保留核自旋投影和核 Zeeman 项')
+        external.setdefault('mass_kg', float(cache.atom.mass))
 
     # ---- 公共 ②：时间网格 ----
     t_max, npts, t = _time_grid(p, t_grid)
@@ -567,9 +583,27 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
     # ---- 体相关组装 ----
     d_index = p.get('dynamic.decay_index')
     dcfgs = p.get('dynamic.decays') or []
+
+    def _note_dropped_decays(n_out):
+        """decay_index=2 时 resolve_decays 会**静默跳过** from 不在基组的通道；
+        这里补一条告警，别让打错标签变成"无衰变"。"""
+        if int(d_index or 0) == 2 and n_out != len(dcfgs):
+            run.setdefault('warnings', []).append(
+                'dynamic.decays 有 %d 条通道的 from 不在当前基组，已忽略'
+                '（写出 %d 条，生效 %d 条）' % (len(dcfgs) - n_out, len(dcfgs), n_out))
+
     if is_pair:
         decays_A = resolve_decays(cache, states, d_index, dcfgs, two_body=True)
+        _note_dropped_decays(len(decays_A))
         R = _f0(p.get('dynamic.pair.R_um'))
+        # R 是**几何**不是可选旋钮：缺省 _f0(None)=0 会让 V_dd 的 1/R³ 直接
+        # ZeroDivisionError（且要等偶极矩阵全部算完才炸）。静态查询侧早有同款
+        # 教学式报错（protocol.static_pair），这里补齐动态路径。
+        if not (R > 0.0):
+            raise ValueError(
+                '两体几何需要 dynamic.pair.R_um > 0（当前 %r）——原子间距为 0 '
+                '时 V_dd 正比 1/R^3 发散；先 set_config("dynamic.pair.R_um", 5.0)'
+                % R)
         TH = _f0(p.get('dynamic.pair.theta_deg'))
         PH = _f0(p.get('dynamic.pair.phi_deg'))
         frozen_h = per_M = None
@@ -592,31 +626,81 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
             'n_waves': {'A': len(wl[0]), 'B': len(wl[1])},
             'field_loss': None,               # 两体场致损耗 → H3b
         })
-        return run
+        return _rm.attach(run, p, states, is_pair=True, kind='pair')
 
-    decays = resolve_decays(cache, states, d_index, dcfgs, two_body=False)
+    if grid and int(d_index or 0) == 0:
+        from .grid_atom import radiative_channels
+        temperature = float(external.get('bbr_temperature_K') or 0.0)
+        decays, bbr_max = radiative_channels(
+            cache, states, temperature, external.get('bbr_n_max'))
+        if bbr_max:
+            run['warnings'].append(
+                'grid：黑体束缚态总速率求和到 n=%d，需检查截断收敛' % bbr_max)
+    else:
+        if grid and int(d_index or 0) == 2:
+            labels = {s['label'] for s in states}
+            for channel in dcfgs:
+                if channel.get('from') not in labels:
+                    raise ValueError('grid 自定义衰变的 from 须为基组中完整的态名')
+                for key in ('from', 'to'):
+                    label = channel.get(key)
+                    if label is not None and label not in labels:
+                        raise ValueError('grid 自定义衰变态不在基组中（含 m_I 标签）：%r'
+                                         % label)
+        decays = resolve_decays(cache, states, d_index, dcfgs, two_body=False)
+        if grid and int(d_index or 0) == 2:
+            for rate, channel in zip(decays, dcfgs):
+                if 'q' in channel:
+                    rate['q'] = channel['q']
+    _note_dropped_decays(len(decays))
+    initial = resolve_psi(original_states, p.get('dynamic.psi_single'), 'single')
+    if grid and len(states) != len(original_states):
+        vector = as_vector(original_states, initial)
+        initial = np.zeros(len(states), complex)
+        for i in np.flatnonzero(vector):
+            candidates = grid_indices[i]
+            if len(candidates) > 1:
+                nuclear = external.get('initial_mI')
+                candidates = [j for j in candidates if states[j]['mI'] == nuclear]
+                if len(candidates) != 1:
+                    raise ValueError('grid 初态 %s 需要指定合法的 external.initial_mI'
+                                     % original_states[i]['label'])
+            initial[candidates[0]] = vector[i]
     run.update({
         'fields': fields,
-        'psi0': resolve_psi(states, p.get('dynamic.psi_single'), 'single'),
+        'psi0': initial,
         'psi0_pair': None,
         'decays': decays,
         'vdd_matrix': None, 'pair': None,
         'n_waves': {'single': len(wl[0])},
+        # 外态网格参数（method=grid 才消费；其它引擎忽略）
+        'external': external,
     })
     # 场致加热与损失（opt-in）：登记册无 dynamic.field_loss → None（默认关，
     # 引擎侧 H3 才消费）。此处只装配、不改变任何现有演化数值。
     fl_spec = p.get('dynamic.field_loss')
+    # build_field_loss 只吃 **exact 场列表**（mixed/sambe 的容器）；hard 的
+    # fields 是两场 meta（dict），逐键迭代会 AttributeError。场致损耗本就只
+    # 由 mixed 单体消费（见 check_run），非列表容器在这里显式跳过并留 warning。
+    if fl_spec and not isinstance(fields, (list, tuple)):
+        # run['warnings'] 是上面 warnings+notes 的**拷贝**，追加必须写到 run 里
+        run.setdefault('warnings', []).append(
+            'dynamic.field_loss 只对 mixed 单体的 exact 场列表生效；'
+            'method=%s 的场容器不是列表，本次已忽略' % meth)
+        fl_spec = None
     run['field_loss'] = (build_field_loss(cache, states, fields, decays,
                                           fl_spec) if fl_spec else None)
-    return run
+    return _rm.attach(run, p, states, is_pair=False, kind='single')
 
 
 def summarize_run(run):
     """RunSpec → 人类/AI 可读摘要（不含大数组）。"""
-    if run.get('equilibrium'):
+    kind = _rm.kind_of_run(run)
+    if kind == 'many-eq':
         # 平衡态请求（gs/thermal/dos）：**无时间轴/无初态**，不套用含时的
         # t_max/npts/psi0 字段（旧写法会在 `run['t_max']` KeyError）。
         return {
+            'kind': kind,
             'two_body': False, 'nbody': run.get('nbody', 'many'),
             'equilibrium': True, 'want': run.get('want'),
             'method': run.get('method'), 'solver': run.get('method'),
@@ -630,6 +714,7 @@ def summarize_run(run):
         }
     st = run['states']
     out = {
+        'kind': kind,
         'two_body': bool(run['two_body']),
         'method': run['method'],
         'n_states': len(st),
@@ -647,12 +732,12 @@ def summarize_run(run):
         'engine_kwargs_keys': sorted(run.get('engine_kwargs') or {}),
         'warnings': list(run.get('warnings') or []),
     }
-    if run.get('nbody') == 'many':
+    if _rm.is_many_kind(kind):
         out.update(nbody='many', n_atoms=run.get('n_atoms'),
                    dim=run.get('dim'), terms=run.get('terms'),
                    template=run.get('template'), solver=run.get('method'))
         return out
-    if run['two_body']:
+    if kind == 'pair':
         out['pair'] = run.get('pair')
         out['vdd_nnz'] = (None if run.get('vdd_matrix') is None
                           else int(run['vdd_matrix'].nnz))
@@ -692,7 +777,7 @@ def evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
         return result
 
 
-def _evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
+def _evolve_run_raw(run, progress_arr=None, log=None, cache=None, cancel=None):
     """RunSpec → 引擎结果 dict。
 
     这是全仓**唯一**的 method×n_body 分派点（引擎函数由 `_ENGINE_TABLE` 给出）。
@@ -789,12 +874,31 @@ def _evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
             states, run['fields'], run['psi0'], t,
             progress_arr=progress_arr, log=log,
             decays=run.get('decays'), field_loss=run.get('field_loss'), **_ek)
+    if meth == 'grid':
+        return fn(states, run['fields'], run['psi0'], t,
+                  external=run.get('external'),
+                  decays=run.get('decays'),
+                  progress_arr=progress_arr, log=log, cancel=cancel, **ek)
     if meth == 'sambe':
+        # solve.FROZEN_H_NS 在 evolve_sambe 的签名里 ⇒ _filter_kw 会保留它，
+        # 旧写法不传 ⇒ 设了等于没设（静默）。这里与两体分支同样显式下发。
         return fn(
             states, run['fields'], run['psi0'], t,
             progress_arr=progress_arr, log=log,
+            frozen_h_ns=ek.get('frozen_h_ns'),
             decays=run.get('decays'))
     raise ValueError('未知引擎 %r' % meth)
+
+
+def _evolve_run(run, progress_arr=None, log=None, cache=None, cancel=None):
+    """结果层统一出口：引擎结果一律补 run_kind / basis / data_schema。
+
+    **不改变任何数值**——引擎输出原样返回，只在缺的时候补语义标签
+    （多体的 data_schema 由引擎内 describe_result 生成，这里只补 basis）。
+    """
+    result = _evolve_run_raw(run, progress_arr=progress_arr, log=log,
+                             cache=cache, cancel=cancel)
+    return _rschema.finalize_result(run, result)
 
 
 # =====================================================================
@@ -837,7 +941,8 @@ def _result_summary(run, res, top_n=8, want_labels=None):
     """
     if res is None:
         return {'ok': False, 'msg': '无结果（可能被取消）'}
-    if run.get('equilibrium') or (res.get('pops') is None and res.get('want')):
+    if _rm.kind_of_run(run) == 'many-eq' or (res.get('pops') is None
+                                            and res.get('want')):
         return _equilibrium_summary(run, res)
     labels = result_labels(run, res)
     arr = res.get('pops')
@@ -854,6 +959,11 @@ def _result_summary(run, res, top_n=8, want_labels=None):
         'n_states': int(arr.shape[1]),
         'summary': summ,
     }
+    if 'recapture_probability' in res:
+        out.update(recapture_probability=res['recapture_probability'],
+                   recapture_stderr=res['recapture_stderr'],
+                   recapture_time_ns=res['recapture_time_ns'],
+                   recapture_n_bound=len(res['recapture_energies_mhz']))
     pop_sum = summ.get('pops')
     if pop_sum:
         out['top_states_avg_pop'] = pop_sum.get('top', {})
@@ -1034,7 +1144,8 @@ def check_run(run):
     判据与 GUI `_run` 的校验同源（零波形 + 零耗散通道 = 空演化，GUI 也拒绝）。
     """
     problems = list(run.get('warnings') or [])
-    if run.get('equilibrium'):
+    kind = _rm.kind_of_run(run)
+    if kind == 'many-eq':
         # 平衡态（gs/thermal/dos）**不走时间轴** ⇒ 不能套用含时的时网格/空演化判据
         #（旧写法在 `run['t']` 直接 KeyError，GUI/AI 经 ops.prepare 就挂）。
         if int(run.get('n_atoms') or 0) <= 0:
@@ -1057,7 +1168,7 @@ def check_run(run):
     t = np.asarray(run['t'], float)
     if len(t) < 2:
         problems.append('时间网格少于 2 点，演化无意义')
-    if run.get('nbody') == 'many':
+    if _rm.is_many_kind(kind):
         # 多体无"波形"概念（驱动来自 atoms 的 Ω/δ）：只查原子数，不套用
         # 单/两体的"既无波形也无耗散=空演化"判据（对多体是误报）
         if int(run.get('n_atoms') or 0) <= 0:
@@ -1066,7 +1177,7 @@ def check_run(run):
     n_w = run.get('n_waves') or {}
     if not sum(int(v or 0) for v in n_w.values()):
         has_decay = bool(run.get('decays') or run.get('decays_A'))
-        if not has_decay:
+        if not has_decay and run.get('method') != 'grid':
             problems.append(
                 '既无波形也无耗散通道 → 空演化（先加波形，或开自发辐射/'
                 '自定义衰变通道）')

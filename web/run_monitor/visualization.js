@@ -1,15 +1,19 @@
-import {advancePlayback,PLAYBACK_SECONDS,finite,fmt,fmtBound,fmtSpan,degenerateScale,histogram,drawHistogram,quantileAt,sortedMagnitudes,escape,extent,nearestFrame,valuesOf,decodeBasis,projection,bestPlane,canvasContext,color,palette,drawLines} from './plot.js'
+import {advancePlayback,PLAYBACK_SECONDS,finite,fmt,fmtBound,fmtSpan,degenerateScale,histogram,drawHistogram,quantileAt,sortedMagnitudes,escape,extent,nearestFrame,valuesOf,decodeBasis,projection,bestPlane,canvasContext,color,palette,drawLines,freqPalette,groupColors} from './plot.js'
 
 const axisUnit={time:'ns',beta:'1/MHz',energy:'MHz',tau:''}
 // 轴单位优先用**数据声明**（dataset.axis_unit），常量表只作兜底
 const unitOf=ds=>ds?.axis_unit??axisUnit[ds?.axis]??''
 const spatial=new Set(['sites','links','loops','spins','partition'])
+// 外态图用的连续色标（viridis 锚点，sRGB 线性插值）
+const MAP_ANCHORS=[[68,1,84],[72,40,120],[62,74,137],[49,104,142],[38,130,142],[31,158,137],[53,183,121],[109,205,89],[180,222,44],[253,231,37]]
+function mapColor(t){const x=Math.max(0,Math.min(1,t))*(MAP_ANCHORS.length-1),i=Math.floor(x),j=Math.min(MAP_ANCHORS.length-1,i+1),u=x-i
+  return MAP_ANCHORS[i].map((v,k)=>Math.round(v+(MAP_ANCHORS[j][k]-v)*u))}
 const option=(id,label,selected)=>`<option value="${escape(id)}"${selected===id?' selected':''}>${escape(label)}</option>`
 
 export class ResultView {
   constructor(root,data,summary={}) {
     this.root=root;this.data=data;this.datasets=data.datasets||[];this.summary=summary
-    this.state={mode:this.datasets.some(d=>spatial.has(d.kind))?'array':this.datasets.some(d=>d.kind==='basis')?'basis':'curves',
+    this.state={mode:this.datasets.some(d=>d.kind==='map')?'map':this.datasets.some(d=>d.kind==='levels')?'levels':this.datasets.some(d=>spatial.has(d.kind))?'array':this.datasets.some(d=>d.kind==='basis')?'basis':'curves',
       selected:0,edge:0,basis:0,plane:bestPlane(data.sites||[]),component:'real',fraction:1,
       zoom:1,panX:0,panY:0,
       playing:false,loop:true,threshold:0,reference:'all',
@@ -19,12 +23,14 @@ export class ResultView {
     this.cache=new Map();this.closed=false;this.last=0;this.points=[]
     this.build()
     if(this.current()?.axis==='time' && this.state.mode==='array') {this.state.fraction=0;this.state.playing=true}
+    // 能级图：只要存在含时布居就开始播放，颜色随帧变化
+    if(this.state.mode==='levels' && this.datasets.some(d=>d.id==='pops'&&d.axis)) {this.state.fraction=0;this.state.playing=true}
     this.resize=new ResizeObserver(()=>this.paint());this.resize.observe(this.root)
     this.animate=this.animate.bind(this);this.raf=requestAnimationFrame(this.animate)
   }
   destroy(){this.closed=true;cancelAnimationFrame(this.raf);this.resize?.disconnect();window.removeEventListener('mousemove',this._dragMove);window.removeEventListener('mouseup',this._dragEnd)}
   candidates(){
-    return this.datasets.filter(d=>this.state.mode==='array'?spatial.has(d.kind):this.state.mode==='basis'?d.kind==='basis':this.state.mode==='spectrum'?d.kind==='spectrum':this.state.mode==='histogram'?d.kind==='histogram':['curve','sites','links','loops'].includes(d.kind)&&d.axis)
+    return this.datasets.filter(d=>this.state.mode==='map'?d.kind==='map':this.state.mode==='levels'?d.kind==='levels':this.state.mode==='array'?spatial.has(d.kind):this.state.mode==='basis'?d.kind==='basis':this.state.mode==='spectrum'?d.kind==='spectrum':this.state.mode==='histogram'?d.kind==='histogram':['curve','sites','links','loops'].includes(d.kind)&&d.axis)
   }
   current(){const list=this.candidates();return list.find(d=>d.id===this.state.dataset)||list[0]}
   values(ds){const key=ds.id+'|'+(ds.complex?this.state.component:'real');if(!this.cache.has(key))this.cache.set(key,valuesOf(ds,ds.complex?this.state.component:'real'));return this.cache.get(key)}
@@ -93,8 +99,9 @@ export class ResultView {
   }
   limits(ds){ return this.colorWindow(ds).win }
   build(){
-    const modes=[['array','原子阵列'],['curves','曲线'],['basis','量子构型'],['spectrum','能谱'],['histogram','统计']].filter(([mode])=>{
-      return this.datasets.some(d=>mode==='array'?spatial.has(d.kind):mode==='basis'?d.kind==='basis':mode==='spectrum'?d.kind==='spectrum':mode==='histogram'?d.kind==='histogram':['curve','sites','links','loops'].includes(d.kind)&&d.axis)
+    const basisTab=this.data.basis==='level'?'能级布居':this.data.basis==='site'?'原子占据':'量子构型'
+    const modes=[['map','外态'],['levels','能级与驱动'],['array','原子阵列'],['curves','曲线'],['basis',basisTab],['spectrum','能谱'],['histogram','统计']].filter(([mode])=>{
+      return this.datasets.some(d=>mode==='map'?d.kind==='map':mode==='levels'?d.kind==='levels':mode==='array'?spatial.has(d.kind):mode==='basis'?d.kind==='basis':mode==='spectrum'?d.kind==='spectrum':mode==='histogram'?d.kind==='histogram':['curve','sites','links','loops'].includes(d.kind)&&d.axis)
     })
     if(!modes.length){
       this.root.innerHTML=`<div class="metrics">${(this.data.scalars||[]).map(s=>`<span class="metric">${escape(s.label)}<b>${fmt(s.value,5)}</b><small>${s.unit==='1'?'':escape(s.unit)}</small></span>`).join('')}</div><div class="pending"><strong>没有可绘制的观测数组</strong><p>此结果仅有标量或原生态。完整张量保留在运行存档。</p>${this.data.artifact_available?`<a href="/api/runs/${encodeURIComponent(this.summary.run_id)}/artifact">完整结果 ↓</a>`:''}</div><details class="technical"><summary>计算诊断与数据说明</summary><pre>${escape(JSON.stringify({notes:this.data.notes,state:this.data.state,diagnostics:this.data.diagnostics},null,2))}</pre></details>`
@@ -119,12 +126,21 @@ export class ResultView {
     const stage=this.root.querySelector('.plot-stage');if(stage)stage.onwheel=wheelZoom
     this.canvas.ondblclick=()=>{if(!['array','basis'].includes(this.state.mode))return;this.state.zoom=1;this.state.panX=0;this.state.panY=0;this.paint()}
     this.dragging=false;this.dragMoved=false;this.dragStart=null;this.suppressClick=false
-    this.canvas.onmousedown=e=>{if(!['array','basis'].includes(this.state.mode)||e.button!==0)return
+    this.canvas.onmousedown=e=>{
+      if(this.state.mode==='levels'&&e.button===0){
+        const hit=this.rulerHit(e)
+        if(hit){e.preventDefault();this.rulerDrag=Object.assign({last:null},hit);this.canvas.style.cursor=hit.part==='end'?'ew-resize':'grabbing';return}
+      }
+      if(!['array','basis'].includes(this.state.mode)||e.button!==0)return
       e.preventDefault();this.dragging=true;this.dragMoved=false;this.dragStart=[e.clientX,e.clientY,this.state.panX||0,this.state.panY||0];this.canvas.style.cursor='grabbing'}
-    this._dragMove=e=>{if(!this.dragging)return;const dx=e.clientX-this.dragStart[0],dy=e.clientY-this.dragStart[1]
+    this._dragMove=e=>{
+      if(this.rulerDrag){this.dragRuler(e);return}
+      if(!this.dragging)return;const dx=e.clientX-this.dragStart[0],dy=e.clientY-this.dragStart[1]
       if(Math.abs(dx)+Math.abs(dy)>2)this.dragMoved=true
       this.state.panX=this.dragStart[2]+dx;this.state.panY=this.dragStart[3]+dy;this.paint()}
-    this._dragEnd=()=>{if(!this.dragging)return;this.dragging=false;this.canvas.style.cursor='';this.suppressClick=this.dragMoved
+    this._dragEnd=()=>{
+      if(this.rulerDrag){this.rulerDrag=null;this.canvas.style.cursor='';return}
+      if(!this.dragging)return;this.dragging=false;this.canvas.style.cursor='';this.suppressClick=this.dragMoved
       setTimeout(()=>{this.dragMoved=false;this.suppressClick=false},0)}
     window.addEventListener('mousemove',this._dragMove);window.addEventListener('mouseup',this._dragEnd)
     this._wireColorbar()
@@ -248,6 +264,11 @@ export class ResultView {
       +`柱高＝该区间的样本数，柱色＝该值的颜色；数据在 ${fmtBound(data[0],data[1]-data[0])} – ${fmtBound(data[1],data[1]-data[0])}\n`
       +'拖两端手柄收窄/扩大（拖出条外即扩大，到物理边界为止）· 双击回自动 · Shift+双击=物理语义范围 · 方向键微调'
   }
+  traceVisible(ds){
+    if(!ds||this.state.mode==='levels')return false
+    const spatial=['array','basis'].includes(this.state.mode)&&(this.data.sites?.length>0)
+    return spatial&&(!!ds.axis||this.datasets.some(d=>d.kind==='curve'&&d.axis==='time'))
+  }
   controls(){
     const ds=this.current();if(!ds)return
     this.state.dataset=ds.id
@@ -259,13 +280,27 @@ export class ResultView {
     bind('component','component');bind('plane','plane');bind('reference','reference');bind('threshold','threshold',Number)
     // 色标条挂在控制行末尾：与其它控件同排，不覆盖图框。
     const controls=this.root.querySelector('.visual-controls')
+    // 外态：平面选择器（x–z / y–z / x–y）只在 map 模式、且有多个平面时出现
+    if(controls&&this.state.mode==='map'){
+      const planes=this.datasets.filter(d=>d.kind==='map'&&d.plane)
+      if(planes.length>1){
+        const cur=ds.plane||planes[0].plane
+        const sel=document.createElement('select')
+        sel.className='plane-sel';sel.setAttribute('aria-label','切片平面')
+        sel.innerHTML=planes.map(p=>`<option value="${escape(p.id)}"${p.id===ds.id?' selected':''}>${escape(p.label)}</option>`).join('')
+        sel.onchange=e=>{this.state.dataset=e.target.value;this.controls();this.paint()}
+        controls.appendChild(sel)
+      }
+    }
     if(controls&&this._cb&&isSpatial)controls.appendChild(this._cb.box)
     else if(this._cb)this._cb.box.classList.add('hidden')
-    const dynamic=ds.axis&&ds.x?.length>1
+    if(controls){const legend=document.createElement('span');legend.className='plot-legend';controls.appendChild(legend)}
+    const popsForPlay=this.datasets.find(d=>d.id==='pops')
+    const dynamic=(ds.axis&&ds.x?.length>1)||(this.state.mode==='levels'&&!!popsForPlay?.axis)
     this.root.querySelector('.playback').classList.toggle('hidden',!dynamic)
     if(!dynamic)this.state.playing=false
     this.root.querySelector('.duration').textContent=PLAYBACK_SECONDS+' 秒 / 轮'
-    this.root.querySelector('.trace-box').classList.toggle('hidden',!isSpatial||(!ds.axis&&!this.datasets.some(d=>d.kind==='curve'&&d.axis==='time')))
+    this.root.querySelector('.trace-box').classList.toggle('hidden',!this.traceVisible(ds))
     const picker=this.root.querySelector('.basis-picker');picker.classList.toggle('hidden',ds.kind!=='basis')
     if(ds.kind==='basis'){
       const vals=this.row(ds)||[]
@@ -283,6 +318,10 @@ export class ResultView {
   }
   paint(){
     const ds=this.current();if(!ds||!this.canvas)return
+    const trace=this.root.querySelector('.trace-box')
+    if(trace)trace.classList.toggle('hidden',!this.traceVisible(ds))
+    if(this.state.mode==='levels'){this.drawLevels(ds);return}
+    if(this.state.mode==='map'){this.drawMap(ds);return}
     if(this.state.mode==='array'||(this.state.mode==='basis'&&this.data.sites?.length))this.drawArray(ds)
     else this.drawChart(ds)
     this.drawTrace(ds)
@@ -343,7 +382,7 @@ export class ResultView {
     if(ds.kind==='links'){
       (ds.edges||[]).forEach(([a,b],i)=>{if(this.state.reference==='selected'&&a!==this.state.selected&&b!==this.state.selected)return
         const v=vals[i],aa=p.positions[a],bb=p.positions[b];if(!aa||!bb||!finite(v)||(!phase&&Math.abs(v)<cut))return
-        let strength=Math.abs(v)/max
+        const magAll=this.cache.get(cutKey);let strength=Math.abs(v)/Math.max(magAll[magAll.length-1]||1e-12,1e-12)
         if(ds.complex&&this.state.component==='phase') {const re=ds.axis?ds.values[this.frame(ds)][i]:ds.values[i],im=ds.axis?ds.imaginary[this.frame(ds)][i]:ds.imaginary[i];const magnitude=Math.hypot(re||0,im||0);if(magnitude<cut)return;const magMax=this.cache.get(cutKey);strength=magnitude/Math.max(magMax[magMax.length-1]||1e-12,1e-12)}
         this.visibleEdges.push({index:i,points:[aa,bb]})
         if(this.state.edgePicked&&this.state.edge===i){ctx.strokeStyle='#0f766e';ctx.globalAlpha=.3;ctx.lineWidth=8;ctx.beginPath();ctx.moveTo(...aa);ctx.lineTo(...bb);ctx.stroke()}
@@ -410,18 +449,275 @@ export class ResultView {
     }
     return []
   }
+  /**
+   * 能级图：能级线（按组着色）+ 驱动箭头 + 当前帧布居。
+   *
+   * 这是单体/两体**特有**的视图——多体不画能级，因为多体的第一等对象是原子阵列/构型。
+   * 布局与老 GUI 的 EnergyPlotPanel 同构：x 是子能级列，y 是相对能量，
+   * 驱动画成 i→j 的箭头，颜色/粗细随当前帧布居变化（可播放）。
+   */
+  rulerHit(e){
+    const lv=this._lv;if(!lv||!lv.rulers)return null
+    const b=this.canvas.getBoundingClientRect(),px=e.clientX-b.left,py=e.clientY-b.top
+    const seg=(px,py,x1,y1,x2,y2)=>{const dx=x2-x1,dy=y2-y1,l2=dx*dx+dy*dy||1
+      let t=((px-x1)*dx+(py-y1)*dy)/l2;t=Math.max(0,Math.min(1,t))
+      return Math.hypot(px-(x1+t*dx),py-(y1+t*dy))}
+    for(let k=lv.rulers.length-1;k>=0;k--){
+      const r=lv.rulers[k]
+      const x0=lv.X(r.m0)
+      const yA=Math.max(lv.top,Math.min(lv.bottom,lv.Y(r.E0)))
+      const yB=Math.max(lv.top,Math.min(lv.bottom,lv.Y(r.E0+Math.max(r.freq,0))))
+      for(const dm of r.dms){ if(seg(px,py,x0,yA,x0+dm*lv.colStep,yB)<8) return {k,part:'body'} }
+    }
+    return null
+  }
+  dragRuler(e){
+    const lv=this._lv,d=this.rulerDrag;if(!lv||!d)return
+    const r=lv.rulers[d.k];if(!r)return
+    const b=this.canvas.getBoundingClientRect(),px=e.clientX-b.left,py=e.clientY-b.top
+    const ePerPx=(lv.t1-lv.t0)/(lv.bottom-lv.top||1)
+    r.moved=true
+    if(d.last){r.m0+=(px-d.last[0])/lv.colStep;r.E0+=(d.last[1]-py)*ePerPx}
+    d.last=[px,py]
+    const L=Math.max(r.freq,0),span=lv.t1-lv.t0
+    if(L<span)r.E0=Math.max(lv.t0,Math.min(lv.t1-L,r.E0))
+    this.paint()
+  }
+  /**
+   * 外态图：二维密度（切片或时空瀑布）。
+   *
+   * 内态是离散的（能级/柱状），外态是连续的 —— 所以这里用图像而不是曲线。
+   * frame_axis=true：每帧一张空间图（x–z 切片）；false：整幅就是时空图（z–t / k_z–t）。
+   */
+  drawMap(ds){
+    const box=canvasContext(this.canvas);if(!box)return
+    const {ctx,w,h}=box
+    ctx.clearRect(0,0,w,h)
+    const g=ds.grid||{},R=Number(g.rows)|0,C=Number(g.cols)|0
+    if(!R||!C||!Array.isArray(ds.values)){ctx.fillStyle='#64748b';ctx.textAlign='center';ctx.fillText('没有外态数据',w/2,h/2);return}
+    let data=ds.values
+    if(ds.frame_axis){const f=nearestFrame(ds.x||[],this.state.fraction);data=ds.values[f]||ds.values[0]}
+    if(!Array.isArray(data)||!Array.isArray(data[0])){ctx.fillStyle='#64748b';ctx.textAlign='center';ctx.fillText('外态数据形状不符',w/2,h/2);return}
+    let lo=Infinity,hi=-Infinity
+    for(const row of data)for(const v of row){const x=Number(v);if(Number.isFinite(x)){if(x<lo)lo=x;if(x>hi)hi=x}}
+    if(!Number.isFinite(lo)){lo=0;hi=1}
+    if(!(hi>lo))hi=lo+1e-30
+    const padL=86,padR=96,padT=30,padB=54
+    const pw=Math.max(40,w-padL-padR),ph=Math.max(40,h-padT-padB)
+    // 离屏 1:1 画像素，再整幅缩放（平滑插值由 canvas 负责）
+    const off=(typeof document!=='undefined')?document.createElement('canvas'):null
+    if(!off){ctx.fillStyle='#64748b';ctx.fillText('当前环境不能创建离屏画布',w/2,h/2);return}
+    off.width=C;off.height=R
+    const octx=off.getContext('2d'),img=octx.createImageData(C,R)
+    for(let r=0;r<R;r++)for(let c=0;c<C;c++){
+      const v=Number((data[r]||[])[c]),t=Math.max(0,Math.min(1,(v-lo)/(hi-lo)))
+      const rgb=mapColor(t),k=4*((R-1-r)*C+c)
+      img.data[k]=rgb[0];img.data[k+1]=rgb[1];img.data[k+2]=rgb[2];img.data[k+3]=255
+    }
+    octx.putImageData(img,0,0)
+    ctx.imageSmoothingEnabled=true;ctx.drawImage(off,padL,padT,pw,ph)
+    ctx.strokeStyle='#cbd5e1';ctx.lineWidth=1;ctx.strokeRect(padL,padT,pw,ph)
+    // 轴标签（真实范围，来自数据声明）
+    ctx.fillStyle='#475569';ctx.font='10.5px "Segoe UI", sans-serif';ctx.textAlign='center'
+    const cr=g.cols_range||[0,1],rr=g.rows_range||[0,1]
+    for(let k=0;k<=4;k++){const v=cr[0]+(cr[1]-cr[0])*k/4;ctx.fillText(fmt(v,3),padL+pw*k/4,padT+ph+16)}
+    ctx.textAlign='right'
+    for(let k=0;k<=4;k++){const v=rr[1]-(rr[1]-rr[0])*k/4;ctx.fillText(fmt(v,3),padL-8,padT+ph*k/4+4)}
+    ctx.textAlign='center';ctx.fillStyle='#64748b'
+    ctx.fillText(String(g.col_label||''),padL+pw/2,padT+ph+34)
+    ctx.save();ctx.translate(20,padT+ph/2);ctx.rotate(-Math.PI/2)
+    ctx.fillText(String(g.row_label||''),0,0);ctx.restore()
+    // 色标（数值）
+    const cw=10,cx=padL+pw+18
+    for(let k=0;k<=ph;k+=2){const t=1-k/ph;const rgb=mapColor(t)
+      ctx.fillStyle=`rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;ctx.fillRect(cx,padT+k,cw,2)}
+    ctx.fillStyle='#475569';ctx.font='10px "Segoe UI", sans-serif';ctx.textAlign='left'
+    ctx.fillText(fmt(hi,3),cx+cw+4,padT+8)
+    ctx.fillText(fmt(lo,3),cx+cw+4,padT+ph)
+    ctx.fillText('相对密度',cx-2,padT-8)
+    const note=this.root.querySelector('.result-note')
+    if(note)note.textContent=[ds.label,ds.note,ds.unit?('单位 '+ds.unit):''].filter(Boolean).join(' · ')
+    const labelBox=this.root.querySelector('.plot-label');if(labelBox)labelBox.classList.add('hidden')
+    const readout=this.root.querySelector('.node-readout')
+    if(readout)readout.textContent=ds.frame_axis?(ds.axis&&ds.x?('t = '+fmt(ds.x[nearestFrame(ds.x,this.state.fraction)],3)+' '+unitOf(ds)):''):('最大 '+fmt(hi,4)+' · 最小 '+fmt(lo,4))
+    const play=this.root.querySelector('.play');if(play)play.textContent=this.state.playing?'Ⅱ':'▶'
+    const scrubEl=this.root.querySelector('.scrub');if(scrubEl)scrubEl.value=String(Math.round(this.state.fraction*1000))
+    const legendEl=this.root.querySelector('.plot-legend');if(legendEl)legendEl.hidden=true
+  }
+  /**
+   * 能级图 + 可拖拽的「场尺」。
+   *
+   * 几何来自静态页的同一口径：横轴 x = m（F 态 m_F，否则 m_J）、纵轴 y = 能量。
+   * 于是 π 跃迁竖直、σ± 斜一格——选择定则是几何，不是注解。
+   *
+   * 场 = 尺子：每束光一把，**竖长锁死为 hν**（光子能量，同纵轴单位），
+   * 横向可拉伸、整体可拖拽。卡片不断言它耦合谁——由用户把尺子摆上去。
+   */
+  levelsFor(ds){
+    if(!this._rulers)this._rulers=new Map()
+    let rs=this._rulers.get(ds.id)
+    if(rs&&rs.length===(ds.drives||[]).length)return rs
+    rs=(ds.drives||[]).map((d,k)=>({
+      name:String(d.name||('场 '+(k+1))),
+      freq:Math.max(0,Number(d.freq_mhz)||0),
+      pol:String(d.pol||''),
+      // Δm 由偏振定死：π→0，σ⁺→+1，σ⁻→−1，椭圆偏→三种分量各一条
+      dms:(String(d.pol||'')==='σ+'?[1]:String(d.pol||'')==='σ-'?[-1]
+           :String(d.pol||'')==='椭圆偏'?[-1,0,1]:[0]),
+      m0:Number.NaN, E0:Number.NaN,
+      moved:false}))
+    this._rulers.set(ds.id,rs)
+    return rs
+  }
+  drawLevels(ds){
+    const box=canvasContext(this.canvas);if(!box)return
+    const {ctx,w,h}=box
+    ctx.clearRect(0,0,w,h)
+    const levels=ds.levels||[],drives=ds.drives||[]
+    if(!levels.length){ctx.fillStyle='#64748b';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('没有返回能级身份',w/2,h/2);return}
+    const popsDs=this.datasets.find(d=>d.id==='pops')
+    const popOf={};let hasPop=false
+    if(popsDs&&popsDs.axis&&popsDs.codes){
+      const f=nearestFrame(popsDs.x,this.state.fraction),row=this.values(popsDs)[f]||[]
+      popsDs.codes.forEach((code,k)=>{popOf[String(code)]=row[k]});hasPop=row.length>0
+    }
+    const ys=levels.map(l=>Number(l.E_rel_mhz)||0)
+    const dLo=Math.min(...ys),dHi=Math.max(...ys)
+    const span=Math.max(dHi-dLo,1e-9)
+    const unit=span>1e5?'THz':span>5e3?'GHz':'MHz'
+    const div=unit==='THz'?1e6:unit==='GHz'?1e3:1
+    const pad=span*0.10
+    let t0=dLo-pad,t1=dHi+pad
+    if(dLo>=0&&t0<0)t0=0
+    const top=62,bottom=h-74
+    const Y=v=>bottom-((v-t0)/(t1-t0||1))*(bottom-top)
+    const Eof=py=>t0+(bottom-py)/(bottom-top||1)*(t1-t0)
+    const padL=Math.max(74,unit==='MHz'?96:86),padR=Math.max(160,Math.min(300,w*0.26))
+    const plotW=Math.max(80,w-padL-padR)
+    // 横轴 = m：同 m 的能级共列，尺子的横向拉伸就是 Δm
+    // m 优先取字段；旧卡片没有 m 时从标签解析（m_F= / m_J=），
+    // 这样即使卡片是上一版发布的，也能按静态页的 m 列排布。
+    const mOfLabel=s=>{const t=String(s||'')
+      const q=t.match(/m_F=\s*([+-]?[0-9.]+)/)||t.match(/m_J=\s*([+-]?[0-9.]+)/)
+      return q?Number(q[1]):null}
+    const ms=levels.map(l=>{
+      const v=(l.m===null||l.m===undefined)?NaN:Number(l.m)
+      return Number.isFinite(v)?v:mOfLabel(l.label)})
+    const hasM=ms.every(v=>v!==null&&Number.isFinite(v))
+    const mMin=hasM?Math.min(...ms):0,mMax=hasM?Math.max(...ms):levels.length-1
+    const colStep=plotW/Math.max(1,(mMax-mMin+1))
+    const X=m=>padL+(m-mMin+0.5)*colStep
+    const Mof=px=>mMin+(px-padL)/colStep-0.5
+    const groups=[...new Set(levels.map(l=>l.group||'—'))]
+    const gcolor=groupColors(groups)
+    const gc=g=>gcolor[String(g)]||palette[0]
+    // 组名 = n + 光谱字母(l)（静态页 auto_label 的口径，去掉 j 下标）
+    const LETTERS='SPDFGHIK'
+    const groupName=g=>{
+      const m=String(g||'').match(/^\s*(\d+)\s*\/\s*l=(\d+)/)
+      if(!m)return String(g||'')
+      const l=Number(m[2]); return m[1]+(l<LETTERS.length?LETTERS[l]:('l='+l))
+    }
+    // 网格 + 能量刻度
+    const niceStep=s=>{const raw=(s||1)/4,p=10**Math.floor(Math.log10(raw)),e2=raw/p
+      return (e2>=7.5?10:e2>=3.5?5:e2>=1.5?2:1)*p}
+    const stepT=niceStep(t1-t0)||1
+    const g0=Math.floor(t0/stepT)*stepT,g1=Math.ceil(t1/stepT)*stepT
+    ctx.font='11px "Segoe UI", sans-serif';ctx.textBaseline='middle';ctx.textAlign='right'
+    for(let v=g0;v<=g1+stepT*1e-9;v+=stepT){
+      const yy=Y(v)
+      ctx.strokeStyle='#e6edf5';ctx.lineWidth=1;ctx.beginPath()
+      ctx.moveTo(padL-10,yy);ctx.lineTo(w-padR+10,yy);ctx.stroke()
+      ctx.fillStyle='#94a3b8';ctx.fillText(fmt(v/div,unit==='MHz'?0:2),padL-16,yy)
+    }
+    ctx.textAlign='left';ctx.fillStyle='#64748b';ctx.font='10.5px "Segoe UI", sans-serif'
+    ctx.fillText('相对能量 / '+unit,padL-10,28)
+    // 横轴 m 刻度（静态页同口径：x 就是 m）
+    ctx.textAlign='center';ctx.font='10px "Segoe UI", sans-serif';ctx.fillStyle='#94a3b8'
+    const colsUsed=[...new Set((hasM?ms:levels.map((_,i)=>i)).map(v=>Number(v)))].sort((a,b)=>a-b)
+    colsUsed.forEach(m=>{ctx.fillText((m>0?'+':'')+fmt(m,1),hasM?X(m):padL+(m-mMin+0.5)*colStep,bottom+16)})
+    ctx.textAlign='left';ctx.fillText('m',padL-22,bottom+16)
+    // 能级线：按组着色，粗细/亮度随当前帧布居
+    levels.forEach((l,i)=>{
+      const y=Y(Number(l.E_rel_mhz)||0),x=hasM?X(ms[i]):X(i)
+      const p=popOf[String(l.i)],frac=(hasPop&&Number.isFinite(Number(p)))?Math.max(0,Math.min(1,Number(p))):null
+      const col=gc(l.group);const half=Math.min(colStep*0.30,42)
+      ctx.globalAlpha=frac===null?0.9:(0.30+0.70*frac)
+      ctx.strokeStyle=col;ctx.lineWidth=3+(frac===null?0:4.5*frac);ctx.lineCap='round'
+      ctx.beginPath();ctx.moveTo(x-half,y);ctx.lineTo(x+half,y);ctx.stroke()
+      ctx.globalAlpha=1
+      if(frac!==null){ctx.fillStyle=col;ctx.beginPath();ctx.arc(x,y,2.6+2.8*frac,0,Math.PI*2);ctx.fill()}
+      // 标注只给「组」一次：放在该组最左的能级左边（x 轴是 m，右侧留给图）
+      const first=levels.findIndex(o=>(o.group||'—')===(l.group||'—'))
+      if(first===i){
+        ctx.fillStyle=col;ctx.font='12px "Segoe UI", sans-serif';ctx.textAlign='right'
+        ctx.fillText(groupName(l.group),x-half-8,y+4)
+      }
+    })
+    // 场尺：每束光一把。竖长 = hν（锁死）、横向 = Δm（由偏振定死）⇒ 整体刚性，只能平移。
+    const rs=this.levelsFor(ds)
+    const colorOf=freqPalette(rs.map(r=>r.freq))
+    rs.forEach((r,k)=>{
+      const Lmhz=Math.max(r.freq,0)
+      if(!Number.isFinite(r.E0)){
+        const room=(t1-t0)-Lmhz
+        r.E0=t0+(room>0?room*0.06:0)
+        r.m0=mMin+0.18+k*0.42
+      }
+      const col=colorOf(r.freq)
+      const yA=Math.max(top,Math.min(bottom,Y(r.E0)))
+      const yB=Math.max(top,Math.min(bottom,Y(r.E0+Lmhz)))
+      const x0=X(r.m0)
+      ctx.globalAlpha=r.moved?0.95:0.45
+      ctx.strokeStyle=col;ctx.lineWidth=r.moved?2.8:2.4;ctx.setLineDash([]);ctx.lineCap='round'
+      r.dms.forEach(dm=>{
+        ctx.beginPath();ctx.moveTo(x0,yA);ctx.lineTo(x0+dm*colStep,yB);ctx.stroke()
+      })
+      // 一根尺子只标一次（放在最高那条的顶端旁边）
+      ctx.globalAlpha=r.moved?1:0.8
+      ctx.fillStyle=col;ctx.font='11px "Segoe UI", sans-serif';ctx.textAlign='left'
+      const dmText=r.dms.length===1?`Δm=${r.dms[0]>0?'+':''}${r.dms[0]}`:'Δm=−1/0/+1'
+      const lx=Math.max(x0, x0+Math.max(...r.dms)*colStep)+10
+      const ly=(yA+yB)/2
+      ctx.fillText(`${r.name} · ${r.pol||'—'} · ${dmText}`,lx,ly-4)
+      ctx.fillStyle='#94a3b8';ctx.font='10px "Segoe UI", sans-serif'
+      ctx.fillText('hν = '+fmt(Lmhz/div,unit==='MHz'?1:3)+' '+unit,lx,ly+10)
+    })
+
+
+    ctx.fillText('场尺：竖长 = hν、横宽 = Δm（都由物理定死），只能整体移动',padL-10,h-10)
+    this.points=[]
+    this._lv={X,Y,Eof,Mof,colStep,t0,t1,top,bottom,rulers:rs}
+    const labelBox=this.root.querySelector('.plot-label');if(labelBox)labelBox.classList.add('hidden')
+    const note=this.root.querySelector('.result-note')
+    if(note)note.textContent=[ds.sampling,this.data.approximation?`近似：${this.data.approximation}`:'',this.data.notes?.[0]].filter(Boolean).join(' · ')
+    const readout=this.root.querySelector('.node-readout')
+    if(readout)readout.textContent=hasPop?('当前帧：'+levels.map((l)=>`${String(l.label).split(',')[0].split(' ')[0]} ${fmt(popOf[String(l.i)],3)}`).join(' · ')):''
+    const play=this.root.querySelector('.play');if(play)play.textContent=this.state.playing?'Ⅱ':'▶'
+    const scrubEl=this.root.querySelector('.scrub');if(scrubEl)scrubEl.value=String(Math.round(this.state.fraction*1000))
+    const coord=this.root.querySelector('.coordinate')
+    if(coord){const f=popsDs?nearestFrame(popsDs.x,this.state.fraction):0
+      coord.textContent=popsDs?`t = ${fmt(popsDs.x[f],4)} ns`:''}
+    const legendEl=this.root.querySelector('.plot-legend');if(legendEl)legendEl.hidden=true
+  }
+
   drawChart(ds){
     this.points=[]
     drawLines(this.canvas,this.curves(ds),{xLabel:ds.kind==='spectrum'?'能级序号':ds.kind==='histogram'?'跳跃次数':ds.kind==='basis'&&!ds.axis?'构型序号':unitOf(ds),spectrum:ds.kind==='spectrum',histogram:ds.kind==='histogram'||ds.kind==='basis'&&!ds.axis,cursor:ds.axis?ds.x[this.frame(ds)]:null})
     // 图例文字并进左上角标签（原来是图框内单开一行，占地方）。
-    const legendText=ds.kind==='spectrum'&&ds.occupied
-      ? `<span style="color:${palette[0]}">已占据轨道</span> · <span style="color:${palette[1]}">未占据轨道</span>`
-      : ds.kind==='basis'&&ds.axis
-        ? this.curves(ds).map((c,i)=>`<span style="color:${palette[i]}">${escape(c.label)}</span>`).join(' · ')
-        : (ds.stderr?'阴影表示标准误差':'使用引擎返回的真实坐标与数值')
     const chartLabel=this.root.querySelector('.plot-label')
     chartLabel.classList.remove('hidden')
-    chartLabel.innerHTML=`<b>${escape(ds.label)}</b> ${ds.unit==='1'?'':escape(ds.unit)}<br>${legendText}`
+    chartLabel.innerHTML=`<b>${escape(ds.label)}</b>${ds.unit==='1'?'':' · '+escape(ds.unit)}`
+    // 图例移到控制行（色块 + 短名），标题行只留一行，避免压在曲线上
+    const legendEl=this.root.querySelector('.plot-legend')
+    if(legendEl){
+      const short=s=>{const t=String(s||'');return escape(t.length>18?t.slice(0,17)+'…':t)}
+      const items=ds.kind==='spectrum'&&ds.occupied
+        ? [[palette[0],'已占据轨道'],[palette[1],'未占据轨道']]
+        : this.curves(ds).map((c,i)=>[palette[i%palette.length],c.label])
+      legendEl.innerHTML=items.slice(0,6).map(([c,t])=>`<span><i style="background:${c}"></i>${short(t)}</span>`).join('')
+      legendEl.hidden=items.length<2
+    }
     // 曲线模式下没有色标语义，隐藏色标条（避免占位）。
     if(this._cb)this._cb.box.classList.add('hidden')
     this.root.querySelector('.node-readout').textContent=ds.kind==='curve'?`${ds.label} = ${fmt(this.row(ds),5)} ${ds.unit==='1'?'':ds.unit}`:''

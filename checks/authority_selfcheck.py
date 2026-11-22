@@ -78,14 +78,16 @@ C.group('B 未知 actor → 一切入口都拒（不静默、不默认放行）'
 
 # ---------------- C. 映射的效果：归因 + 写权（一正一反） ----------------
 rec = br.write('field.B_gauss', 10.0, reason='人调磁场', actor='gui')
-ev = br.history.events()[-1]
+# 取**最后一条 set 事件**：框架会给每个 op 追加 execution.started/finished，
+# 直接取 [-1] 拿到的是 execution.finished（target=el.write），归因断言会假红。
+ev = [e for e in br.history.events() if getattr(e, 'op', '') == 'set'][-1]
 _c_den, _c_err = _denied(lambda: br.write('field.B_gauss', 99.0,
                                           reason='AI 越权偷写', actor='ai'))
 br.switch_mode(Mode.AI, actor='human')          # 人开闸（看门人语义）
 rec_ai = br.write('field.B_gauss', 20.0, reason='AI 调磁场', actor='ai')
 _d_den, _ = _denied(lambda: br.write('field.B_gauss', 88.0,
                                      reason='人越权偷写', actor='gui'))
-_rec = br.history.events()[-1]
+_rec = [e for e in br.history.events() if getattr(e, 'op', '') == 'set'][-1]
 C.group('C 映射的效果：细标签进史 + side 定写权（human / ai 互为对照）', [
     ('gui 写在 human 模式放行，且**史里的 actor 是细标签 gui**（没被抹成 side）',
      rec['ok'] and ev.actor == 'gui' and ev.target == 'field.B_gauss'),

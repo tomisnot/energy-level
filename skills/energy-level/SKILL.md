@@ -324,7 +324,8 @@ cancel_job(run_id)              // 协作式；以 read_job 终态为准
 
 明确的拒绝（属设计，不是缺陷）：
 
-- 零波形且无耗散通道 → 拒绝空演化。
+- 零波形且无耗散通道 → `check_run` 报「空演化」并进 warnings，**不硬拦**：引擎照跑、
+  返回布居恒定的结果。看到「终态布居 = 初态」先查这一条（以及 mode 与 atom 是否对得上）。
 - 多体 `V` 含虚部、`terms` 与数值不一致、`charge_sector` 非守恒 → 拒绝。
 - PXP/blockade 投影给非 ED 后端 → 拒绝。
 - PEPS 非矩形网格/长程键；DMRG projected Plan；GPU 固定荷；不匹配的原生 MPS → 拒绝。

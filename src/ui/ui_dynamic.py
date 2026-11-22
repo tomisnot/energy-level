@@ -296,12 +296,14 @@ class DynamicPanel(QWidget):
         # 引擎层仍可用（evolve_rwa ip4 / route_auto 脚本调用），GUI 不再暴露；
         # 默认 mixed（t77 起亦支持纯微波：光子维退化 P=1）；
         # 仅任意波形（无单载频）不支持，UI 自动降级 hard。
+        # MB.combobox 在会话无值时落 options[0] ⇒ **把 mixed 放首位**就是出厂默认。
+        # （dynamic.method 没有出厂种子；旧写法 options[0] 是 sambe，与上面
+        #   "默认 mixed" 的注释和文档相反。放首位不需要构造期写会话，AI 模式下
+        #   也不会误触写权门。）
         self.method_cb = MB.combobox(
-            _reg, 'dynamic.method', ['sambe', 'hard', 'mixed'],
-            spec=MB.ParamSpec('str', options=['sambe', 'hard', 'mixed'],
+            _reg, 'dynamic.method', ['mixed', 'sambe', 'hard'],
+            spec=MB.ParamSpec('str', options=['mixed', 'sambe', 'hard'],
                               desc='演化引擎'))
-        # 旧 pm.combobox current=2（默认 mixed）；MB.combobox 无此参 → 默认落 options[0]。
-        # TODO(fine-tune)：app_entry 初始化 session 时 seed dynamic.method='mixed'。
         self.method_cb.currentTextChanged.connect(self._on_method_changed)
         rowt.addWidget(self.method_cb)
         # t82：上帝模式开关搬到菜单栏那一行（MainWindow 的「极简/上帝」分段钮）。
@@ -1166,18 +1168,35 @@ class DynamicPanel(QWidget):
         w[i] = float(v)
         self._redraw_last()
 
+    def _bot_nbody(self, res):
+        """按**结果形状**判体系：两体 pops 的列数是 N²（N = 基组态数）。
+
+        键名自 2026-09 起统一（两体也返回 pops / states；pops_2d / states_2d
+        已废弃，见 checks/hard_dedup_selfcheck），所以只能靠列数区分；且必须
+        与当前模式解耦——运行后切模式/恢复存档时 _last_res 与 _is_two_body
+        可能不一致。
+        """
+        try:
+            cols = int(np.asarray(res.get('pops')).shape[1])
+        except (TypeError, ValueError, IndexError):
+            return 'single'
+        states = getattr(self, '_run_states', None) or []
+        if len(states) >= 2 and cols == len(states) ** 2:
+            return 'pair'
+        return 'single'
+
     def _redraw_last(self):
         """按当前显示选项重绘最近一次结果（无结果则不动）。
 
-        修复（用户报告 KeyError: 'pops'）：按**结果自身的键**分派
-        （pops_2d=两体 / pops=单原子）——运行后切换单/双原子模式或恢复
-        存档时，_last_res 与当前 _is_two_body 可能不一致，旧逻辑按当前
-        模式取键会 KeyError；结果与模式不符时按其自身类型重绘。"""
+        修复（用户报告 KeyError: 'pops'）：按**结果自身的形状**分派（两体
+        列数 = N²，单体 = N），而不是按当前的单/双原子模式取键——运行后
+        切换模式或恢复存档时两者可能不一致。
+        """
         res = getattr(self, '_last_res', None)
         if res is None:
             return
         states = getattr(self, '_run_states', None)
-        if 'pops_2d' in res:
+        if self._bot_nbody(res) == 'pair':
             self._draw_bot_pair(res)
         elif 'pops' in res and states is not None:
             self._draw_bot(states, res)
@@ -1467,7 +1486,7 @@ class DynamicPanel(QWidget):
         self._draw_top(self.wave_data)
         states = getattr(self, '_run_states', None)
         if res is not None:
-            if bool(self._is_two_body):
+            if self._bot_nbody(res) == 'pair':
                 self._draw_bot_pair(res)
             elif states is not None:
                 self._draw_bot(states, res)
@@ -1598,8 +1617,9 @@ class DynamicPanel(QWidget):
             self._draw_readout_pair(res)
             return
         ax = self.ax_bot; ax.clear()
-        pops_2d = res['pops_2d']
-        states_2d = res.get('states_2d', [])
+        # 两体结果键自 2026-09 统一为 pops / states（pops_2d / states_2d 已废弃）
+        pops_2d = np.asarray(res['pops'])
+        states_2d = res.get('states') or []
         N = pops_2d.shape[1]
         n_show = min(self.topn_sb.value(), N)
         avg = pops_2d.mean(axis=0)
@@ -1673,7 +1693,7 @@ class DynamicPanel(QWidget):
         """
         ax = self.ax_bot; ax.clear()
         ax.set_xlabel('t (ns)'); ax.set_ylabel('读出概率'); ax.grid(alpha=0.3)
-        pops_2d = res['pops_2d']
+        pops_2d = np.asarray(res['pops'])        # 两体键已统一（pops_2d 废弃）
         N = int(round(np.sqrt(pops_2d.shape[1])))
         i = self._readout_index(N)
         lab = self.readout_cb.currentText()

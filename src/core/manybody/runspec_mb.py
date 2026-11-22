@@ -918,8 +918,8 @@ def build_run_manybody(cache, params, *, pump=None, method=None, diag=False,
         'terms': list(terms),
         'template': (model.template if model is not None else 'calib'),
         'engine_kwargs': ek, 'warnings': warnings,
-        # 契约兼容字段（让 summarize_run/check_run 的通用路径不 KeyError）
+        # 逐原子身份（卡片/摘要/扫描用）。**不再给别的形态占位**：
+        # 判"这是哪一档"一律读 run['kind']（run_model.attach 统一补），
+        # 需要别的形态的键就读方自己 .get——宁可缺键，不要假值。
         'states': states, 'labels': [s['label'] for s in states],
-        'fields': None, 'decays': [], 'n_waves': {},
-        'vdd_matrix': None, 'pair': None, 'field_loss': None,
     }

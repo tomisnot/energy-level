@@ -42,7 +42,7 @@ class CardStore:
         value = self.meta(run_id)
         view = prepared['view']
         try:
-            model = model_view(prepared['calib'])
+            model = model_view(prepared.get('model') or prepared['calib'])
             if model is not None:
                 if prepared['initial_sigma_z'] is not None:
                     model['initial_sz'] = prepared['initial_sigma_z']
@@ -53,12 +53,25 @@ class CardStore:
         value.update(run=view, input_version=1)
         atomic_json(self.path(run_id, 'meta'), value)
 
+    def set_group(self, run_id, group):
+        """把这条运行挂到一个编排组里（编排清单随每条成员卡片一起下发）。"""
+        value = self.meta(run_id)
+        value['group'] = group
+        atomic_json(self.path(run_id, 'meta'), value)
+
     def publish(self, run_id, summary, raw):
         value = self.meta(run_id)
         preview = {'status': 'no_result'}
         if raw is not None:
+            # 投影要能看见**模型本身**：input_view 只有摘要，模型视图在 .model.json。
+            # 直接复用已写好的视图（不要再对视图跑一次 model_view，形状不同）。
+            run = dict(value['run'])
             try:
-                projection = jsonable(project_result(value['run'], raw))
+                run['model_view'] = read_json(self.path(run_id, 'model'))
+            except (ValueError, OSError):
+                run['model_view'] = None
+            try:
+                projection = jsonable(project_result(run, raw))
                 projection.pop('model', None)
                 data = json.dumps(projection, ensure_ascii=False, allow_nan=False).encode('utf8')
             except Exception as exc:
@@ -121,11 +134,13 @@ class ElResults:
         self.registry = software.results
         self.artifacts = software.artifacts
 
-    def start(self, runs, run_id, config, *, actor, reason):
+    def start(self, runs, run_id, config, *, actor, reason, group=None):
         self.cards.begin(run_id, config)
         record = runs.public(run_id)
-        runs.update(run_id, view_ref={'kind': 'el_card', 'id': run_id},
-                    metadata={**record['metadata'], 'actor': actor, 'reason': reason})
+        metadata = {**record['metadata'], 'actor': actor, 'reason': reason}
+        if group:
+            metadata['group'] = dict(group)
+        runs.update(run_id, view_ref={'kind': 'el_card', 'id': run_id}, metadata=metadata)
 
     def publish(self, run_id, run, summary, raw, *, land_artifact=True):
         ref = self.registry.reference('el_card', run_id)
@@ -165,7 +180,7 @@ def bind_results(software):
         run_id = ref['id']
         meta = cards.meta(run_id)
         return dict(id=run_id, metadata={k: meta[k] for k in (
-            'run', 'input_version', 'result_version', 'preview') if k in meta})
+            'run', 'input_version', 'result_version', 'preview', 'group') if k in meta})
 
     def describe_preview(ref):
         path = cards.path(ref['id'], 'viz')

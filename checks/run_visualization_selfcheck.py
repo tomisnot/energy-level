@@ -85,6 +85,58 @@ class VisualizationTests(unittest.TestCase):
             self.assertEqual(len(bridge.runs.list()),5)
             self.assertEqual(bridge.runs.list()[0]['status'],'failed')
 
+
+    def test_single_body_levels_curves_and_algorithm(self):
+        """单体：能级图 + 逐能级布居曲线 + 算法参数，三者都要**真**出现。"""
+        from src.core.run_model import elementary_model
+        from src.core.atomic_levels import state_key
+        from src.core.result_schema import describe_elementary
+        states=[dict(kind='mJ',n=5,l=0,j=0.5,m=+0.5,E_mhz=0.0,label='5S1/2'),
+                dict(kind='mJ',n=6,l=1,j=1.5,m=+0.5,E_mhz=7.13e8,label='6P3/2'),
+                dict(kind='mJ',n=60,l=0,j=0.5,m=+0.5,E_mhz=1.009e9,label='60S1/2')]
+        params={'dynamic.waves_single':[dict(
+            name='420 蓝',freq_mhz=7.13e8,intensity=1.5e4,pol='π',offset_ns=0.0,
+            env=['gauss',1650.0,300.0,1.0],elliptical=None,space=None,
+            drive=dict(g=state_key(states[0]),e=state_key(states[1])))]}
+        model=elementary_model(params,states,False)
+        run=dict(kind='single',nbody='single',two_body=False,method='mixed',
+                 t_max=3000.0,npts=301,states=states,model=model,
+                 decays=[dict(**{'from':1,'to':0,'gamma_mhz':8.475})])
+        t=np.linspace(0.,3000.,301)
+        raw=dict(t=t,pops=np.stack([np.full(301,.7),np.linspace(0,.3,301),
+                                    np.zeros(301)],axis=1),states=states,
+                 loss=np.zeros(301),
+                 observables=dict(z_mean_um=np.linspace(0.,1.,301)))
+        describe_elementary(raw,model)
+        self.assertIn('observables.z_mean_um',raw['data_schema']['quantities'])
+        view=project_result(run,raw)
+        ds={d['id']:d for d in view['datasets']}
+        # ① 能级图：能级行 + 驱动边（i→j 已解析，不是猜的）
+        self.assertIn('levels',ds)
+        self.assertEqual(len(ds['levels']['levels']),3)
+        self.assertEqual([e['i'] for e in ds['levels']['drives']],[0])
+        self.assertEqual([e['j'] for e in ds['levels']['drives']],[1])
+        self.assertEqual(ds['levels']['levels'][0]['E_rel_mhz'],0.0)
+        # ② 逐能级布居曲线（单体要看得见振荡，不是只有末态柱）
+        self.assertIn('pops.curve.0',ds)
+        self.assertEqual(ds['pops.curve.0']['kind'],'curve')
+        self.assertEqual(ds['pops.curve.0']['x'],t[sampled_indices(301)].tolist())
+        # ③ 外态观测量不再静默丢弃
+        self.assertIn('observables.z_mean_um',ds)
+        self.assertEqual(ds['observables.z_mean_um']['kind'],'curve')
+        # ④ 算法参数块：引擎名 + 声明过的数值口径
+        alg=project_input_view(run,{'dynamic.external':dict(
+            n_xyz=[32,32,32],z_max_um=1.0,dt_ns=0.5,n_traj=4,thermal_K=3.7)})['algorithm']
+        self.assertEqual(alg['name'],'mixed')
+        labels=[p['label'] for p in alg['params']]
+        for want in ('引擎','时长','采样点','外态网格','步长','轨迹','初态温度'):
+            self.assertIn(want,labels)
+        # ⑤ 多体页不生成能级视图（内容层面的差别，不是数据结构层面）
+        many_run=dict(kind='many-time',nbody='many',model=dict(kind='many-time',atoms=[],pairs=[]))
+        self.assertNotIn('levels',{d['id'] for d in
+                         project_result(many_run,dict(t=t,pops=np.zeros((301,3)),
+                                                     states=states))['datasets']})
+
     def test_run_card_role_labels(self):
         from mecha_v2.card_projection import _psi0_role, _want_label
         self.assertEqual(_want_label({'want':'gs'}),'基态')

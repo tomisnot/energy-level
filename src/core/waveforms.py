@@ -217,18 +217,16 @@ class FileEnv:
         return (f'FileEnv(N={len(self.t_ns)}点, dt_min={self.dt_min_ns():.3g}ns,'
                 f' span={self.span_ns():.3g}ns)')
 
-    def __repr__(self):
-        return (f'SquareEnv(start={self.start_ns}ns, '
-                f'edge={self.edge_ns}ns, height={self.height}, '
-                f'fall_start={self.fall_start_ns}ns)')
-
 
 class Wave:
     """一个独立波形：频率 + 光强 + 偏振 + 包络 + 起始偏移（无通道无触发）。"""
 
     def __init__(self, name, freq_mhz, envelope, pol='π',
                  offset_ns=0.0, intensity_mwcm2=100.0, drive=None,
-                 elliptical=None):
+                 elliptical=None, space=None):
+        # space：外态复电场。可为平面波或给定 w0_um 的近轴高斯光束，
+        # 都接受 direction（默认 +z）、origin_um 和 phase_rad。
+        self.space = dict(space) if isinstance(space, dict) else space
         assert pol in POLS, f'偏振须为 {POLS}'
         self.name = name or '波形'
         self.freq_mhz = float(freq_mhz)
@@ -265,6 +263,18 @@ class Wave:
         """包络 callable：t→[0,1]，已按 offset 做绝对定位。"""
         t = np.asarray(t, float)
         return self.envelope(t - self.start())
+
+    def time_edges(self):
+        """Absolute times of envelope edges, including ideal switch events."""
+        env = self.envelope
+        if isinstance(env, SquareEnv):
+            knots = (env.start_ns, env.start_ns + env.edge_ns,
+                     env.fall_start_ns, env.fall_start_ns + env.edge_ns)
+        elif isinstance(env, FileEnv):
+            knots = (env.t_ns[0], env.t_ns[-1])
+        else:
+            knots = ()
+        return tuple(self.offset_ns + knot for knot in knots)
 
     # ---------- 包络变差（"这段是否恒常"的权威答案） ----------
     def span(self, t0, t1):
@@ -421,6 +431,7 @@ def serialize_waves(waves):
         d = {'name': w.name, 'freq_mhz': w.freq_mhz,
              'intensity': w.intensity_mwcm2, 'pol': w.pol,
         'elliptical': getattr(w, 'elliptical', None),
+             'space': getattr(w, 'space', None),
              'offset_ns': w.offset_ns, 'env': e, 'drive': w.drive}
         out.append(d)
     return out
@@ -450,7 +461,7 @@ def restore_waves(data):
             dr = dict(g=tuple(dr['g']), e=tuple(dr['e']))
         waves.append(Wave(
             d.get('name', '波形'), d['freq_mhz'], env_obj, pol=d['pol'],
-            elliptical=d.get('elliptical'),
+            elliptical=d.get('elliptical'), space=d.get('space'),
             offset_ns=d.get('offset_ns', 0.0),
             intensity_mwcm2=d.get('intensity', 100.0), drive=dr))
     return waves
