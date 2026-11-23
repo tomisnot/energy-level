@@ -550,6 +550,18 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
         warnings.append(note)
     external = dict(p.get('dynamic.external') or {})
     grid = meth == 'grid' and not is_pair
+    thermal_rr = external.get('thermal_rr')
+    if thermal_rr is not None and not grid:
+        raise ValueError('thermal_rr 仅支持单体 grid 引擎')
+    if external.get('detector') is not None and (not grid or thermal_rr is not None):
+        raise ValueError('detector 仅支持单体三维 grid 演化')
+    if external.get('fluorescence') is not None and (not grid or thermal_rr is not None):
+        raise ValueError('fluorescence 仅支持单体三维 grid 演化')
+    if external.get('calibrated_readout') is not None:
+        if not grid:
+            raise ValueError('calibrated_readout 仅支持单体 grid 引擎')
+        from .calibrated_readout import CalibratedReadout
+        CalibratedReadout.from_external(external, thermal_rr=thermal_rr is not None)
     original_states = states
     if grid:
         from .grid_atom import resolve_nuclear_spin
@@ -566,6 +578,10 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
     if is_pair:
         fA, fB, ek_extra, notes = build_fields_pair(
             cache, meth, states, wl[0], wl[1], float(t[-1]))
+    elif thermal_rr is not None:
+        # The capture field appears only after free flight. Static Floquet
+        # compilation adds its virtual D-line partners itself.
+        fields, ek_extra, notes = [], {}, []
     else:
         fields, ek_extra, notes = build_fields_single(
             cache, meth, states, wl[0], float(t[-1]))
@@ -654,6 +670,21 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
                     rate['q'] = channel['q']
     _note_dropped_decays(len(decays))
     initial = resolve_psi(original_states, p.get('dynamic.psi_single'), 'single')
+    if thermal_rr is not None:
+        from .grid_thermal_rr import capture_band
+
+        if len(wl[0]) != 1 or not isinstance(initial, (int, np.integer)):
+            raise ValueError('thermal_rr 需要单一初态和一束末端重捕获阱光')
+        if int(d_index or 0) != 1:
+            raise ValueError('thermal_rr 的当前封闭量子模型需关闭辐射通道')
+        if external.get('prepare') is not None or external.get('recapture') is not None:
+            raise ValueError('thermal_rr 与逐轨迹 prepare/recapture 不能同时设置')
+        ground = original_states[initial]
+        if (ground['n'], ground['l'], ground['j']) != (5, 0, .5) or ground['kind'] != 'F':
+            raise ValueError('thermal_rr 需要 Rb 5S1/2 超精细初态')
+        external['thermal_rr_band'] = capture_band(
+            cache, wl[0][0], ground, float(p.get('field.B_gauss') or 0.0),
+            photons=int(thermal_rr.get('n_photon', 1)))
     if grid and len(states) != len(original_states):
         vector = as_vector(original_states, initial)
         initial = np.zeros(len(states), complex)
@@ -875,6 +906,11 @@ def _evolve_run_raw(run, progress_arr=None, log=None, cache=None, cancel=None):
             progress_arr=progress_arr, log=log,
             decays=run.get('decays'), field_loss=run.get('field_loss'), **_ek)
     if meth == 'grid':
+        ext = run.get('external') or {}
+        if ext.get('thermal_rr') is not None:
+            from .grid_thermal_rr import evolve_thermal_rr
+            return evolve_thermal_rr(states, run['psi0'], t, ext,
+                                     progress_arr=progress_arr, log=log, cancel=cancel)
         return fn(states, run['fields'], run['psi0'], t,
                   external=run.get('external'),
                   decays=run.get('decays'),
@@ -963,7 +999,34 @@ def _result_summary(run, res, top_n=8, want_labels=None):
         out.update(recapture_probability=res['recapture_probability'],
                    recapture_stderr=res['recapture_stderr'],
                    recapture_time_ns=res['recapture_time_ns'],
-                   recapture_n_bound=len(res['recapture_energies_mhz']))
+                   recapture_n_bound=(None if 'recapture_projection' in res
+                                      else len(res['recapture_energies_mhz'])))
+    if 'recapture_projection' in res:
+        out['recapture_projection'] = dict(res['recapture_projection'])
+    if 'detector' in res:
+        detected = res['detector']
+        out['detector'] = dict(time_ns=float(res['t'][-1]),
+                               probability=float(detected['probability'][-1]),
+                               stderr=(float(detected['stderr'][-1])
+                                       if detected['stderr'] is not None else None))
+    if 'fluorescence' in res:
+        out['fluorescence'] = dict(res['fluorescence'])
+    if 'calibrated_readout' in res:
+        readout = dict(res['calibrated_readout'])
+        series = 'thermal_rr' in res
+        readout['time_ns'] = np.asarray(res['t']).tolist() if series else float(res['t'][-1])
+        for key in ('event_probability', 'bright_probability', 'bright_stderr'):
+            if readout[key] is not None:
+                value = np.asarray(readout[key])
+                readout[key] = value.tolist() if series else float(value.flat[-1])
+        out['calibrated_readout'] = readout
+    if 'thermal_rr' in res:
+        data = res['thermal_rr']
+        out['thermal_rr'] = dict(release_ns=list(res['t']),
+                                 probability=list(data['probability']),
+                                 stderr=list(data['sem']),
+                                 box_norm=list(data['box_norm']),
+                                 order_scan=data['order_scan'].tolist())
     pop_sum = summ.get('pops')
     if pop_sum:
         out['top_states_avg_pop'] = pop_sum.get('top', {})
@@ -985,6 +1048,11 @@ def _result_summary(run, res, top_n=8, want_labels=None):
             out['pauli_strings_time_ns'] = round(float(np.asarray(tv)[-1]), 9)
     # 性能/精度契约：真实 χ 与每步耗时比"按 chi_max 报价"可信（v4 R2）。
     err = res.get('error_report') or {}
+    if err.get('bound_readout'):
+        out['bound_readout'] = [
+            {key: value for key, value in row.items()
+             if key not in ('edge_weights', 'mode_residual_mhz', 'trial_mode_residual_mhz')}
+            for row in err['bound_readout']]
     telemetry = {key: err[key] for key in
                  ('chi_actual_max', 'seconds_per_step', 'internal_steps',
                   'segment_model_builds', 'segment_local_steps')

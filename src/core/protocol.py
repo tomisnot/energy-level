@@ -102,7 +102,13 @@ CONFIG_SCHEMA = {
                              desc='外态网格参数：n_xyz/z_min_um/z_max_um/x_max_um/y_max_um/'
                                   'sigma_z_um/dt_ns/n_traj/seed/thermal_K/gpu/single_precision/'
                                   'force_slow/M/bbr_temperature_K/bbr_n_max/initial_mI。'
+                                  'subspace=off（默认稠密）或 exact（严格可达块）。'
                                   'prepare/recapture 可指定光镊波形 field 和探测态 state_labels。'
+                                  'recapture.projector 可直接求多通道束缚谱投影权重。'
+                                  'prepare/recapture.reduction 可指定静态 Schur 约化的残差预算。'
+                                  'detector 可指定有限时间探测区域和内态。'
+                                  'calibrated_readout 把 recapture 或 detector 概率转换为标定后的判亮率。'
+                                  'fluorescence 按辐射跳跃计算指定时间窗的荧光亮态判定。'
                                   'method=grid：三维外态（光子块 + 分裂传播）；'
                                   '已验证 Rabi 对拍、反冲 ±ħk、自由飞行、Gaussian 空间因子、'
                                   '远失谐光场（光镊）的精确缀饰位移、自发辐射反冲（偶极图样）'),

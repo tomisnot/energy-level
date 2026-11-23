@@ -105,6 +105,27 @@ def describe_elementary(result, model=None):
         _append(descriptors, result, key, 'physical_loss', ('time',))
     _append(descriptors, result, 'recapture_probability', 'bound_state_probability', ())
     _append(descriptors, result, 'recapture_stderr', 'standard_error', ())
+    _append(descriptors, result, 'recapture_projection.lower', 'spectral_probability_lower_bound', ())
+    _append(descriptors, result, 'recapture_projection.upper', 'spectral_probability_upper_bound', ())
+    _append(descriptors, result, 'recapture_projection.absolute_error', 'spectral_probability_error', ())
+    _append(descriptors, result, 'detector.probability', 'region_population', ('time',))
+    _append(descriptors, result, 'detector.stderr', 'standard_error', ('time',))
+    _append(descriptors, result, 'fluorescence.bright_probability', 'measurement_probability', ())
+    _append(descriptors, result, 'fluorescence.bright_stderr', 'standard_error', ())
+    _append(descriptors, result, 'fluorescence.mean_counts', 'photon_count', ())
+    _append(descriptors, result, 'fluorescence.mean_counts_stderr', 'standard_error', ())
+    _append(descriptors, result, 'fluorescence.count_variance', 'variance', ())
+    _append(descriptors, result, 'fluorescence.unresolved_loss_probability', 'physical_loss', ())
+    _append(descriptors, result, 'fluorescence.bright_upper_from_unresolved_loss',
+            'measurement_probability_upper_bound', ())
+    if 'calibrated_readout' in result:
+        event = result['calibrated_readout']['event_probability']
+        axes = ('time',) if np.ndim(event) else ()
+        _append(descriptors, result, 'calibrated_readout.event_probability', 'event_probability', axes)
+        _append(descriptors, result, 'calibrated_readout.bright_probability', 'measurement_probability', axes)
+        _append(descriptors, result, 'calibrated_readout.bright_stderr', 'standard_error', axes)
+    _append(descriptors, result, 'thermal_rr.probability', 'recapture_probability', ('time',))
+    _append(descriptors, result, 'thermal_rr.sem', 'standard_error', ('time',))
     # 外态引擎（grid）把位置/动量写成 observables.*；不声明就会被卡片**静默丢掉**。
     for key, unit in (('z_mean_um', 'µm'), ('k_mean_per_um', '1/µm'),
                       ('k_var_per_um2', '1/µm²'), ('k2_mean_per_um2', '1/µm²'),

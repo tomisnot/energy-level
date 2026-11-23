@@ -7,7 +7,12 @@ import scipy.sparse as sp
 from scipy import fft as sfft
 from scipy.constants import c, h, k
 
+from .calibrated_readout import CalibratedReadout
 from .evolve_util import CONV, as_vector
+from .grid_detector import GridDetector
+from .grid_diagnostics import GridDiagnostics
+from .grid_fluorescence import GridFluorescence
+from .grid_subspace import ReachableBlocks
 from .sambe import _m_analytic, photon_geometry
 
 
@@ -113,7 +118,7 @@ def field_profile(w, g, reference_k=None):
     return (waist / width) * np.exp(-rho2 / width ** 2 + 1j * phase)
 
 
-def _assemble_grid_fields(fields, energies, ext, g):
+def _assemble_grid_fields(fields, energies, ext, g, *, compact=False):
     groups_by_frequency = {}
     for field in fields:
         groups_by_frequency.setdefault(float(field['omega_L_mhz']), []).append(field)
@@ -143,16 +148,20 @@ def _assemble_grid_fields(fields, energies, ext, g):
         raising = sp.csr_matrix((np.ones(len(source)), (target, source)),
                                 shape=(geo['P'], geo['P']))
         for field in members:
-            plus = sp.kron(raising, 0.5 * field.get('A_plus', field['A'])).toarray()
+            plus = sp.kron(raising, 0.5 * field.get('A_plus', field['A']), format='csr')
+            if not compact:
+                plus = plus.toarray()
             profile = field_profile(field, g, reference_k=reference_k)
             if np.ndim(profile) == 0:
                 plus = plus * profile
                 profile = None
+            if compact:
+                plus.eliminate_zeros()
             ops.append((field, plus.astype(complex), profile))
     return geo, np.repeat(block_shift, n, axis=0), ops
 
 
-def _decay_channels(decays, states, temperature):
+def _decay_channels(decays, states, temperature, *, spontaneous_rates=None):
     def magnetic_projection(state):
         if state.get('mI') is not None:
             return float(state['mj']) + float(state['mI'])
@@ -160,6 +169,12 @@ def _decay_channels(decays, states, temperature):
 
     gamma = np.zeros(len(states))
     channels = []
+
+    def append(channel, spontaneous=0.):
+        channels.append(channel)
+        if spontaneous_rates is not None:
+            spontaneous_rates.append(spontaneous)
+
     for d in decays:
         if isinstance(d, dict):
             source, target, rate = int(d['from']), d.get('to'), float(d['gamma_mhz'])
@@ -178,9 +193,10 @@ def _decay_channels(decays, states, temperature):
             target = int(target)
         if target is None or target == source:
             gamma[source] += rate
-            channels.append((source, target, rate, 0, 0.0))
+            append((source, target, rate, 0, 0.0))
             continue
-        frequency = abs(float(states[source]['E_mhz']) - float(states[target]['E_mhz']))
+        signed_frequency = float(states[source]['E_mhz']) - float(states[target]['E_mhz'])
+        frequency = abs(signed_frequency)
         if q is None:
             q = round(magnetic_projection(states[target]) - magnetic_projection(states[source]))
         if q not in (-1, 0, 1):
@@ -192,11 +208,11 @@ def _decay_channels(decays, states, temperature):
         recoil = 2.0 * np.pi * frequency / c
         emission = rate * (1.0 + nb)
         gamma[source] += emission
-        channels.append((source, target, emission, q, -recoil))
+        append((source, target, emission, q, -recoil), rate if signed_frequency > 0 else 0.)
         if nb:
             absorption = rate * nb
             gamma[target] += absorption
-            channels.append((target, source, absorption, -q, recoil))
+            append((target, source, absorption, -q, recoil))
     return gamma, channels
 
 
@@ -227,8 +243,11 @@ def _time_segments(t, fields, dt, *, merge_free=False):
     return intervals
 
 
-def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel, cache):
+def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel, cache,
+                reports=None, stage=None):
     from .grid_bound import bound_modes, laboratory_modes
+    from .grid_bound_modes import TrapBasis
+    from .grid_bound_projection import BoundSpectralProjector
 
     if not isinstance(spec, dict):
         raise ValueError('grid prepare / recapture 须为字典')
@@ -252,8 +271,18 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
     if isinstance(order, (list, tuple)):
         frequencies = list(dict.fromkeys(f['omega_L_mhz'] for f in fields))
         order = order[frequencies.index(traps[0]['omega_L_mhz'])]
+    reduction = spec.get('reduction')
+    if reduction is not None and not isinstance(reduction, dict):
+        raise ValueError('grid reduction 须为字典')
+    projection = spec.get('projector')
+    if projection is not None and (stage != 'recapture' or reduction is not None):
+        raise ValueError('grid projector 需要单独配置于 recapture')
+    compact = external.get('subspace') == 'exact' or reduction is not None or projection is not None
     geo, shift, ops = _assemble_grid_fields(
-        traps, energies - energies.min(), dict(M=order), grid)
+        traps, energies - energies.min(), dict(M=order), grid, compact=compact)
+    graph = ReachableBlocks(ops, geo['dim'])
+    projector = (BoundSpectralProjector(projection, geo, grid, tv, len(states), check_cancel)
+                 if projection is not None else None)
     tolerance = float(spec.get('edge_tolerance', 0.01))
     if not np.isfinite(tolerance) or not 0.0 < tolerance < 1.0:
         raise ValueError('grid edge_tolerance 须在 (0,1) 内')
@@ -261,19 +290,114 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
     center = geo['p_center'] * len(states)
     eigenvalues = []
     eigenvectors = []
+    reduction_key = None if reduction is None else (
+        float(reduction.get('tolerance', 0)), float(reduction.get('window_ns', 0)),
+        bool(reduction.get('fallback_exact', True)))
+    groups = {}
+    components = graph.labels((0,))
     for idx in indices:
-        max_modes = int(spec.get('max_modes', 64))
-        key = (traps[0]['label'], idx, amplitude, max_modes, tolerance)
+        groups.setdefault(components[center + idx], []).append(idx)
+    for group in groups.values():
+        targets = tuple(sorted(group))
+        idx = min(targets, key=energies.__getitem__)
+        max_modes = 64 if projector is not None else int(spec.get('max_modes', 64))
+        key = (traps[0]['label'], targets, amplitude, max_modes, tolerance, compact, reduction_key,
+               projector is not None)
         if key not in cache:
-            cache[key] = bound_modes(
-                grid, geo, shift, ops, center + idx, amplitude,
+            report = {}
+            levels, modes = bound_modes(
+                grid, geo, shift, ops, center + np.asarray(targets), amplitude,
                 max_modes=max_modes, edge_tolerance=tolerance,
-                check_cancel=check_cancel, fft_workers=external.get('fft_workers'))
-        levels, modes = cache[key]
-        eigenvalues.extend((energies[idx] - energies[indices[0]]) + levels)
+                check_cancel=check_cancel, fft_workers=external.get('fft_workers'),
+                compact=compact, graph=graph, reduction=reduction, report=report,
+                projector=projector is not None)
+            cache[key] = levels, modes, report
+        levels, modes, report = cache[key]
+        if reports is not None:
+            target_labels = [states[i].get('label', str(i)) for i in targets]
+            reports.append(dict(stage=stage, field=traps[0]['label'],
+                                state=states[idx].get('label', str(idx)),
+                                state_labels=target_labels, **report))
+        if levels is not None:
+            eigenvalues.extend((energies[idx] - energies[indices[0]]) + levels)
         eigenvectors.append(modes)
-    modes = laboratory_modes(np.concatenate(eigenvectors), geo, shift, grid, tv, len(states))
+    if projector is not None:
+        projector.install(eigenvectors)
+        modes = projector
+    elif compact:
+        modes = TrapBasis(eigenvectors, geo, shift, grid, tv, len(states))
+    else:
+        modes = laboratory_modes(np.concatenate(eigenvectors), geo, shift, grid, tv, len(states))
     return np.asarray(eigenvalues), modes
+
+
+def _local_propagator(xp, dtype, shape, diagonal, waves, *, cache_spatial, check_cancel):
+    """Build the local exponential action for one active block or the dense reference."""
+    dim = len(diagonal)
+    matrix = xp.asarray(np.diag(diagonal), dtype=xp.complex128)
+    use_gpu = xp is not np
+    cache_bytes = np.prod(shape) * dim ** 2 * np.dtype(dtype).itemsize
+    previous_key = None
+    cached_local = None
+
+    def unitary(H, dt):
+        energy, vectors = xp.linalg.eigh(H)
+        return ((vectors * xp.exp(-1j * CONV * dt * energy)[..., None, :])
+                @ vectors.conj().swapaxes(-1, -2)).astype(dtype)
+
+    @lru_cache(maxsize=8)
+    def uniform_step(envs, dt):
+        H = matrix.copy()
+        for value, (plus, minus, profile) in zip(envs, waves):
+            if value and profile is None:
+                H += value * (plus + minus)
+        return unitary(H, dt)
+
+    def local_step(psi, envs, dt):
+        nonlocal previous_key, cached_local
+        local = [(value, plus, minus, profile)
+                 for value, (plus, minus, profile) in zip(envs, waves)
+                 if value and profile is not None]
+        if not local:
+            return psi @ uniform_step(envs, dt).T
+        flat = xp.ascontiguousarray(psi).reshape(-1, dim)
+        key = (envs, dt)
+        repeated = key == previous_key
+        previous_key = key
+        if repeated and cached_local is not None:
+            return (cached_local @ flat[..., None]).reshape((*shape, dim))
+        cached_local = None
+        if repeated and cache_spatial:
+            available = xp.cuda.runtime.memGetInfo()[0] if use_gpu else 4 * cache_bytes
+            if cache_bytes <= available // 4:
+                cached_local = xp.empty((len(flat), dim, dim), dtype=dtype)
+        H0 = matrix.copy()
+        for value, (plus, minus, profile) in zip(envs, waves):
+            if value and profile is None:
+                H0 += value * (plus + minus)
+        # Bound temporary eigensystem arrays independently of grid size.
+        batch = max(1, min(256, (8 * 1024 ** 2) // (16 * dim * dim)))
+        for lo in range(0, len(flat), batch):
+            check_cancel()
+            hi = min(lo + batch, len(flat))
+            H = xp.broadcast_to(H0, (hi - lo, dim, dim)).copy()
+            for value, plus, minus, profile in local:
+                field = value * profile[lo:hi, None, None]
+                H += field * plus + field.conj() * minus
+            column = flat[lo:hi, :, None]
+            if cached_local is not None:
+                W = unitary(H, dt)
+                cached_local[lo:hi] = W
+                updated = W @ column
+            else:
+                energy, vectors = xp.linalg.eigh(H)
+                phased = vectors.conj().swapaxes(-1, -2) @ column
+                phased *= xp.exp(-1j * CONV * dt * energy)[..., None]
+                updated = vectors @ phased
+            flat[lo:hi] = updated[..., 0]
+        return flat.reshape((*shape, dim))
+
+    return local_step
 
 
 def evolve_grid(states, fields, psi0, t_grid, *,
@@ -281,6 +405,8 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 cancel=None, **kw):
     """Evolve one atom with p²/2m, its internal Hamiltonian, and -d·E(R,t)."""
     import time
+    from .grid_bound_modes import TrapBasis
+    from .grid_bound_projection import BoundSpectralProjector
 
     log = log or (lambda *a: None)
     start = time.perf_counter()
@@ -290,11 +416,18 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         raise ValueError('grid 时间点须从 0 开始、有限且严格递增（至少两点）')
     fields = list(fields or [])
     ext = dict(external or {})
+    calibrated_readout = CalibratedReadout.from_external(ext)
+    subspace = ext.get('subspace', 'off')
+    if subspace not in ('off', 'exact'):
+        raise ValueError('dynamic.external.subspace 须为 off 或 exact')
+    compact = subspace == 'exact'
     g = grid_from_spec(ext)
     nx, ny, nz = shape = tuple(g['n' + a] for a in 'xyz')
     x, y, z = coordinates = tuple(g[a] for a in 'xyz')
     dv = g['dv']
     n = len(states)
+    detector = (GridDetector(ext['detector'], g, states)
+                if ext.get('detector') is not None else None)
     energies = np.array([float(s['E_mhz']) for s in states])
     # A trap that is off during flight can still define preparation/readout.
     active_fields = []
@@ -314,7 +447,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         active_carriers = dict.fromkeys(f['omega_L_mhz'] for f in active_fields)
         propagation_options = dict(ext, M=[orders[f] for f in active_carriers])
     geo, shift, ops = _assemble_grid_fields(
-        active_fields, energies - energies.min(), propagation_options, g)
+        active_fields, energies - energies.min(), propagation_options, g, compact=compact)
     P, dim, p_center = geo['P'], geo['dim'], geo['p_center']
     nphase = geo['nphase'] - geo['nphase'][p_center]
     center = slice(p_center * n, (p_center + 1) * n)
@@ -347,38 +480,17 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     fft = xp.fft.fftn if use_gpu else partial(sfft.fftn, workers=workers)
     ifft = xp.fft.ifftn if use_gpu else partial(sfft.ifftn, workers=workers)
 
-    # In the momentum gauge each photon block has its own vector recoil.
-    # Keep the spatial gauge separable to avoid an extra dense 4D array.
-    gauge = [
-        xp.asarray(np.exp(1j * axis[:, None] * shift[None, :, ai]), dtype=dtype)
-        for ai, axis in enumerate(coordinates) if np.any(shift[:, ai])
-    ]
-    gauge_axes = [ai for ai in range(3) if np.any(shift[:, ai])]
-
-    def change_gauge(psi, inverse=False):
-        for ai, phase in zip(gauge_axes, gauge):
-            if inverse:
-                phase = phase.conj()
-            dims = [1, 1, 1, dim]
-            dims[ai] = shape[ai]
-            psi *= phase.reshape(dims)
-        return psi
-
-    kinetic = g['kin3'][..., None]
-    if fast:
-        kinetic = g['kinetic_coefficient'] * sum(
-            (g['k' + axis].reshape(dims) + shift[:, ai]) ** 2
-            for ai, (axis, dims) in enumerate(zip('xyz', [
-                (nx, 1, 1, 1), (1, ny, 1, 1), (1, 1, nz, 1)])))
-    kinetic = xp.asarray(kinetic)
-    matrix = xp.asarray(np.diag(geo['diag']), dtype=xp.complex128)
-    waves = []
-    for field, plus, profile in ops:
-        flat_profile = None
-        if profile is not None:
-            flat_profile = xp.asarray(np.broadcast_to(profile, shape).ravel())
-        plus = xp.asarray(plus)
-        waves.append((field['waveform'], plus, plus.conj().T, flat_profile))
+    waveforms = [field['waveform'] for field, _, _ in ops]
+    profiles = [None if profile is None else xp.asarray(np.broadcast_to(profile, shape).ravel())
+                for _, _, profile in ops]
+    reach = ReachableBlocks(ops, dim) if compact else None
+    columns = None
+    gauge = []
+    kinetic = diagonal = None
+    physical_ids = physical_slots = photon_slots = None
+    detector_selection = None
+    central_only = False
+    max_channels = max_block = layout_changes = 0
 
     @lru_cache(maxsize=2)
     def half_kick(dt):
@@ -386,82 +498,138 @@ def evolve_grid(states, fields, psi0, t_grid, *,
 
     @lru_cache(maxsize=2)
     def internal_phase(dt):
-        return xp.asarray(np.exp(-1j * CONV * dt * geo['diag']), dtype=dtype)
+        return xp.asarray(np.exp(-1j * CONV * dt * diagonal), dtype=dtype)
 
-    def local_unitary(H, dt):
-        energy, vectors = xp.linalg.eigh(H)
-        return ((vectors * xp.exp(-1j * CONV * dt * energy)[..., None, :])
-                @ vectors.conj().swapaxes(-1, -2)).astype(dtype)
+    def set_columns(ids):
+        nonlocal columns, gauge, kinetic, diagonal, physical_ids, physical_slots
+        nonlocal photon_slots, central_only, max_channels, layout_changes
+        nonlocal detector_selection
+        if columns is not None and np.array_equal(columns, ids):
+            return
+        columns = ids
+        max_channels = max(max_channels, len(ids))
+        layout_changes += 1
+        recoil = shift[ids] if compact else shift
+        diagonal = geo['diag'][ids] if compact else geo['diag']
+        # In the momentum gauge each photon block has its own vector recoil.
+        gauge = [(ai, xp.asarray(np.exp(1j * axis[:, None] * recoil[None, :, ai]), dtype=dtype))
+                 for ai, axis in enumerate(coordinates) if np.any(recoil[:, ai])]
+        kinetic = g['kin3'][..., None]
+        if fast:
+            kinetic = g['kinetic_coefficient'] * sum(
+                (g['k' + axis].reshape(dims) + recoil[:, ai]) ** 2
+                for ai, (axis, dims) in enumerate(zip('xyz', [
+                    (nx, 1, 1, 1), (1, ny, 1, 1), (1, 1, nz, 1)])))
+        kinetic = xp.asarray(kinetic)
+        half_kick.cache_clear()
+        internal_phase.cache_clear()
+        if compact:
+            physical_ids, slots = np.unique(ids % n, return_inverse=True)
+            physical_slots = xp.asarray(ids % n)
+            central_only = np.array_equal(ids, center.start + physical_ids)
+            photons = ids // n
+            photon_slots = []
+            for photon in np.unique(photons):
+                selected = np.flatnonzero(photons == photon)
+                photon_slots.append((photon, xp.asarray(selected), xp.asarray(slots[selected])))
+        if detector is not None:
+            detector_selection = detector.selection(physical_ids)
 
-    @lru_cache(maxsize=8)
-    def uniform_step(envs, dt):
-        H = matrix.copy()
-        for value, (_, plus, minus, profile) in zip(envs, waves):
-            if value and profile is None:
-                H += value * (plus + minus)
-        return local_unitary(H, dt)
-
-    previous_local_key = None
-    cached_local = None
-    # Keep at most one spatial propagator, and only for a repeated plateau.
-    cache_bytes = np.prod(shape) * dim ** 2 * np.dtype(dtype).itemsize
-    cache_spatial = cache_bytes <= 128 * 1024 ** 2
-
-    def local_step(psi, envs, dt):
-        nonlocal previous_local_key, cached_local
-        local = [(value, plus, minus, profile)
-                 for value, (_, plus, minus, profile) in zip(envs, waves)
-                 if value and profile is not None]
-        if not local:
-            return psi @ uniform_step(envs, dt).T
-        flat = xp.ascontiguousarray(psi).reshape(-1, dim)
-        key = (envs, dt)
-        repeated = key == previous_local_key
-        previous_local_key = key
-        if repeated and cached_local is not None:
-            return (cached_local @ flat[..., None]).reshape((*shape, dim))
-        cached_local = None
-        if repeated and cache_spatial:
-            available = xp.cuda.runtime.memGetInfo()[0] if use_gpu else 4 * cache_bytes
-            if cache_bytes <= available // 4:
-                cached_local = xp.empty((len(flat), dim, dim), dtype=dtype)
-        H0 = matrix.copy()
-        for value, (_, plus, minus, profile) in zip(envs, waves):
-            if value and profile is None:
-                H0 += value * (plus + minus)
-        # Bound the temporary eigensystem arrays, independent of grid size.
-        batch = max(1, min(256, (8 * 1024 ** 2) // (16 * dim * dim)))
-        for lo in range(0, len(flat), batch):
-            hi = min(lo + batch, len(flat))
-            H = xp.broadcast_to(H0, (hi - lo, dim, dim)).copy()
-            for value, plus, minus, profile in local:
-                field = value * profile[lo:hi, None, None]
-                H += field * plus + field.conj() * minus
-            column = flat[lo:hi, :, None]
-            if cached_local is not None:
-                W = local_unitary(H, dt)
-                cached_local[lo:hi] = W
-                updated = W @ column
-            else:
-                energy, vectors = xp.linalg.eigh(H)
-                phased = (vectors.conj().swapaxes(-1, -2) @ column)
-                phased *= xp.exp(-1j * CONV * dt * energy)[..., None]
-                updated = vectors @ phased
-            flat[lo:hi] = updated[..., 0]
-        return flat.reshape((*shape, dim))
+    def change_gauge(psi, inverse=False):
+        for ai, phase in gauge:
+            if inverse:
+                phase = phase.conj()
+            dims = [1, 1, 1, len(columns)]
+            dims[ai] = shape[ai]
+            psi *= phase.reshape(dims)
+        return psi
 
     def physical(psi_x, tv):
-        blocks = psi_x.reshape((*shape, P, n))
-        if P == 1:
-            return blocks[..., 0, :]
-        # photon_geometry gives nphase in rad/ns already.
+        if not compact:
+            blocks = psi_x.reshape((*shape, P, n))
+            if P == 1:
+                return blocks[..., 0, :]
+            phase = xp.asarray(np.exp(-1j * nphase * tv), dtype=dtype)
+            return xp.einsum('p,xyzpi->xyzi', phase, blocks)
+        if central_only:
+            return psi_x
+        # Accumulate in global photon order, including interference of
+        # components with the same physical internal label.
+        amp = xp.zeros((*shape, len(physical_ids)), dtype=dtype)
         phase = xp.asarray(np.exp(-1j * nphase * tv), dtype=dtype)
-        return xp.einsum('p,xyzpi->xyzi', phase, blocks)
+        for photon, source, target in photon_slots:
+            amp[..., target] += psi_x[..., source] * phase[photon]
+        return amp
+
+    def wave_term(operator, profile):
+        plus = xp.asarray(operator)
+        return plus, plus.conj().T, profile
+
+    def build_local(diag, waves, cache_spatial):
+        return _local_propagator(xp, dtype, shape, diag, waves, cache_spatial=cache_spatial,
+                                 check_cancel=check_cancel)
+
+    block_steps = ()
+    isolated = None
+    spatial_blocks = False
+
+    def activate(psi_k, active):
+        nonlocal block_steps, isolated, spatial_blocks, max_block
+        block_steps = ()
+        packed, blocks = reach.close(columns, active)
+        if not np.array_equal(packed, columns):
+            order = np.argsort(packed)
+            slots = order[np.searchsorted(packed[order], columns)]
+            expanded = xp.zeros((*shape, len(packed)), dtype=psi_k.dtype)
+            expanded[..., slots] = psi_k
+            psi_k = expanded
+            set_columns(packed)
+        singletons = np.ones(len(packed), dtype=bool)
+        block_steps = []
+        spatial_blocks = False
+        cache_budget = 128 * 1024 ** 2
+        if use_gpu and blocks:
+            cache_budget = min(cache_budget, xp.cuda.runtime.memGetInfo()[0] // 4)
+        for part in blocks:
+            singletons[part] = False
+            ids = packed[part]
+            indices, terms = [], []
+            for i in active:
+                matrix = ops[i][1][ids][:, ids]
+                if matrix.nnz:
+                    indices.append(i)
+                    terms.append(wave_term(matrix.toarray(), profiles[i]))
+            spatial = any(term[2] is not None for term in terms)
+            spatial_blocks |= spatial
+            cache_bytes = nx * ny * nz * len(ids) ** 2 * np.dtype(dtype).itemsize
+            use_cache = spatial and cache_bytes <= cache_budget
+            if use_cache:
+                cache_budget -= cache_bytes
+            block_steps.append((part, indices, build_local(diagonal[part], terms, use_cache)))
+            max_block = max(max_block, len(ids))
+        isolated = xp.asarray(np.flatnonzero(singletons))
+        return psi_k
+
+    def propagate_local(psi, envs, dt):
+        if not compact:
+            return dense_local(psi, envs, dt)
+        if isolated.size:
+            psi[..., isolated] *= internal_phase(dt)[isolated]
+        for part, indices, local_step in block_steps:
+            psi[..., part] = local_step(psi[..., part], tuple(envs[i] for i in indices), dt)
+        return psi
 
     def check_cancel():
         if ((cancel is not None and cancel.is_set())
                 or (progress_arr is not None and len(progress_arr) > 1 and progress_arr[1])):
             raise RuntimeError('cancelled')
+
+    if not compact:
+        set_columns(np.arange(dim))
+        dense_waves = [wave_term(operator, profile)
+                       for (_, operator, _), profile in zip(ops, profiles)]
+        cache_bytes = nx * ny * nz * dim ** 2 * np.dtype(dtype).itemsize
+        dense_local = build_local(diagonal, dense_waves, cache_bytes <= 128 * 1024 ** 2)
 
     dt_max = float(ext.get('dt_ns', 0.05))
     if not np.isfinite(dt_max) or dt_max <= 0.0:
@@ -471,7 +639,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     temperature = float(ext.get('bbr_temperature_K') or 0.0)
     if not np.isfinite(temperature) or temperature < 0.0:
         raise ValueError('bbr_temperature_K 须为有限非负数')
-    gamma, channels = _decay_channels(decays or [], states, temperature)
+    fluorescence_spec = ext.get('fluorescence')
+    spontaneous_rates = [] if fluorescence_spec is not None else None
+    gamma, channels = _decay_channels(decays or [], states, temperature,
+                                      spontaneous_rates=spontaneous_rates)
+    fluorescence = (GridFluorescence(fluorescence_spec, states, t, channels, spontaneous_rates)
+                    if fluorescence_spec is not None else None)
     intervals = _time_segments(t, active_fields, dt_max, merge_free=not channels)
     n_steps = sum(item[2] for item in intervals)
     if len(gamma) and gamma.max() * dt_max * 1e-3 > 0.1:
@@ -483,11 +656,14 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     fractions = np.array([ch[2] / gamma[ch[0]] for ch in channels])
     max_norm_error = 0.0
 
-    def dissipate(psi_x, tv, dt):
+    def dissipate(amp, tv, dt):
         nonlocal max_norm_error
-        amp = physical(psi_x, tv)
         populations = host(xp.sum(xp.abs(amp) ** 2, axis=SPATIAL_AXES,
                                   dtype=xp.float64)) * dv
+        if compact:
+            present = populations
+            populations = np.zeros(n)
+            populations[physical_ids] = present
         norm = float(populations.sum())
         if not np.isfinite(norm) or norm <= 0.0:
             raise RuntimeError('grid 重构的物理波函数范数无效')
@@ -498,20 +674,30 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         if rng.random() * norm >= total:
             survival = norm - total
             scale = xp.exp(-0.5e-3 * dt * gamma_step) / np.sqrt(survival)
-            psi_x.reshape((*shape, P, n))[:] *= scale
-            return psi_x, scale
-        source, target, _, q, recoil = channels[rng.choice(len(channels), p=weights / total)]
+            return scale, None, None
+        channel = rng.choice(len(channels), p=weights / total)
+        source, target, _, q, recoil = channels[channel]
         if target is None:
-            return None, None
+            if fluorescence is not None:
+                fluorescence.lost(tv)
+            return None, None, None
         # Apply the jump to the reconstructed physical state, discarding every
         # other component. The central photon sector has unit reconstruction phase.
-        projected = amp[..., source].copy() / np.sqrt(populations[source])
+        source_slot = int(np.searchsorted(physical_ids, source)) if compact else source
+        projected = amp[..., source_slot].copy() / np.sqrt(populations[source])
         if recoil:
-            vector = recoil * _recoil_direction(q, rng)
+            direction = _recoil_direction(q, rng)
+            vector = recoil * direction
             projected *= xp.asarray(np.exp(1j * _dot_grid(vector, coordinates)), dtype=dtype)
-        psi_x.fill(0.0)
-        psi_x[..., center.start + target] = projected
-        return psi_x, None
+            if fluorescence is not None:
+                fluorescence.emitted(channel, tv, direction)
+        return None, projected, target
+
+    def apply_decay(psi, scale):
+        if compact:
+            psi *= scale[physical_slots]
+        else:
+            psi.reshape((*shape, P, n))[:] *= scale
 
     internal_initial = as_vector(states, psi0)
     sigma = np.array([float(ext.get('sigma_' + a + '_um',
@@ -528,8 +714,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         raise ValueError('grid k0_xyz_per_um 须为有限三维矢量')
     if np.any(k0):
         packet *= np.exp(1j * _dot_grid(k0, coordinates))
-    psi_initial = np.zeros((*shape, dim), complex)
-    psi_initial[..., center] = packet[..., None] * internal_initial
+    if compact:
+        initial_ids = np.flatnonzero(internal_initial)
+        psi_initial = packet[..., None] * internal_initial[initial_ids]
+    else:
+        psi_initial = np.zeros((*shape, dim), complex)
+        psi_initial[..., center] = packet[..., None] * internal_initial
     norm = np.sum(np.abs(psi_initial) ** 2) * dv
     if not np.isfinite(norm) or norm <= 0:
         raise ValueError('grid 初态波函数范数无效')
@@ -543,9 +733,11 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     prep_probability = None
     prep_energies = None
     trap_cache = {}
+    readout_reports = []
     if prep_spec is not None:
         prep_energies, preparation = _trap_modes(
-            prep_spec, states, fields, ext, g, 0.0, internal_initial, check_cancel, trap_cache)
+            prep_spec, states, fields, ext, g, 0.0, internal_initial, check_cancel,
+            trap_cache, readout_reports, 'prepare')
         if not len(prep_energies):
             raise ValueError('grid 制备阱没有满足条件的束缚态')
         prep_temperature = float(prep_spec.get('temperature_K', thermal))
@@ -565,55 +757,24 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     recapture_energies = None
     if ext.get('recapture') is not None:
         recapture_energies, recapture = _trap_modes(
-            ext['recapture'], states, fields, ext, g, t[-1], internal_initial, check_cancel, trap_cache)
+            ext['recapture'], states, fields, ext, g, t[-1], internal_initial, check_cancel,
+            trap_cache, readout_reports, 'recapture')
     trap_cache.clear()
-    recapture_rows = None
-    recapture_samples = None
-    if recapture is not None:
-        recapture_rows = recapture.reshape((len(recapture), np.prod(shape) * n)).conj()
-        recapture_samples = np.zeros(n_traj)
-
-
-    def _ext_view(rho, spec, kx, ky, kz, zz, dvv):
-        """三维密度/谱 → 切片 + 三条空间边缘 + 动量边缘与二阶矩。
-
-        切片沿 y 求和（等价于投影，图上要写"沿 y 积分"）；动量同理只留边缘。
-        """
-        rz = rho.sum(axis=(0, 1, 2)) * dvv          # (nz,)
-        rx = rho.sum(axis=(0, 1, 3)) * dvv          # (nx,)
-        ry = rho.sum(axis=(0, 2, 3)) * dvv          # (ny,)
-        sl = rho.sum(axis=(0, 2)).T * dvv           # (nz, nx)：行=z，列=x（沿 y 求和）
-        sl_yz = rho.sum(axis=(0, 1)).T * dvv        # (nz, ny)：沿 x 求和
-        sl_xy = rho.sum(axis=(0, 3)).T * dvv        # (ny, nx)：沿 z 求和
-        sz2 = float((rz * zz ** 2).sum())
-        sx2 = float((rx * x ** 2).sum())
-        sy2 = float((ry * y ** 2).sum())
-        tot = max(float(spec.sum()), 1e-30)
-        # fftfreq 的顺序是 0,+,…,−；时空图的行必须按 k 单调，所以移位一次
-        kzm = np.fft.fftshift(spec.sum(axis=(0, 1)) / tot)   # (nkz,)：归一化分布
-        kxm = spec.sum(axis=(1, 2)) / tot           # (nkx,)，同样归一化
-        kym = spec.sum(axis=(0, 2)) / tot           # (nky,)
-        kz = np.fft.fftshift(kz)
-        kz0 = float((kzm * kz).sum())               # 边缘已归一化，不再除 tot
-        kx0 = float((kxm * kx).sum())
-        ky0 = float((kym * ky).sum())
-        # 横向动量分布：把 (kx,ky) 平面按 |k⊥| 装桶（圆柱对称时的自然合并）
-        rho_k = spec.sum(axis=2) / tot              # (nkx, nky)，归一化
-        kp = np.sqrt(kx[:, None] ** 2 + ky[None, :] ** 2)
-        edges = np.linspace(0.0, float(kp.max()) if kp.size else 1.0, 25)
-        idx = np.clip(np.digitize(kp.ravel(), edges) - 1, 0, len(edges) - 2)
-        kperp = np.bincount(idx, weights=rho_k.ravel(), minlength=len(edges) - 1)
-        return dict(rz=rz, rx=rx, ry=ry, sl=sl, sl_yz=sl_yz, sl_xy=sl_xy, kz_marg=kzm,
-                    z2=np.array(sz2), x2=np.array(sx2), y2=np.array(sy2),
-                    kz_m=np.array(kz0), kx_m=np.array(kx0), ky_m=np.array(ky0),
-                    kz_v=np.array(float((kzm * (kz - kz0) ** 2).sum())),
-                    kx_v=np.array(float((kxm * (kx - kx0) ** 2).sum())),
-                    ky_v=np.array(float((kym * (ky - ky0) ** 2).sum())),
-                    kperp=kperp, kperp_edges=(edges[:-1] + edges[1:]) / 2.0)
+    recapture_basis = recapture if isinstance(recapture, TrapBasis) else None
+    projector = recapture if isinstance(recapture, BoundSpectralProjector) else None
+    recapture_rows = recapture.conj() if isinstance(recapture, np.ndarray) else None
+    recapture_samples = np.zeros(n_traj) if recapture is not None else None
+    if projector is not None:
+        recapture_bounds = np.zeros((n_traj, 2))
+        recapture_order_scan = np.zeros((n_traj, len(projector.orders)))
+    del recapture
 
     loss_count = np.zeros(len(t))
     pops_sum = np.zeros((len(t), n))
     pops_sq = np.zeros_like(pops_sum)
+    if detector is not None:
+        detected_sum = np.zeros(len(t))
+        detected_sq = np.zeros(len(t))
     mean_sum = np.zeros((len(t), 4))
     momentum_means = np.zeros((n_traj, len(t)))
     views = {}
@@ -621,48 +782,90 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     psi_all = [] if ext.get('keep_psi_all') else None
     keep_final = bool(ext.get('keep_psi')) or psi_all is not None
     n_jumps = 0
-    k2 = sum(axis ** 2 for axis in np.ix_(g['kx'], g['ky'], g['kz']))
-    momenta = (g['kx'], g['ky'], g['kz'])
-    keep_view = bool(ext.get('external_view', True))
+    diagnostics = GridDiagnostics(g, xp, fft, bool(ext.get('external_view', True)))
 
     def record(amp, sample, trajectory):
         nonlocal max_norm_error
-        a = np.moveaxis(host(amp), -1, 0)
-        rho = np.abs(a) ** 2
-        pops = rho.sum(axis=(1, 2, 3)) * dv
-        max_norm_error = max(max_norm_error, abs(1.0 - float(pops.sum())))
-        pops_sum[sample] += pops
-        pops_sq[sample] += pops ** 2
-        transformed = sfft.fftn(a, axes=(1, 2, 3), workers=workers)
-        spec = (np.abs(transformed) ** 2).sum(axis=0)
-        marginal = spec.sum(axis=(0, 1))
-        kz_mean = float(marginal @ g['kz'] / marginal.sum())
-        kz_var = float(marginal @ (g['kz'] - kz_mean) ** 2 / marginal.sum())
-        mean_sum[sample] += ((rho * z).sum() * dv, kz_mean, kz_var,
-                             (spec * k2).sum() / spec.sum())
-        momentum_means[trajectory, sample] = kz_mean
-        if recapture_rows is not None and sample == len(t) - 1:
-            coefficients = (recapture_rows @ np.moveaxis(a, 0, -1).ravel()) * dv
-            recapture_samples[trajectory] = np.sum(np.abs(coefficients) ** 2) / pops.sum()
-        if keep_view:
-            current = _ext_view(rho, spec, *momenta, z, dv)
+        pops, moments, view = diagnostics.observe(amp, detector_selection)
+        norm = float(pops.sum())
+        max_norm_error = max(max_norm_error, abs(1.0 - norm))
+        ids = physical_ids if compact else slice(None)
+        pops_sum[sample, ids] += pops
+        pops_sq[sample, ids] += pops ** 2
+        mean_sum[sample] += moments[:4]
+        momentum_means[trajectory, sample] = moments[1]
+        if detector is not None:
+            if not np.isfinite(norm) or norm <= 0:
+                raise RuntimeError('grid 探测时重构物理波函数的范数无效')
+            probability = moments[4] / norm
+            detected_sum[sample] += probability
+            detected_sq[sample] += probability ** 2
+        if view:
             if sample not in views:
-                views[sample] = current
+                views[sample] = view
             else:
-                for key in current.keys() - {'kperp_edges'}:
-                    views[sample][key] += current[key]
-        return a.copy() if keep_final and sample == len(t) - 1 else None
+                for key, value in view.items():
+                    views[sample][key] += value
+
+        if sample != len(t) - 1 or (not keep_final and recapture_samples is None):
+            return None
+        amp_host = host(amp)
+        if projector is not None:
+            ids_readout = physical_ids if compact else np.arange(n)
+            probability, bounds, scan = projector.estimate(amp_host, ids_readout, norm)
+            recapture_samples[trajectory] = probability
+            recapture_bounds[trajectory] = bounds
+            recapture_order_scan[trajectory] = scan
+        elif recapture_basis is not None:
+            ids_readout = physical_ids if compact else np.arange(n)
+            coefficients = recapture_basis.overlaps(amp_host, ids_readout)
+            recapture_samples[trajectory] = np.sum(np.abs(coefficients) ** 2) / norm
+        elif recapture_rows is not None:
+            rows = recapture_rows
+            if amp.shape[-1] != n:
+                rows = rows[..., ids]
+            coefficients = (rows.reshape(len(rows), amp_host.size) @ amp_host.ravel()) * dv
+            recapture_samples[trajectory] = np.sum(np.abs(coefficients) ** 2) / norm
+        if keep_final:
+            wave = np.moveaxis(amp_host, -1, 0)
+            if amp.shape[-1] == n:
+                return wave.copy()
+            result = np.zeros((n, *shape), dtype=wave.dtype)
+            result[ids] = wave
+            return result
+        return None
 
     for trajectory in range(n_traj):
+        if fluorescence is not None:
+            fluorescence.start_trajectory()
         initial = psi_initial.copy()
+        ids = initial_ids if compact else None
         if preparation is not None:
-            initial.fill(0.0)
             selected_mode = rng.choice(len(preparation), p=prep_probability)
-            initial[..., center] = xp.asarray(preparation[selected_mode], dtype=dtype)
+            if isinstance(preparation, TrapBasis):
+                ids, mode = preparation.sample(selected_mode, dtype=np.dtype(dtype))
+                if compact:
+                    present = np.any(mode != 0, axis=SPATIAL_AXES)
+                    ids = ids[present]
+                    initial = xp.asarray(mode[..., present])
+                else:
+                    initial.fill(0.0)
+                    initial[..., center.start + ids] = xp.asarray(mode)
+            elif compact:
+                mode = preparation[selected_mode]
+                ids = np.flatnonzero(np.any(mode != 0, axis=SPATIAL_AXES))
+                initial = xp.asarray(mode[..., ids], dtype=dtype)
+            else:
+                initial.fill(0.0)
+                initial[..., center] = xp.asarray(preparation[selected_mode], dtype=dtype)
         elif thermal_k:
             sampled_k = rng.normal(scale=thermal_k, size=3)
             initial *= xp.asarray(np.exp(1j * _dot_grid(sampled_k, coordinates)),
                                   dtype=dtype)[..., None]
+        if compact:
+            set_columns(center.start + ids)
+            block_steps = ()
+        active_before = None
         record(physical(initial, 0.0), 0, trajectory)
         if fast:
             change_gauge(initial, inverse=True)
@@ -673,51 +876,78 @@ def evolve_grid(states, fields, psi0, t_grid, *,
             step_dt = (hi - lo) / count
             # Reuse propagators for equal step sizes despite float subtraction.
             propagator_dt = float(format(step_dt, '.14g'))
-            kick = half_kick(propagator_dt)
             for step in range(count):
                 check_cancel()
                 boundary = hi if step + 1 == count else lo + (step + 1) * step_dt
                 tv = lo + (step + 0.5) * step_dt
                 envs = tuple(1.0 if wf is None else float(np.asarray(wf(np.array([tv]))).flat[0])
-                             for wf, *_ in waves)
-                position_step = not fast or any(
-                    value and wave[3] is not None for value, wave in zip(envs, waves))
+                             for wf in waveforms)
+                driven = any(envs)
+                if compact:
+                    active = tuple(i for i, value in enumerate(envs) if value)
+                    if active != active_before:
+                        if active:
+                            psi_k = activate(psi_k, active)
+                        else:
+                            block_steps = ()
+                    active_before = active
+                    driven = bool(active and block_steps)
+                    position_step = not fast or spatial_blocks
+                else:
+                    position_step = not fast or any(
+                        value and profile is not None for value, profile in zip(envs, profiles))
+                kick = half_kick(propagator_dt)
                 psi_k *= kick
-                if not any(envs):
+                if not driven:
                     psi_k *= internal_phase(propagator_dt)
                 elif position_step:
                     psi_x = ifft(psi_k, axes=SPATIAL_AXES)
                     if not fast:
                         change_gauge(psi_x, inverse=True)
-                    psi_x = local_step(psi_x, envs, propagator_dt)
+                    psi_x = propagate_local(psi_x, envs, propagator_dt)
                     if not fast:
                         change_gauge(psi_x)
                     psi_k = fft(psi_x, axes=SPATIAL_AXES)
                 else:
-                    psi_k = psi_k @ uniform_step(envs, propagator_dt).T
+                    psi_k = propagate_local(psi_k, envs, propagator_dt)
                 psi_k *= kick
+                del kick
                 is_sample = sample is not None and step + 1 == count
                 if is_sample or channels:
                     psi_x = ifft(psi_k, axes=SPATIAL_AXES)
                     if fast:
                         change_gauge(psi_x)
+                    amp = physical(psi_x, boundary)
                     if channels:
-                        psi_x, scale = dissipate(psi_x, boundary, step_dt)
+                        scale, projected, target = dissipate(amp, boundary, step_dt)
                         n_jumps += int(scale is None)
-                    if psi_x is None:
-                        loss_count[np.searchsorted(t, boundary):] += 1
-                        psi_k = None
-                        break
-                    if is_sample:
-                        trajectory_final = record(physical(psi_x, boundary),
-                                                  sample, trajectory)
-                    if channels:
                         if scale is not None:
-                            psi_k.reshape((*shape, P, n))[:] *= scale
+                            apply_decay(psi_k, scale)
+                            if is_sample:
+                                # The same scale multiplies every Sambe contribution
+                                # to a given physical internal state.
+                                amp *= scale[physical_ids] if compact else scale
+                        elif target is None:
+                            loss_count[np.searchsorted(t, boundary):] += 1
+                            psi_k = None
+                            break
+                        elif compact:
+                            set_columns(np.array([center.start + target]))
+                            psi_x = projected[..., None]
+                            block_steps = ()
+                            active_before = None
                         else:
-                            if fast:
-                                change_gauge(psi_x, inverse=True)
-                            psi_k = fft(psi_x, axes=SPATIAL_AXES)
+                            psi_x.fill(0.0)
+                            psi_x[..., center.start + target] = projected
+                    if is_sample:
+                        if channels and scale is None:
+                            amp = physical(psi_x, boundary)
+                        trajectory_final = record(amp, sample, trajectory)
+                    if channels and scale is None:
+                        if fast:
+                            change_gauge(psi_x, inverse=True)
+                        psi_k = fft(psi_x, axes=SPATIAL_AXES)
+                    del amp
                 completed += 1
                 if progress_arr is not None and len(progress_arr) > 1:
                     progress_arr[0] = (trajectory + completed / n_steps) / n_traj
@@ -725,6 +955,8 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 break
         if progress_arr is not None and len(progress_arr) > 1:
             progress_arr[0] = (trajectory + 1) / n_traj
+        if fluorescence is not None:
+            fluorescence.finish_trajectory()
         if keep_final:
             if trajectory_final is None:
                 trajectory_final = np.zeros((n, *shape), dtype=np.dtype(dtype))
@@ -748,7 +980,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                                           for i in frames]) / n_traj
                          for out, key in keys.items()}
         external_view.update(frame_index=np.asarray(frames),
-                             kperp_edges=views[frames[0]]['kperp_edges'],
+                             kperp_edges=diagnostics.kperp_edges,
                              axes=dict(x=x, y=y, z=z, kx=g['kx'], ky=g['ky'],
                                        kz=np.fft.fftshift(g['kz'])),
                              note='位置切片为沿第三轴积分的密度投影')
@@ -769,6 +1001,25 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                            if n_traj > 1 else None,
                            recapture_energies_mhz=recapture_energies,
                            recapture_time_ns=float(t[-1]))
+        if projector is not None:
+            trap_result['recapture_projection'] = projector.report(
+                trap_result['recapture_probability'], recapture_bounds, recapture_order_scan)
+    if detector is not None:
+        detection = detected_sum / n_traj
+        variance = np.maximum(detected_sq / n_traj - detection ** 2, 0.0)
+        trap_result['detector'] = dict(
+            probability=detection,
+            stderr=np.sqrt(variance / (n_traj - 1)) if n_traj > 1 else None)
+    if fluorescence is not None:
+        trap_result['fluorescence'] = fluorescence.result()
+    if calibrated_readout is not None:
+        if calibrated_readout.source == 'recapture':
+            probability = trap_result['recapture_probability']
+            stderr = trap_result['recapture_stderr']
+        else:
+            probability = trap_result['detector']['probability']
+            stderr = trap_result['detector']['stderr']
+        trap_result['calibrated_readout'] = calibrated_readout.evaluate(probability, stderr)
     return dict(t=t, pops=pops, states=states, method='grid', backend='grid-3d-sambe',
                 loss=loss_count / n_traj, psi_phys=psi_final, psi_all=psi_all,
                 **trap_result,
@@ -779,8 +1030,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                                  k_ens_var_per_um2=momentum_means.var(axis=0),
                                  internal_norm=pops.sum(axis=1)),
                 error_report=dict(dim=dim, n_xyz=list(shape), n_blocks=P,
-                                  Ms=geo['Ms'], n_waves=len(waves), dt_ns=dt_report,
+                                  Ms=geo['Ms'], n_waves=len(waveforms), dt_ns=dt_report,
                                   n_steps=n_steps, n_traj=n_traj, n_jumps=n_jumps,
                                   profile_bins=None, mass_kg=g['mass_kg'],
                                   max_physical_norm_error=max_norm_error,
-                                  gpu=use_gpu, momentum_gauge=fast))
+                                  gpu=use_gpu, momentum_gauge=fast,
+                                  **(dict(bound_readout=readout_reports) if readout_reports else {}),
+                                  **(dict(subspace='exact', max_active_channels=max_channels,
+                                          max_block_dim=max(1, max_block),
+                                          layout_builds=layout_changes) if compact else {})))
