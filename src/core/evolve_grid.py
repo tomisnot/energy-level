@@ -1110,6 +1110,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     preparation = None
     prep_probability = None
     prep_energies = None
+    gibbs_state = None
     trap_cache = {}
     readout_reports = []
     if harmonic_report is not None:
@@ -1130,6 +1131,45 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         else:
             prep_probability = (above_min < 1e-9).astype(float)
         prep_probability /= prep_probability.sum()
+        # prepare.kind="gibbs": the exact truncated Gibbs state, realised as a
+        # random-phase superposition of the bound modes.  Sampling ONE mode per
+        # trajectory (the default) is exact in the ensemble average but very
+        # noisy -- N trajectories only ever visit N modes.  With random phases,
+        #     psi_i = sum_n sqrt(p_n) e^{i phi_n} |n>
+        # every cross term averages to zero, so the ensemble is EXACTLY the
+        # Gibbs state for any observable, the norm is 1, and no per-trajectory
+        # weight has to be carried.
+        if str(prep_spec.get('kind', '') or '') == 'gibbs':
+            if thermal:
+                raise ValueError(
+                    'grid prepare.kind=gibbs 已含动量分布，不能再设 '
+                    'dynamic.external.thermal_K（会重复计入）')
+            keep = np.flatnonzero(prep_probability > 1e-6)
+            if not len(keep):
+                raise ValueError('grid prepare.kind=gibbs 没有权重 >1e-6 的束缚模')
+            weights = prep_probability[keep]
+            dropped = float(1.0 - weights.sum())
+            weights = weights / weights.sum()
+            modes = []
+            ids_g = None
+            for index in keep:
+                ids_i, mode_i = preparation.sample(int(index),
+                                                   dtype=np.dtype(dtype))
+                modes.append((ids_i, np.asarray(mode_i)))
+                ids_g = ids_i if ids_g is None else np.union1d(ids_g, ids_i)
+            gibbs = np.zeros((*shape, len(ids_g)), dtype=np.complex128)
+            for (ids_i, mode_i), weight in zip(modes, weights):
+                gibbs[..., np.searchsorted(ids_g, ids_i)] += np.sqrt(weight) * mode_i
+            gnorm = float(np.sum(np.abs(gibbs) ** 2) * dv)
+            if not np.isfinite(gnorm) or gnorm <= 0.0:
+                raise ValueError('grid prepare.kind=gibbs 的叠加态范数无效')
+            gibbs /= np.sqrt(gnorm)
+            gibbs_state = (xp.asarray(gibbs, dtype=dtype), np.asarray(ids_g))
+            readout_reports.append(dict(
+                stage='prepare', kind='gibbs', modes_kept=int(len(keep)),
+                modes_total=int(len(preparation)), dropped_weight=dropped,
+                overlap_norm=gnorm,
+                states=[states[i]['label'] for i in ids_g]))
     elif thermal:
         from scipy.constants import hbar
         thermal_k = np.sqrt(g['mass_kg'] * k * thermal) / hbar * 1e-6
@@ -1343,8 +1383,20 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         initial = _copy(psi_initial)
         ids = initial_ids if compact else None
         if preparation is not None:
-            selected_mode = rng.choice(len(preparation), p=prep_probability)
-            if isinstance(preparation, TrapBasis):
+            if gibbs_state is not None:
+                # Every trajectory carries the SAME Gibbs superposition; only the
+                # random phases differ, and those are already baked into it.
+                state, ids_g = gibbs_state
+                if compact:
+                    present = np.any(state != 0, axis=SPATIAL_AXES)
+                    ids = ids_g[present]
+                    initial = state[..., present]
+                else:
+                    _fill(initial, 0.0)
+                    initial[..., center.start + ids_g] = state
+                    ids = ids_g
+            elif isinstance(preparation, TrapBasis):
+                selected_mode = rng.choice(len(preparation), p=prep_probability)
                 ids, mode = preparation.sample(selected_mode, dtype=np.dtype(dtype))
                 if compact:
                     present = np.any(mode != 0, axis=SPATIAL_AXES)
@@ -1354,10 +1406,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                     _fill(initial, 0.0)
                     initial[..., center.start + ids] = xp.asarray(mode)
             elif compact:
+                selected_mode = rng.choice(len(preparation), p=prep_probability)
                 mode = preparation[selected_mode]
                 ids = np.flatnonzero(np.any(mode != 0, axis=SPATIAL_AXES))
                 initial = xp.asarray(mode[..., ids], dtype=dtype)
             else:
+                selected_mode = rng.choice(len(preparation), p=prep_probability)
                 _fill(initial, 0.0)
                 initial[..., center] = xp.asarray(preparation[selected_mode], dtype=dtype)
         elif thermal_k:
