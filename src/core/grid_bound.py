@@ -181,6 +181,13 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
         raising = raising[np.ix_(selected, selected)]
     reference = geometry['diag'][reference_channel]
     diagonal = (geometry['diag'][selected] - reference)
+    # 每个物理内态自身的无场自由底（相对能窗锚点）。跨通道把锚点取在最高
+    # 目标时，低通道的这个值会是负的：probe 若主要住在那里，就不能再用
+    # “低于最高锚点”的阈值（会把盒内自由态算成束缚）。中心光子块的
+    # diagonal 就是物理能量；光子阶的副本不另立阈值。
+    n_phys = int(geometry['dim'] // geometry['P'])
+    state_thresholds = (np.asarray(geometry['diag'], float)[
+        geometry['p_center'] * n_phys + np.arange(n_phys)] - reference)
     # The spectral box uses zero Dirichlet boundaries. A free periodic box
     # contains a constant mode that any weak attractive field shifts below zero.
     k_axes = np.ix_(*(np.pi * np.arange(1, count) / (count * g['d' + axis])
@@ -487,6 +494,31 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
                                       backend=str(inverse_backend or 'numpy'))
         if reduced is not None:
             reduced_op, counters, info = reduced
+            # ---- 远通道截断的保守残差 ------------------------------------
+            # 被消去的远块用 D_f^-1 代替 (D_f + T_f + V_ff)^-1。近块有效算符
+            # 因此差一个自能修正，其 2-范数上界为
+            #   ||V_nf||² (||T_f|| + ||V_ff||) / (d_min (d_min - ||T_f|| - ||V_ff||)).
+            # 同时远通道整个不在 probe 列里（columns = selected[near]），它们
+            # 的 probe 权重也可能落在束缚谱里——两项都要进误差区间，否则
+            # 完整 Schur（与稠密对角化一致）可以被落在 [0, 1e-9] 的区间外面。
+            far_shift = 0.
+            dropped_columns = np.empty(0, dtype=int)
+            dropped_gauge = None
+            if len(far):
+                peak = float(np.abs(profile).max())
+                distance = np.abs(np.asarray(diagonal, float)[far] - float(sigma))
+                d_min = float(distance.min())
+                up = np.asarray(raising, complex)[np.ix_(near, far)]
+                down = np.asarray(raising, complex)[np.ix_(far, near)]
+                vnf2 = float(np.linalg.norm(up, 'fro') ** 2
+                             + np.linalg.norm(down, 'fro') ** 2) * peak ** 2
+                block = np.asarray(raising, complex)[np.ix_(far, far)]
+                vff = float(np.linalg.norm(peak * (block + block.conj().T), 'fro'))
+                t_max = float(kinetic.max())
+                slack = max(d_min - t_max - vff, 1e-12 * max(d_min, 1.0))
+                far_shift = vnf2 * (t_max + vff) / (d_min * slack)
+                dropped_columns = np.asarray(selected, dtype=int)[far]
+                dropped_gauge = gauge[..., far]
             if report is not None:
                 report.update(method='lanczos_projector', shift_mhz=float(sigma),
                               complement_amplitude_bound=float(complement_weight),
@@ -498,6 +530,8 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
                               inverse_backend=info['backend'],
                               inverse_solver=info['solver'],
                               inverse_basis=info['basis'],
+                              far_residual_mhz=float(far_shift),
+                              projected_far_channels=int(len(dropped_columns)),
                               primary_dimension=p_dim)
                 report['schur_far'] = info
             columns = selected[near]
@@ -505,12 +539,20 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
             if getattr(reduced_op, 'is_cupy', False):
                 return None, BoundSpectrum(columns, gauge[..., near],
                                            negated(reduced_op),
-                                           1. / sigma, complement_weight, p_dim)
+                                           1. / sigma, complement_weight, p_dim,
+                                           state_thresholds=state_thresholds,
+                                           extra_columns=dropped_columns,
+                                           extra_gauge=dropped_gauge,
+                                           threshold_shift=far_shift)
             return None, BoundSpectrum(columns, gauge[..., near],
                                        LinearOperator((near_total, near_total),
                                                       dtype=complex,
                                                       matvec=lambda v: -reduced_op(v)),
-                                       1. / sigma, complement_weight, p_dim)
+                                       1. / sigma, complement_weight, p_dim,
+                                       state_thresholds=state_thresholds,
+                                       extra_columns=dropped_columns,
+                                       extra_gauge=dropped_gauge,
+                                       threshold_shift=far_shift)
         if report is not None:
             report.update(inverse='schur_far->schur',
                           far_split=float(far_ratio), far_threshold_mhz=float(threshold),
@@ -527,7 +569,8 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
         if report is not None:
             report.update(method='lanczos_projector', shift_mhz=float(sigma),
                           complement_amplitude_bound=float(complement_weight))
-        return None, BoundSpectrum(selected, gauge, op, 1. / sigma, complement_weight, p_dim)
+        return None, BoundSpectrum(selected, gauge, op, 1. / sigma, complement_weight, p_dim,
+                                   state_thresholds=state_thresholds)
 
     def solve_modes():
         # Increase the Ritz sample until it crosses the continuum threshold.

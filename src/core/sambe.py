@@ -600,6 +600,253 @@ def _m_analytic(groups, tol, E_mhz=None):
     return Ms
 
 
+# ============================================================
+# 连续共振判据（2026-11-25）：M 不足必须报错，不许静默截掉整条路径
+# ============================================================
+# 背景（两例同源，均已复现）：
+#  ① 三能级等间隔梯子（Ω/ω=5e-6）：|0⟩→|1⟩→|2⟩ 用**同一载频**连续两步严格
+#     共振，解析上最高态布居 = 1；M=1 只留 |n|≤1，第 2 块被截 ⇒ 最高态布居
+#     = 0，而范数偏差 <1e-14（"看起来正常"）。旧 `_m_analytic` 只看**单条**
+#     近共振对的 Ω/ω（r=5e-6 ⇒ (r/4)²=1.6e-12 ≤ tol ⇒ M=1），且 r<1e-5 时
+#     连 M vs M+1 探针都跳过（见 `evolve_sambe` 的 `if r_g < 1e-5: continue`）
+#     ⇒ 静默给出定性错误。
+#  ② 里德堡红线 STIRAP（docs/EL红线段STIRAP异常-最小复现.md 的 22 态最小例）：
+#     60S 被 6P→60S（δ=0.045 MHz、Ω=30 MHz）共振送达**块 +1**，而 60S 与 60P
+#     近简并（Δ≈17.2 GHz ≪ ω=295.7 THz）且被同一载频强耦合（Ω≈5.5 THz）。
+#     块 +1 上的 60S 只在 n=0 侧有 60P 的伙伴，n=+2 侧伙伴被 M=1 截掉 ⇒ 单边
+#     二阶移 (Ω/2)²/|Δ−ω| ≈ 2.6e4 MHz 无对照项抵消，把两光子共振整体推走
+#     ⇒ 60S 布居 3e-6（M=2：0.9995）。`_group_res_peak` 只按 |ΔE−ω|<20 GHz
+#     采样，恰好把这对 ∝n² 的强耦合判成"离共振、M=1 够用"。
+# 判据（都是**可算的量**，与 tol / 探针无关）：
+#  A **连续共振链**：同载频存在 k≥2 步、每步 |δ|≤η·Ω 的跃迁，净光子块偏移 k。
+#     M 必须 ≥k，否则第 k 块被截、整条路径消失（误差 O(1)，不是 (Ω/ω)^k）。
+#  B **近简并装扮**：两态近简并（|ΔE| ≤ ω/2，同属块 0 带）又被同一载频强耦合
+#     时，它们 ±1 块上的"反向伙伴"必须成对出现才互相抵消；M=1 只留 |n|≤1，
+#     两态 ±1 分量各自需要的 ±2 伙伴被截 ⇒ 单边二阶移 S = (Ω/2)²/|δ| 没有对照
+#     项。判定显著：S ≥ θ·Ω_res（相对相干驱动是 O(1) 失谐），或两光子相位
+#     2·S·CONV·T ≥ 1 rad（STIRAP 对两光子失谐的敏感度是 1/T 级，远小于 Ω_res）
+#     ⇒ 两光子共振被整体推走 ⇒ M 至少要 2。
+#     前置条件：这对里至少一个态在"可达集"内（从初态出发、经各载频近共振步
+#     能走到的态）——否则它根本不参与动力学，不许报（否则普通基组会被误拦）。
+# 达到判据的 M 若已由探针/用户给出，就照常算（"算得对"）；否则**报错**
+# （"算不了"），绝不自动升 M——升阶会静默变慢/爆维（扇区数 Π(2M_g+1)）。
+_M_CHAIN_ETA = 2.0      # 单步"有效共振"判据：|δ| ≤ η·Ω（η=2 ⇒ 转移效率 ≥1/5）
+_M_DRESS_RATIO = 1.0    # 近简并装扮判据①：单边二阶移 ≥ θ·Ω_res ⇒ O(1) 失谐
+_M_DRESS_PHASE_RAD = 1.0  # 判据②：单边移累计的两光子相位 ≥1 rad ⇒ 共振被推走
+
+
+class PhotonBlockOrderError(ValueError):
+    """光子块阶数不足：检测到需要更大 M 的谱结构，而当前 M 会静默截断它。"""
+
+
+def _pair_omega(g, n):
+    """组内逐对耦合峰值矩阵 Ω_ij = max_w |A_w[i,j]|（MHz；兼容稀疏）。"""
+    Om = np.zeros((n, n))
+    for A in _group_mats(g):
+        M = A.toarray() if sp.issparse(A) else np.asarray(A)
+        Om = np.maximum(Om, np.abs(np.asarray(M, float)))
+    return Om
+
+
+def _resonant_edges(E, g, eta=_M_CHAIN_ETA):
+    """近共振单步 (i,j,s)：E_j−E_i−s·ω 的 |δ| ≤ η·Ω_ij（s=±1 为块偏移）。
+
+    返回 (edges, Ω)。edges 是 (i, j, s) 的列表——**有向**：光子块沿 s 走一格。
+    判据用 Ω 的峰值（不看包络时刻），偏保守（包络此刻为 0 的边也算）。
+    """
+    E = np.asarray(E, float).ravel()
+    n = E.size
+    w = float(g['omega_mhz'])
+    Om = _pair_omega(g, n)
+    same = np.eye(n, dtype=bool)
+    edges = []
+    for s in (1, -1):
+        d = np.abs(E[None, :] - E[:, None] - s * w)
+        ok = (Om > 0.0) & (~same) & (d <= eta * Om)
+        for i, j in zip(*np.nonzero(ok)):
+            edges.append((int(i), int(j), int(s)))
+    return edges, Om
+
+
+def _required_blocks(E, groups, psi0, labels=None, T=None):
+    """逐载频所需最小光子块 k_g（判据见本节开头）。返回 (ks, info)。
+
+    ks[gi] ≥ 2 ⇒ 该载频存在"单条近共振对判据"看不见的块结构；若最终
+    M_{gi} < ks[gi]，必须报错（否则静默截断，范数仍守恒、结果定性错误）。
+    info[gi] 带上证据（链路径 / 装扮对 / 单边二阶移），供错误消息引用。
+    T : 运行时长（ns）。给了才启用"累计两光子相位 ≥1 rad"这条判据
+        （相位 = 2·S·CONV·T，差模；STIRAP 对两光子失谐的敏感度是 1/T 级）。
+    计算量 O(N² + N·Π(2M+1))，N=物理态数；在 M 判定阶段一次完成。
+    """
+    E = np.asarray(E, float).ravel()
+    n = E.size
+    if labels is None:
+        labels = [f'#{i}' for i in range(n)]
+    KMAX = int(_M_MAX) + 1
+    psi = np.abs(np.asarray(psi0, complex).ravel())
+    if psi.size != n:
+        raise ValueError(f'psi0 长度 {psi.size} != 物理态数 {n}')
+    # 起点 = 初态占用态；再按"任意组的近共振步"做可达闭包——链可以从别
+    # 的载频送进来的态起步（如红线链从蓝线送达的 6P 起步）。
+    reach = {int(i) for i in np.nonzero(psi > 1e-6)[0]}
+    per_g = [_resonant_edges(E, g, _M_CHAIN_ETA) for g in groups]
+    changed = True
+    while changed:
+        changed = False
+        for edges, _om in per_g:
+            for (i, j, _s) in edges:
+                if i in reach and j not in reach:
+                    reach.add(j)
+                    changed = True
+    ks, info = [], []
+    for gi, g in enumerate(groups):
+        edges, Om = per_g[gi]
+        w = float(g['omega_mhz'])
+        outs = [[] for _ in range(n)]
+        for (i, j, s) in edges:
+            outs[i].append((j, s))
+        # 每个组独立 BFS：状态 × 有符号块偏移（起点块 0）
+        seen = np.zeros((n, 2 * KMAX + 1), bool)
+        store = [(i, 0, -1, 0) for i in reach]        # (态, n, 父态, 父n)
+        for i, nn, _pi, _pn in store:
+            seen[i, nn + KMAX] = True
+        parent = {}
+        head = 0
+        while head < len(store):
+            i, nn, _pi, _pn = store[head]
+            head += 1
+            for (j, s) in outs[i]:
+                n2 = nn + s
+                if abs(n2) > KMAX:
+                    continue
+                if not seen[j, n2 + KMAX]:
+                    seen[j, n2 + KMAX] = True
+                    parent[(j, n2)] = (i, nn)
+                    store.append((j, n2, i, nn))
+        kchain = 0
+        frontier = None
+        # 每个态可达的**有符号**块偏移（未到达的态记 0）；只用于取最长链路径
+        npos = np.zeros(n, int)
+        nneg = np.zeros(n, int)
+        for i in range(n):
+            nz = np.nonzero(seen[i])[0]
+            if nz.size == 0:
+                continue
+            npos[i] = int(nz.max() - KMAX)
+            nneg[i] = int(nz.min() - KMAX)
+            kk = max(int(npos[i]), int(-nneg[i]))
+            if kk > kchain:
+                kchain = kk
+        kchain = int(min(kchain, KMAX))
+        # 最长链的路径（供消息引用；优先"向上吸收"方向，回溯到起点）
+        if kchain > 0:
+            cand = [i for i in range(n) if npos[i] == kchain]
+            if not cand:
+                cand = [i for i in range(n) if -nneg[i] == kchain]
+            for i in cand[:1]:
+                nn = int(npos[i]) if npos[i] == kchain else int(nneg[i])
+                path = [i]
+                cur = (i, nn)
+                while cur in parent and len(path) <= KMAX + 1:
+                    cur = parent[cur]
+                    path.append(cur[0])
+                path.reverse()
+                frontier = path
+        # 判据 B：近简并强耦合对（同块带的伙伴）
+        # 对任意对 (j,p)：|E_p−E_j| ≤ ω/2（两态同属块 0 带，±1 块上是彼此的
+        # "反向伙伴"）。M=1 只留 |n|≤1：块 0 上的成对抵消还在，但两态的 ±1
+        # 分量各自需要的 ±2 伙伴被截 ⇒ 单边二阶移 (Ω/2)²/|δ| 无对照项。
+        # δ 取该对到载频的最小失谐（|Δ∓ω|）；本步若仍"有效共振"则归判据 A。
+        # 驱动尺度 Ω_res = 本组**参与近共振步**的最大耦合（不是 20 GHz 窗里的
+        # 峰值——那会把 ∝n² 的强耦合伙伴自己算成"驱动"，比值恒 <1 反而不报）。
+        ores = max((float(Om[i, j]) for (i, j, _s) in edges), default=0.0)
+        kdress, dress = 0, None
+        for j in range(n):
+            for p in range(j + 1, n):
+                om = float(Om[j, p])
+                if om <= 0.0:
+                    continue
+                if (j not in reach) and (p not in reach):
+                    continue            # 两态都没被任何载频送达 ⇒ 不参与动力学
+                delta = abs(float(E[p] - E[j]))
+                if delta > 0.5 * abs(w):
+                    continue            # 非同块带：±1 伙伴本就在窗内，成对抵消
+                d = min(abs(float(E[p] - E[j]) - w),
+                        abs(float(E[p] - E[j]) + w))
+                if d <= _M_CHAIN_ETA * om:
+                    continue            # 仍是共振步 ⇒ 判据 A 管
+                shift = (0.5 * om) ** 2 / max(d, 1e-12)     # MHz（单边二阶移）
+                phase = (2.0 * shift * CONV * float(T)
+                         if (T is not None and T > 0) else 0.0)
+                sig = ((ores > 0.0 and shift >= _M_DRESS_RATIO * ores)
+                       or phase >= _M_DRESS_PHASE_RAD)
+                if sig:
+                    kdress = 2
+                    if dress is None or shift > dress[2]:
+                        dress = (j, p, shift, int(delta), om, phase)
+        kg = max(1, int(kchain), int(kdress))
+        kg = int(min(kg, KMAX))
+        ks.append(kg)
+        info.append(dict(k=kg, k_chain=kchain, k_dress=kdress, omega=w,
+                         res=ores, chain=frontier, dress=dress,
+                         labels=labels))
+    return ks, info
+
+
+def _block_shortfall_message(ks, info, Ms, explicit):
+    """构造"光子块阶数不足"的错误文案（点明 k、证据、怎么显式设）。"""
+    parts = []
+    kmax = 1
+    for gi, inf in enumerate(info):
+        k = ks[gi]
+        if k <= Ms[gi]:
+            continue
+        kmax = max(kmax, k)
+        if inf['k_chain'] >= inf['k_dress'] and inf['chain']:
+            chain = '→'.join(inf['labels'][i] for i in inf['chain'])
+            parts.append(
+                f"载频 {inf['omega']:.6g} MHz：检测到 {inf['k_chain']} 阶连续共振"
+                f"（{chain}，每步 |δ|≤{_M_CHAIN_ETA:g}·Ω），"
+                f"M={Ms[gi]} 只保留 |n|≤{Ms[gi]} 的光子块 ⇒ 第 "
+                f"{inf['k_chain']} 块被截断，整条路径静默消失")
+        elif inf['dress'] is not None:
+            j, p, shift, delta, om, phase = inf['dress']
+            parts.append(
+                f"载频 {inf['omega']:.6g} MHz：态 {inf['labels'][j]} 与 "
+                f"{inf['labels'][p]} 近简并（Δ={delta:g} MHz ≪ ω）且被同一载频"
+                f"强耦合（Ω={om:.3g} MHz）⇒ M={Ms[gi]} 只有 |n|≤{Ms[gi]} 块，"
+                f"两态的 ±1 分量所需的 ±2 伙伴被截：单边二阶移 "
+                f"(Ω/2)²/|δ|≈{shift:.3g} MHz（≥{_M_DRESS_RATIO:g}·Ω_res"
+                f"={inf['res']:.3g} MHz，或累计两光子相位 "
+                f"2S·T≈{phase:.3g} rad ≥{_M_DRESS_PHASE_RAD:g}），"
+                f"两光子共振被整体推走")
+        else:
+            parts.append(
+                f"载频 {inf['omega']:.6g} MHz：检测到 {k} 阶块结构，"
+                f"M={Ms[gi]} 不足")
+    head = ('显式 per_freq_M 小于检测到的块阶数'
+            if explicit else '自动选阶 M 小于检测到的块阶数')
+    body = '；\n  '.join(parts)
+    cap = ''
+    if kmax > int(_M_MAX):
+        cap = (f"\n注意：所需 k={kmax} 超过光子块上限 _M_MAX={int(_M_MAX)}，"
+               f"本引擎无法表示该谱结构——请减小基组或拆分载频。")
+    if explicit:
+        ask = (f'请把 per_freq_M 改到 ≥{kmax}'
+               f'（逐载频 {[max(1, k) for k in ks]}；或运行级 '
+               f'solve.PER_FREQ_M={kmax}）')
+    else:
+        ask = (f'请**显式设 M≥k**：单原子 sambe 传 per_freq_M={kmax}'
+               f'（逐载频 {[max(1, k) for k in ks]}；或运行级 '
+               f'solve.PER_FREQ_M={kmax}）')
+    return (
+        f"光子块阶数不足（{head}）：\n  {body}。\n"
+        f"当前 M={Ms}，需要 M≥{[max(1, k) for k in ks]}（逐载频）。"
+        f"{cap}\n"
+        f"{ask}。不自动升 M：升阶会静默变慢/爆维"
+        f"（扇区数 Π(2M_g+1)），且截断误差不是范数误差——范数守恒也看不出错。")
+
+
 def setup_P(Ms):
     """逐载频 M 列表 → 扇区数 Π(2M_g+1)。"""
     p = 1
@@ -855,7 +1102,7 @@ def _run_sambe(E, groups, M, psi0, t, tol, progress_arr, log,
 # ============================================================
 def evolve_sambe(states, fields, psi0, t_grid, tol=1e-6, decays=None,
                  progress_arr=None, log=None, record_amp=False,
-                 E_shift=None, frozen_h_ns=None):
+                 E_shift=None, frozen_h_ns=None, per_freq_M=None):
     """第一性原理单原子含时演化（无模型近似）。
 
     fields : kind='exact' 场列表（build_fields_exact 输出或手工同构）
@@ -864,8 +1111,15 @@ def evolve_sambe(states, fields, psi0, t_grid, tol=1e-6, decays=None,
     frozen_h_ns : t36 方案 1——>0 时启用"纯冻结分段"（砍缺陷修正，固定
         段长 h；适合 THz 光子块 × 时变包络场景如 STIRAP，缺陷修正的
         Gauss 核在 THz 本征跨度下死局）。None = 原缺陷路径（默认不变）。
+    per_freq_M : 逐载频光子块阶数**显式给定**（int 全体 / [int,…] 逐组）。
+        None = 自动（`_m_analytic` 解析下界 + M vs M+1 探针）。显式给定后
+        不再探针；若小于 `_required_blocks` 的连续共振阶数 → 报错（不静默
+        截断）。这是"检测到 k 阶连续共振、请显式设 M≥k"的入口。
     返回 dict(t, pops, states, om_mhz, method='exact', backend, loss,
               error_report, [psi_amp | rho])——与 evolve.evolve 同构。
+
+    2026-11-25：M 判定后加**连续共振判据**（`_required_blocks`）——自动/
+    显式 M 小于所需块阶数时抛 `PhotonBlockOrderError`，不再静默给出 0。
     """
     from .coupling import stage_progress
     log = log or (lambda *a: None)
@@ -906,42 +1160,86 @@ def evolve_sambe(states, fields, psi0, t_grid, tol=1e-6, decays=None,
     groups = group_by_freq(fields)
     T = float(t[-1])
     tol = float(tol)
-
-    # ---- 光子块收敛：逐载频常数包络探针 ----
-    # 每载频独立递增（固定其他组）：光学 r~1e-7 → M=1 即收敛；
-    # 微波 r~3e-4 → M=1..2。避免统一 M 把光学拖到微波阶数（125 扇区）。
-    Ms = _m_analytic(groups, tol, E)
-    probe_groups = _peak_const_groups(groups, T)
     G = len(groups)
-    for gi in range(G):
-        stage_progress(progress_arr, 0, 0.2 + 0.6 * gi / max(G, 1))
-        # 近共振峰 Ω（去离共振 Rydberg 巨矩阵元污染）；r 极小（光学量级
-        # <1e-5）→ 解析界已证单光子阶收敛，探针验证纯属浪费——跳过。
-        vmax = _group_res_peak(groups[gi], E, M_EST_BW_MHZ)
-        r_g = vmax / max(abs(groups[gi]['omega_mhz']), 1e-9)
-        if r_g < 1e-5:
-            continue
-        # 微波类组：本组做 M vs M+1 验证（其余组固定）
-        while Ms[gi] < _M_MAX:
-            M_cur = list(Ms)
-            M_nxt = list(Ms)
-            M_nxt[gi] = M_cur[gi] + 1
-            stage_progress(progress_arr, 0,
-                           0.2 + 0.6 * (gi + 0.5) / max(G, 1))
-            cur = _probe_pops(E, probe_groups, M_cur, psi0v, T)
-            nxt = _probe_pops(E, probe_groups, M_nxt, psi0v, T)
-            d = float(np.max(np.abs(nxt - cur)))
-            if d <= tol:
-                break                            # 本组 M_g 已收敛
-            Ms[gi] = M_nxt[gi]
-            log(f'[exact] 光子块 M[{gi}]={M_cur[gi]}→{M_nxt[gi]}：'
-                f'探针截断差 {d:.2e}，递增')
-            if Ms[gi] >= _M_MAX:
-                log(f'[exact] 警告：载频 {groups[gi]["omega_mhz"]:.6g}MHz 光子块'
-                    f'达上限 M={_M_MAX}，截断误差可能 > tol')
-                break
-    log(f'[exact] 光子块（逐载频）M={Ms}'
-        f'（扇区数 Π(2M_g+1)={setup_P(Ms)}）')
+
+    # ---- 连续共振判据：所需最小块阶数（与 tol/探针无关的谱结构量）----
+    # k_g ≥2 ⇒ 单光子阶判据看不见的块结构；最终 M_g < k_g = 静默截断 ⇒ 报错。
+    ks, kinfo = _required_blocks(E, groups, psi0v,
+                                 [s.get('label', f'#{i}')
+                                  for i, s in enumerate(states)], T=T)
+    if any(k > int(_M_MAX) for k in ks):
+        # 所需阶数超过引擎上限：不是"探针慢/费内存"，是根本表示不了
+        stage_progress(progress_arr, 2, 1.0)
+        kmax = max(ks)
+        raise PhotonBlockOrderError(
+            f'光子块阶数不足：检测到 {kmax} 阶连续共振/近简并装扮，'
+            f'超过光子块上限 _M_MAX={int(_M_MAX)} ⇒ 本引擎无法表示该谱结构；'
+            f'请减小基组或拆分载频（不自动升 M：升阶会静默变慢/爆维）。\n'
+            f'逐载频所需 k={ks}：' + '；'.join(
+                f'载频 {inf["omega"]:.6g}MHz（k_chain={inf["k_chain"]}，'
+                f'k_dress={inf["k_dress"]}）' for inf in kinfo))
+
+    # ---- 光子块收敛：显式 per_freq_M 优先，否则逐载频常数包络探针 ----
+    if per_freq_M is not None:
+        if isinstance(per_freq_M, (list, tuple, np.ndarray)):
+            Ms = [int(m) for m in per_freq_M]
+            if len(Ms) != G:
+                raise ValueError(
+                    f'per_freq_M 长度 {len(Ms)} != 载频组数 {G}'
+                    f'（{G} 个载频：{[g["omega_mhz"] for g in groups]}）')
+        else:
+            Ms = [int(per_freq_M)] * G
+        if any(m < 1 for m in Ms):
+            raise ValueError(f'per_freq_M 须 ≥1，得到 {Ms}')
+        stage_progress(progress_arr, 0, 0.8)
+        log(f'[exact] 光子块（逐载频）M={Ms}'
+            f'（用户指定 per_freq_M；扇区数 Π(2M_g+1)={setup_P(Ms)}；'
+            f'连续共振判据 k_req={ks}）')
+        if any(k > m for k, m in zip(ks, Ms)):
+            stage_progress(progress_arr, 2, 1.0)
+            raise PhotonBlockOrderError(
+                _block_shortfall_message(ks, kinfo, Ms, True))
+    else:
+        # 每载频独立递增（固定其他组）：光学 r~1e-7 → M=1 即收敛；
+        # 微波 r~3e-4 → M=1..2。避免统一 M 把光学拖到微波阶数（125 扇区）。
+        Ms = _m_analytic(groups, tol, E)
+        probe_groups = _peak_const_groups(groups, T)
+        for gi in range(G):
+            stage_progress(progress_arr, 0, 0.2 + 0.6 * gi / max(G, 1))
+            # 近共振峰 Ω（去离共振 Rydberg 巨矩阵元污染）；r 极小（光学量级
+            # <1e-5）→ 解析界已证单光子阶收敛，探针验证纯属浪费——跳过。
+            vmax = _group_res_peak(groups[gi], E, M_EST_BW_MHZ)
+            r_g = vmax / max(abs(groups[gi]['omega_mhz']), 1e-9)
+            if r_g < 1e-5:
+                continue
+            # 微波类组：本组做 M vs M+1 验证（其余组固定）
+            while Ms[gi] < _M_MAX:
+                M_cur = list(Ms)
+                M_nxt = list(Ms)
+                M_nxt[gi] = M_cur[gi] + 1
+                stage_progress(progress_arr, 0,
+                               0.2 + 0.6 * (gi + 0.5) / max(G, 1))
+                cur = _probe_pops(E, probe_groups, M_cur, psi0v, T)
+                nxt = _probe_pops(E, probe_groups, M_nxt, psi0v, T)
+                d = float(np.max(np.abs(nxt - cur)))
+                if d <= tol:
+                    break                            # 本组 M_g 已收敛
+                Ms[gi] = M_nxt[gi]
+                log(f'[exact] 光子块 M[{gi}]={M_cur[gi]}→{M_nxt[gi]}：'
+                    f'探针截断差 {d:.2e}，递增')
+                if Ms[gi] >= _M_MAX:
+                    log(f'[exact] 警告：载频 {groups[gi]["omega_mhz"]:.6g}MHz 光子块'
+                        f'达上限 M={_M_MAX}，截断误差可能 > tol')
+                    break
+        log(f'[exact] 光子块（逐载频）M={Ms}'
+            f'（扇区数 Π(2M_g+1)={setup_P(Ms)}；连续共振判据 k_req={ks}）')
+        if any(k > m for k, m in zip(ks, Ms)):
+            # 探针没抓到（r<1e-5 时整个探针被跳过）或达上限仍未到 k——
+            # 绝不自动升 M：静默升阶 = 静默变慢/爆维，且结果错得看不出来。
+            stage_progress(progress_arr, 2, 1.0)
+            raise PhotonBlockOrderError(
+                _block_shortfall_message(ks, kinfo, Ms, False))
+
     if frozen_h_ns is not None and frozen_h_ns > 0:
         # t37：frozen 段 eigh 是小矩阵——全程单线程（OpenBLAS 24 线程在此
         # 尺度是净损失 16ms→6ms @234 维；逐段开关上下文开销更大，故包全程）

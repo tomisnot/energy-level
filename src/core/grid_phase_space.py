@@ -1,37 +1,52 @@
-"""Classical phase-space capture readout, potential derived from the Hamiltonian.
+"""Classical phase-space capture readout, one potential per target state.
 
-The reference model evaluates  E = 1/2 m v^2 + U(r) < 0  per atom.  The grid has
+The reference model evaluates ``E = 1/2 m v^2 + U(r) < 0`` per atom.  The grid has
 no per-atom (r, v), so the same inequality is evaluated as an expectation over
-the trajectory density:
+each trajectory's density:
 
-    P_traj = sum_r  |psi(r)|^2 dv * P_thermal(|v| < v_th(r))
-    v_th(r) = sqrt(-2 U(r) / m)
+    P_traj = sum_s sum_r |psi_s(r)|^2 dv * P(|v| < v_th_s(r))
+    v_th_s(r) = sqrt(-2 U_s(r) / m)
 
-``U(r)`` is **not** an input.  It is the eigenvalue of the local operator
+``U_s(r)`` is **per internal state**: the eigenvalue of the local operator
 
     H_local = diag + amplitude * profile(r) * raising
 
-adiabatically connected to the bare target level, minus that bare level.  Because
-the light shift is nonlinear in the field (Omega^2/Delta, not proportional to the
-intensity profile), the shift is tabulated once as a function of the profile and
-interpolated on the grid.  The tabulated focus value reproduces EL's static
-Floquet number in 实验参数.md to 5e-4 MHz, which is the acceptance test.
+adiabatically connected to that state's own bare level.  This matters because a
+given light field shifts different internal states differently — some are
+trapped, some are anti-trapped — so sharing one state's potential across all
+targets would silently count untrappable atoms as captured.  The light shift is
+also nonlinear in the field, so the shift is tabulated as a function of the
+profile and interpolated on the grid.
 """
 import numpy as np
 from scipy.special import erf
+
+HBAR = 1.054571817e-34
+KB = 1.380649e-23
+
+
+def _shift_table(diagonal, coupling, target, table):
+    """Light shift of the branch connected to ``target``, at each profile value."""
+    bare = np.diag(diagonal)
+    shifts = np.empty_like(table)
+    for i, value in enumerate(table):
+        energies, vectors = np.linalg.eigh(bare + coupling * float(value))
+        branch = int(np.argmax(np.abs(vectors[target, :]) ** 2))
+        shifts[i] = float(np.real(energies[branch]) - diagonal[target])
+    return shifts
 
 
 def derive_depth_mhz(diagonal, raising, target):
     """Depth at full field: one eigh of the local operator at profile = 1."""
     diagonal = np.asarray(diagonal, dtype=float)
     coupling = raising.toarray() if hasattr(raising, 'toarray') else np.asarray(raising)
-    energies, vectors = np.linalg.eigh(np.diag(diagonal) + coupling.astype(complex))
-    branch = int(np.argmax(np.abs(vectors[target, :]) ** 2))
-    return float(-(np.real(energies[branch]) - diagonal[target]))
+    shift = _shift_table(diagonal, coupling.astype(complex), int(target),
+                         np.array([1.0]))[0]
+    return float(-shift)
 
 
 class PhaseSpaceReadout:
-    def __init__(self, grid, diagonal, raising, target, profile, *,
+    def __init__(self, grid, diagonal, raising, targets, profile, *,
                  temperature_K, mass_kg, samples=96):
         diagonal = np.asarray(diagonal, dtype=float)
         coupling = raising.toarray() if hasattr(raising, 'toarray') else np.asarray(raising)
@@ -41,52 +56,62 @@ class PhaseSpaceReadout:
         temperature = float(temperature_K)
         if not np.isfinite(temperature) or temperature < 0.0:
             raise ValueError('grid recapture.phase_space 需要非负温度')
+        self.targets = [int(t) for t in np.atleast_1d(targets)]
+        if not self.targets:
+            raise ValueError('grid recapture.phase_space 至少需要一个目标态')
 
-        # Light shift as a function of the field profile, from one batched eigh.
         table = np.linspace(0.0, 1.0, max(int(samples), 8))
-        shifts = np.empty_like(table)
-        bare = np.diag(diagonal)
-        for i, value in enumerate(table):
-            local = bare + coupling * float(value)
-            energies, vectors = np.linalg.eigh(local)
-            branch = int(np.argmax(np.abs(vectors[target, :]) ** 2))
-            shifts[i] = float(np.real(energies[branch]) - diagonal[target])
-        self.shift_table = shifts
         self.profile_table = table
-        self.depth_mhz = float(-shifts[-1])          # value at the focus
-        if not np.isfinite(self.depth_mhz) or self.depth_mhz <= 0.0:
+        self.shift_tables = np.stack(
+            [_shift_table(diagonal, coupling, t, table) for t in self.targets])
+        # depth_mhz: value at the focus, per target state (negative shift -> positive depth)
+        self.depth_mhz = np.maximum(-self.shift_tables[:, -1], 0.0)
+        if not np.any(self.depth_mhz > 0.0):
             raise ValueError('grid recapture.phase_space 未能从哈密顿量导出正的阱深')
 
-        shift_mhz = np.interp(np.asarray(profile, dtype=float), table, shifts)
-        depth_j = -shift_mhz * 6.62607015e-34 * 1e6   # MHz -> J, U <= 0
-        sigma_v = np.sqrt(1.380649e-23 * temperature / float(mass_kg))
+        # The light shift depends on |E|^2, so take the magnitude: casting the
+        # complex profile to real would discard its phase and make the potential
+        # depend on an arbitrary carrier phase.
+        profile_mag = np.abs(np.asarray(profile, dtype=complex))
+        shift_state = np.stack([np.interp(profile_mag, table, s)
+                                for s in self.shift_tables])          # (n_state, nx, ny, nz)
+        # Per-state, per-point depth in MHz: same units as kinetic_coefficient*k^2.
+        # Trailing state axis so it broadcasts against per-state densities.
+        self.depth_per_point_mhz = np.moveaxis(np.maximum(-shift_state, 0.0), 0, -1)
+        sigma_v = np.sqrt(KB * temperature / float(mass_kg))
+        depth_j = self.depth_per_point_mhz * 6.62607015e-34 * 1e6      # MHz -> J
         threshold = np.sqrt(np.maximum(2.0 * depth_j / float(mass_kg), 0.0))
-        # Same units as ``kinetic_coefficient * k^2`` (MHz), not joules: comparing
-        # MHz against J silently made the mask false everywhere.
-        self.depth_per_point_mhz = np.maximum(-shift_mhz, 0.0)
-        self.acceptance = erf(threshold / (sigma_v * np.sqrt(2.0))) ** 3
+        # Isotropic speed distribution: accept when the 3D speed is below v_th,
+        # i.e. the probability that all three components are inside the sphere
+        # (erf(v_th/(sigma sqrt2)))^3), not a per-axis threshold.
+        self.acceptance = np.moveaxis(
+            erf(threshold / (sigma_v * np.sqrt(2.0))) ** 3, 0, -1)
         self.sigma_v = sigma_v
         self.temperature_K = temperature
 
-    def estimate(self, density, dv, velocity_k_per_um=None, kinetic_coefficient=None):
+    def estimate(self, densities, dv, velocity_k_per_um=None, kinetic_coefficient=None):
         """Capture fraction.
 
+        ``densities`` has a trailing internal-state axis aligned with ``targets``.
         With ``velocity_k_per_um`` the test is the reference model's sharp one:
-        this trajectory has that velocity, so a point r counts when
-        ``k^2 < -U(r)/kinetic_coefficient``.  Averaging the sharp test over
-        trajectories reproduces the thermal distribution; using the thermal
-        factor per trajectory instead would count the velocity spread twice.
-        Without a velocity the thermal factor is used (ensemble, not per
-        trajectory) — that assumes r and v are independent, which free flight
-        violates, so prefer the sharp form.
+        this trajectory has that velocity, so a point counts when
+        ``k^2 * kc <= depth_s(r)``.  Without it the thermal acceptance is used
+        (ensemble, not per trajectory) — that assumes r and v are independent,
+        which free flight violates, so prefer the sharp form.
         """
+        densities = np.asarray(densities)
+        if densities.shape[-1] != self.depth_per_point_mhz.shape[-1]:
+            raise ValueError('grid phase_space 的密度列数与目标态数不一致')
         if velocity_k_per_um is not None:
             if kinetic_coefficient is None:
                 raise ValueError('grid phase_space 锐判据需要 kinetic_coefficient')
             k2 = float(np.sum(np.square(np.asarray(velocity_k_per_um, dtype=float))))
-            mask = k2 * float(kinetic_coefficient) <= self.depth_per_point_mhz
-            return float(np.sum(np.asarray(density) * mask) * dv)
-        return float(np.sum(np.asarray(density) * self.acceptance) * dv)
+            energy = k2 * float(kinetic_coefficient)
+            # strict: a point with K = 0 and U = 0 is unbound, so require K < depth
+            mask = energy < self.depth_per_point_mhz
+            return float(np.sum(densities * mask) * dv)
+        mask = self.acceptance
+        return float(np.sum(densities * mask) * dv)
 
 
 def ensemble_capture(*, depth_mhz, waist_um, wavelength_nm, sigma0_um, sigma_v_um_per_ns,
@@ -101,8 +126,6 @@ def ensemble_capture(*, depth_mhz, waist_um, wavelength_nm, sigma0_um, sigma_v_u
 
     Returns (probability, standard_error).
     """
-    import numpy as np
-
     depth_j = float(depth_mhz) * 6.62607015e-34 * 1e6
     if not np.isfinite(depth_j) or depth_j <= 0.0:
         raise ValueError('ensemble_capture 需要正的阱深')

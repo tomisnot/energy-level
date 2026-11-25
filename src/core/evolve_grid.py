@@ -1004,9 +1004,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 dict(M=ext.get('M')), g, compact=False)
             field_ps, raising_ps, profile_ps = ops_ps[0]
             del field_ps
-            target = int(geo_ps['p_center'] * len(states) + wanted[0])
+            # One potential per target state: a light field shifts different
+            # internal states differently (some are anti-trapped), so sharing the
+            # first target's potential would count untrappable atoms as captured.
+            targets = [int(geo_ps['p_center'] * len(states) + w) for w in wanted]
             phase_space = PhaseSpaceReadout(
-                g, geo_ps['diag'], raising_ps, target, profile_ps,
+                g, geo_ps['diag'], raising_ps, targets, profile_ps,
                 temperature_K=ps_spec.get('temperature_K', thermal or 1e-9),
                 mass_kg=g['mass_kg'],
                 samples=int(ps_spec.get('samples', 96)))
@@ -1055,7 +1058,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     n_jumps = 0
     diagnostics = GridDiagnostics(g, xp, fft, bool(ext.get('external_view', True)))
 
-    def record(amp, sample, trajectory):
+    def record(amp, sample, trajectory, raw=None):
         nonlocal max_norm_error
         pops, moments, view = diagnostics.observe(amp, detector_selection)
         norm = float(pops.sum())
@@ -1084,21 +1087,29 @@ def evolve_grid(states, fields, psi0, t_grid, *,
             return None
         amp_host = host(amp)
         if phase_space is not None:
-            cols = phase_space_columns
+            cols_full = phase_space_columns
             if compact:
                 # physical_ids maps compact column j -> physical state index; the
                 # readout labels are physical indices too, so select by membership
                 # (searchsorted on label indices returns the wrong columns).
-                cols = np.where(np.isin(physical_ids, cols))[0]
-            density = np.sum(np.abs(amp_host[..., cols]) ** 2, axis=-1)
+                cols = np.where(np.isin(physical_ids, cols_full))[0]
+                keep = np.isin(cols_full, physical_ids)
+            else:
+                cols = cols_full
+                keep = np.ones(len(cols_full), dtype=bool)
+            # Targets outside the reachable compact layout have zero population;
+            # pad so the density axis stays aligned with the per-state potentials.
+            density = np.zeros((*shape, len(cols_full)))
+            density[..., keep] = np.abs(amp_host[..., cols]) ** 2
             # Velocity must be read off the WHOLE state (the atom may sit in an
-            # untrapped internal state); only the position density is restricted
-            # to the recapturable labels.  The stored state is in the momentum
-            # gauge, which took out exp(-i recoil_c r) per channel, so the lab
-            # momentum is (FFT momentum) + recoil_c channel by channel.
-            spectrum = np.abs(np.fft.fftn(amp_host, axes=(0, 1, 2))) ** 2
+            # untrapped internal state), and off the GAUGE-FRAME state: the
+            # compact columns are one photon block each, so each column carries
+            # its own gauge shift.  Reading the collapsed ``amp`` instead loses
+            # the block identity and adds the wrong shift.
+            raw_host = host(raw) if raw is not None else amp_host
+            spectrum = np.abs(np.fft.fftn(raw_host[..., cols], axes=(0, 1, 2))) ** 2
             total = spectrum.sum()
-            recoil_all = np.asarray(shift[ids] if compact else shift, dtype=float)
+            recoil_all = np.asarray(shift[ids] if compact else shift, dtype=float)[cols]
             k_mean = []
             k_gauge_list = []
             recoil_weighted = []
@@ -1199,7 +1210,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
             set_columns(center.start + ids)
             block_steps = ()
         active_before = None
-        record(physical(initial, 0.0), 0, trajectory)
+        record(physical(initial, 0.0), 0, trajectory, initial)
         if fast:
             change_gauge(initial, inverse=True)
         psi_k = fft(initial, axes=SPATIAL_AXES)
@@ -1292,7 +1303,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                     if is_sample:
                         if channels and scale is None:
                             amp = physical(psi_x, boundary)
-                        trajectory_final = record(amp, sample, trajectory)
+                        trajectory_final = record(amp, sample, trajectory, psi_x)
                     if channels and scale is None:
                         if fast:
                             change_gauge(psi_x, inverse=True)
@@ -1357,33 +1368,13 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 temperature_K=phase_space.temperature_K,
                 sigma_v_m_per_s=phase_space.sigma_v,
                 method='phase_space'))
-        # Ensemble estimate from the *measured* spread, not from a handful of
-        # trajectories: eight of them carry a ~0.05 statistical floor and cannot
-        # resolve the few-percent tail that decides the recapture fraction.
-        from .grid_phase_space import ensemble_capture
-
-        # phase_space_k now holds each trajectory's LAB mean momentum (read off
-        # its wavefunction, gauge shift restored), so this variance already
-        # contains both the thermal spread and the accumulated recoil.
-        spread = phase_space_k.var(axis=0)                              # 1/um^2
-        # v[um/ns] = (hbar/m) * k[1/m] * 1e-3 and k[1/m] = k[1/um] * 1e6, so the
-        # combined factor is 1e3 — using 1e-3 made the spread 1e9 too small.
-        sigma_v = np.sqrt(np.maximum(spread, 0.0)) * (HBAR / g['mass_kg']) * 1e3
-        profile_spec = next(f for f in fields if f.get('label') == label_ps)
-        waist_um = float((profile_spec.get('space') or {}).get('w0_um', 1.0))
-        wavelength_nm = 2.99792458e8 / (float(profile_spec['omega_L_mhz']) * 1e6) * 1e9
-        ensemble_p, ensemble_err = ensemble_capture(
-            depth_mhz=phase_space.depth_mhz, waist_um=waist_um,
-            wavelength_nm=wavelength_nm, sigma0_um=sigma,
-            sigma_v_um_per_ns=sigma_v, time_ns=float(t[-1]),
-            mass_kg=g['mass_kg'])
-        trap_result.update(
-            recapture_probability_ensemble=ensemble_p,
-            recapture_stderr_ensemble=ensemble_err,
-            recapture_sigma_v_um_per_ns=[float(v) for v in sigma_v],
-            recapture_ensemble=dict(method='gaussian_moments',
-                                    samples=20000,
-                                    note='σ_v 来自实测轨迹平均动量的散布（含脉冲反冲）'))
+        # No separate "ensemble" estimate: it re-derived the free-flight external
+        # evolution from the mean spread instead of reading the state, and it could
+        # not represent target occupations or a per-state potential.  The
+        # per-trajectory value above is a functional of psi, so that is the number.
+        trap_result.update(recapture_sigma_v_um_per_ns=[
+            float(v) for v in (np.sqrt(np.maximum(phase_space_k.var(axis=0), 0.0))
+                               * (HBAR / g['mass_kg']) * 1e3)])
     if recapture_samples is not None:
         trap_result.update(recapture_probability=float(recapture_samples.mean()),
                            recapture_stderr=float(recapture_samples.std(ddof=1) / np.sqrt(n_traj))
