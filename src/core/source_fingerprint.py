@@ -40,6 +40,11 @@ def _files():
                     part.endswith('.tmpdir') or part.startswith('.~')
                     for part in parts):
                 continue
+            # The parallel grid2 engine is developed under src/ while the current
+            # engine keeps running.  Adding files there says nothing about whether
+            # THIS engine's code changed, so they must not trip the stale guard.
+            if path.name.startswith(('grid2', 'evolve_grid2', 'evolve_grid3')):
+                continue
             yield path
 
 

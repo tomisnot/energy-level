@@ -306,7 +306,14 @@ def _recoil_direction(q, rng):
 
 
 def _time_segments(t, fields, dt, *, merge_free=False):
-    """Keep sample times and known envelope edges on step boundaries."""
+    """Keep sample times and known envelope edges on step boundaries.
+
+    ``merge_free`` collapses a field-free segment into ONE step, which is exact
+    for the pure kinetic kick.  It is NOT exact once an absorbing layer is
+    active (that term is position dependent), so the caller must disable the
+    merge whenever ``absorber_frac`` is on -- otherwise the escape rate depends
+    on the output sample count.
+    """
     cuts = set(t)
     for field in fields:
         cuts.update(edge for edge in field.get('edges_ns', ()) if t[0] < edge < t[-1])
@@ -725,7 +732,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         if not fast:
             change_gauge(psi_x, inverse=True)
         damp = absorb_step(dt)
-        lost = xp.sum(xp.abs(psi_x) ** 2 * (1.0 - damp ** 2)) * dv
+        lost = xp.sum(xp.abs(psi_x) ** 2 * (1.0 - xp.abs(damp) ** 2)) * dv
         absorbed_norm[0] = absorbed_norm[0] + lost
         psi_x *= damp
         if not fast:
@@ -736,7 +743,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     # once every ``absorber_every`` steps with the accumulated exponent instead of
     # on every step (the layer is a smooth dissipative term, so this is exact to
     # the same order as the rest of the splitting).
-    absorb_every = max(1, int(ext.get('absorber_every', 8) or 1))
+    absorb_every = max(1, int(ext.get('absorber_every', 1) or 1))
     absorb_count = [0]
     prof = {}
 
@@ -930,7 +937,11 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                                       spontaneous_rates=spontaneous_rates)
     fluorescence = (GridFluorescence(fluorescence_spec, states, t, channels, spontaneous_rates)
                     if fluorescence_spec is not None else None)
-    intervals = _time_segments(t, active_fields, dt_max, merge_free=not channels)
+    # Merging a field-free segment into one step is exact only for the pure
+    # kinetic kick; the absorbing layer is position dependent, so it must
+    # not be merged past.
+    intervals = _time_segments(t, active_fields, dt_max,
+                               merge_free=(not channels) and absorb is None)
     n_steps = sum(item[2] for item in intervals)
     if len(gamma) and gamma.max() * dt_max * 1e-3 > 0.1:
         warnings.append('[grid] 最大 Γ dt > 0.1；每步只允许一次跳跃，请检查 dt 收敛')
@@ -1283,6 +1294,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         return None
 
     for trajectory in range(n_traj):
+        absorb_count[0] = 0
         if use_gpu:
             # Release per-trajectory temporaries before the next one starts. The
             # pool otherwise keeps 4D wavefunctions and batched eigensystem
@@ -1360,9 +1372,9 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                             block_steps = ()
                     active_before = active
                     driven = bool(active and block_steps)
-                    position_step = not fast or spatial_blocks
+                    position_step = not fast or spatial_blocks or absorb is not None
                 else:
-                    position_step = not fast or any(
+                    position_step = not fast or absorb is not None or any(
                         value and profile is not None for value, profile in zip(envs, profiles))
                 kick = half_kick(propagator_dt)
                 t_phase = _time.perf_counter() if _DEBUG_TIMING else 0.0
@@ -1384,6 +1396,17 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                     if not fast:
                         change_gauge(psi_x, inverse=True)
                     psi_x = propagate_local(psi_x, envs, propagator_dt)
+                    if absorb is not None:
+                        # driven step: the layer must act here too, otherwise the
+                        # escape rate would depend on whether a field is on.
+                        absorb_count[0] += 1
+                        if absorb_count[0] % absorb_every == 0:
+                            damp = absorb_step(propagator_dt * absorb_every)
+                            lost = xp.sum(xp.abs(psi_x) ** 2 * (1.0 - xp.abs(damp) ** 2)) * dv
+                            absorbed_norm[0] = absorbed_norm[0] + lost
+                            psi_x *= damp
+                        if _DEBUG_TIMING:
+                            t_phase = mark('absorb', t_phase)
                     if not fast:
                         change_gauge(psi_x)
                     psi_k = fft(psi_x, axes=SPATIAL_AXES)
@@ -1511,15 +1534,15 @@ def evolve_grid(states, fields, psi0, t_grid, *,
             float(v) for v in phase_space_k.mean(axis=0)])
         # Norm removed by the absorbing layer: an open domain means this is
         # escaped population, and it must not be silently missing from the books.
-        # One explicit device->host transfer for the whole run: float() on a
-        # cupy array is rejected by cupy itself, hence .get() first.
-        _lost = absorbed_norm[0]
-        if hasattr(_lost, 'get'):
-            _lost = _lost.get()
-        trap_result.update(absorbed_fraction=float(_lost))
         trap_result.update(recapture_sigma_v_um_per_ns=[
             float(v) for v in (np.sqrt(np.maximum(phase_space_k.var(axis=0), 0.0))
                                * (HBAR / g['mass_kg']) * 1e3)])
+    # Escaped norm, reported regardless of the readout choice: an open domain
+    # means this is real loss and must not be silently missing from the books.
+    _lost = absorbed_norm[0]
+    if hasattr(_lost, 'get'):
+        _lost = _lost.get()
+    trap_result.update(absorbed_fraction=float(_lost))
     if recapture_samples is not None:
         trap_result.update(recapture_probability=float(recapture_samples.mean()),
                            recapture_stderr=float(recapture_samples.std(ddof=1) / np.sqrt(n_traj))
