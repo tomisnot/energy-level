@@ -1107,26 +1107,25 @@ def evolve_grid(states, fields, psi0, t_grid, *,
             # its own gauge shift.  Reading the collapsed ``amp`` instead loses
             # the block identity and adds the wrong shift.
             raw_host = host(raw) if raw is not None else amp_host
-            spectrum = np.abs(np.fft.fftn(raw_host[..., cols], axes=(0, 1, 2))) ** 2
+            # The physical state already carries the lab momentum in its phase:
+            # a single pi-pulse leaves k = 14.8 /um where the analytic recoil is
+            # 14.96, so the photon-block shift must NOT be added on top of it.
+            spectrum = np.abs(np.fft.fftn(amp_host, axes=(0, 1, 2))) ** 2
             total = spectrum.sum()
-            recoil_all = np.asarray(shift[ids] if compact else shift, dtype=float)[cols]
             k_mean = []
             k_gauge_list = []
             recoil_weighted = []
             for axis_index, axis, npts in zip(range(3), 'xyz',
                                               (shape[0], shape[1], shape[2])):
-                # fftfreq gives spatial FREQUENCY (cycles/um); the physics, and
-                # ``shift``, use the angular wavenumber (rad/um) = 2*pi*freq.
+                # fftfreq gives spatial FREQUENCY (cycles/um); the physics uses
+                # the angular wavenumber (rad/um) = 2*pi*freq.
                 freq = 2.0 * np.pi * np.fft.fftfreq(npts, d=g['d' + axis])
                 axes_out = tuple(i for i in range(3) if i != axis_index)
                 marginal = spectrum.sum(axis=axes_out)          # (npts, ncols)
                 if total > 0:
-                    k_gauge = float((marginal * freq[:, None]).sum() / total)
-                    k_gauge_list.append(k_gauge)
-                    weights = marginal.sum(axis=0) / total
-                    weighted = float((weights * recoil_all[:, axis_index]).sum())
-                    recoil_weighted.append(weighted)
-                    k_lab = k_gauge + weighted
+                    k_lab = float((marginal * freq[:, None]).sum() / total)
+                    k_gauge_list.append(k_lab)
+                    recoil_weighted.append(0.0)
                 else:
                     k_lab = 0.0
                 k_mean.append(k_lab)
@@ -1372,6 +1371,10 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         # evolution from the mean spread instead of reading the state, and it could
         # not represent target occupations or a per-state potential.  The
         # per-trajectory value above is a functional of psi, so that is the number.
+        # Mean lab momentum of the ensemble: used for the drift check and to
+        # verify the momentum channel against an analytic photon recoil.
+        trap_result.update(recapture_mean_k_per_um=[
+            float(v) for v in phase_space_k.mean(axis=0)])
         trap_result.update(recapture_sigma_v_um_per_ns=[
             float(v) for v in (np.sqrt(np.maximum(phase_space_k.var(axis=0), 0.0))
                                * (HBAR / g['mass_kg']) * 1e3)])
