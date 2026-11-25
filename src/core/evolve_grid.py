@@ -195,14 +195,15 @@ def field_profile(w, g, reference_k=None):
     return (waist / width) * np.exp(-rho2 / width ** 2 + 1j * phase)
 
 
-def _assemble_grid_fields(fields, energies, ext, g, *, compact=False):
+def _assemble_grid_fields(fields, energies, ext, g, *, compact=False, psi0=None):
     groups_by_frequency = {}
     for field in fields:
         groups_by_frequency.setdefault(float(field['omega_L_mhz']), []).append(field)
     groups = [dict(omega_mhz=freq, As=[f.get('A_plus', f['A']) for f in members])
               for freq, members in groups_by_frequency.items()]
     order = ext.get('M')
-    if order is None:
+    auto_order = order is None
+    if auto_order:
         order = _m_analytic(groups, 1e-6, energies)
     elif np.isscalar(order):
         order = [int(order)] * len(groups)
@@ -210,6 +211,26 @@ def _assemble_grid_fields(fields, energies, ext, g, *, compact=False):
         order = [int(m) for m in order]
     if any(m < 1 for m in order):
         raise ValueError('dynamic.external.M 须至少为 1')
+    # Same guard as the sambe engine: a carrier that is absorbed twice in
+    # resonance needs two photon blocks, and truncating that is silent (the norm
+    # still conserves).  Auto order must refuse; an explicit order below the
+    # requirement must also be refused instead of producing a wrong zero.
+    from .sambe import _required_blocks
+    _n = len(energies)
+    if psi0 is None or np.size(psi0) != _n:
+        # No usable initial state here: assume every state may be reached, which
+        # is conservative (it can only add requirements, never remove them).
+        psi0 = np.ones(_n, dtype=complex) / np.sqrt(_n)
+    ks, info = _required_blocks(energies, groups, psi0=psi0, T=ext.get('t_max_ns'))
+    if len(ks) == len(order):
+        for gi, (need, have) in enumerate(zip(ks, order)):
+            if int(have) < int(need):
+                raise ValueError(
+                    'grid 载频 %s MHz：检测到需要 %d 阶光子块（连续共振），而'
+                    'dynamic.external.M=%d 会静默截断它（范数守恒但结果定性错误）。'
+                    '请显式设 M>=%d（或 per_freq_M）。证据：%s'
+                    % (groups[gi]['omega_mhz'], int(need), int(have), int(need),
+                       info[gi] if gi < len(info) else ''))
     geo = photon_geometry(energies, groups, order)
     n = len(energies)
     block_shift = np.zeros((geo['P'], 3))
@@ -637,7 +658,8 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         active_carriers = dict.fromkeys(f['omega_L_mhz'] for f in active_fields)
         propagation_options = dict(ext, M=[orders[f] for f in active_carriers])
     geo, shift, ops = _assemble_grid_fields(
-        active_fields, energies - energies.min(), propagation_options, g, compact=compact)
+        active_fields, energies - energies.min(), propagation_options, g,
+        compact=compact, psi0=as_vector(states, psi0))
     P, dim, p_center = geo['P'], geo['dim'], geo['p_center']
     nphase = geo['nphase'] - geo['nphase'][p_center]
     center = slice(p_center * n, (p_center + 1) * n)
