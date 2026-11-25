@@ -633,39 +633,91 @@ def _m_analytic(groups, tol, E_mhz=None):
 _M_CHAIN_ETA = 2.0      # 单步"有效共振"判据：|δ| ≤ η·Ω（η=2 ⇒ 转移效率 ≥1/5）
 _M_DRESS_RATIO = 1.0    # 近简并装扮判据①：单边二阶移 ≥ θ·Ω_res ⇒ O(1) 失谐
 _M_DRESS_PHASE_RAD = 1.0  # 判据②：单边移累计的两光子相位 ≥1 rad ⇒ 共振被推走
+# 两体连续共振判据的规模上限（**两体扩展态数 N²**）：判据本身 O(nnz(K2_w) +
+# N²·(2M+1))，但 BFS 的 parent/store 是 Python 容器；超过这个规模先跳过并
+# **大声记日志**（不静默），M 仍由 `_pair_m_probe` 负责。
+_PAIR_BLOCK_CHECK_MAX = 4096
 
 
 class PhotonBlockOrderError(ValueError):
     """光子块阶数不足：检测到需要更大 M 的谱结构，而当前 M 会静默截断它。"""
 
 
-def _pair_omega(g, n):
-    """组内逐对耦合峰值矩阵 Ω_ij = max_w |A_w[i,j]|（MHz；兼容稀疏）。"""
-    Om = np.zeros((n, n))
-    for A in _group_mats(g):
-        M = A.toarray() if sp.issparse(A) else np.asarray(A)
-        Om = np.maximum(Om, np.abs(np.asarray(M, float)))
-    return Om
+def _cap_violation_message(ks, kinfo):
+    """所需阶数超过 `_M_MAX`：不是"慢/费内存"，是根本表示不了。"""
+    kmax = max(ks)
+    return (
+        f'光子块阶数不足：检测到 {kmax} 阶连续共振/近简并装扮，'
+        f'超过光子块上限 _M_MAX={int(_M_MAX)} ⇒ 本引擎无法表示该谱结构；'
+        f'请减小基组或拆分载频（不自动升 M：升阶会静默变慢/爆维）。\n'
+        f'逐载频所需 k={ks}：' + '；'.join(
+            f'载频 {inf["omega"]:.6g}MHz（k_chain={inf["k_chain"]}，'
+            f'k_dress={inf["k_dress"]}）' for inf in kinfo))
+
+
+def _coupling_entries(g, n):
+    """组内非零耦合（上三角）：(I, J, Ω)，Ω = max_w |A_w[i,j]|（MHz）。
+
+    dense/sparse 通用：
+      · 单体：A 是 N×N 稠密 → 向量化 `np.maximum`（对称化后取上三角）；
+      · 两体：K2_w 是 N²×N² **稀疏** → 只遍历非零，**绝不 densify**
+        （N=100 时 N²×N² 稠密矩阵要 800 MB）。这一条让同一判据能用在两体。
+    """
+    mats = _group_mats(g)
+    if not mats:
+        return (np.zeros(0, int), np.zeros(0, int), np.zeros(0.0))
+    if all(not sp.issparse(A) for A in mats):
+        acc = np.zeros((n, n))
+        for A in mats:
+            arr = np.abs(np.asarray(A, float))
+            acc = np.maximum(acc, np.maximum(arr, arr.T))   # 对称化（厄米）
+        I, J = np.nonzero(np.triu(acc, 1))
+        return (I.astype(int), J.astype(int), acc[I, J])
+    best = {}
+    for A in mats:
+        coo = (A if sp.issparse(A)
+               else sp.csr_matrix(np.asarray(A, float))).tocoo()
+        for i, j, v in zip(np.asarray(coo.row, int), np.asarray(coo.col, int),
+                           np.abs(np.asarray(coo.data, float))):
+            if i == j or v <= 0.0:
+                continue
+            key = (int(i), int(j)) if i < j else (int(j), int(i))
+            if v > best.get(key, 0.0):
+                best[key] = float(v)
+    if not best:
+        return (np.zeros(0, int), np.zeros(0, int), np.zeros(0.0))
+    keys = list(best)
+    return (np.array([k[0] for k in keys], int),
+            np.array([k[1] for k in keys], int),
+            np.array([best[k] for k in keys], float))
 
 
 def _resonant_edges(E, g, eta=_M_CHAIN_ETA):
-    """近共振单步 (i,j,s)：E_j−E_i−s·ω 的 |δ| ≤ η·Ω_ij（s=±1 为块偏移）。
+    """近共振单步 (i,j,s)：|E_j−E_i−s·ω| ≤ η·Ω_ij（s=±1 为块偏移）。
 
-    返回 (edges, Ω)。edges 是 (i, j, s) 的列表——**有向**：光子块沿 s 走一格。
-    判据用 Ω 的峰值（不看包络时刻），偏保守（包络此刻为 0 的边也算）。
+    返回 (edges, entries, ores)：edges=(i,j,s) 有向（光子块沿 s 走一格）；
+    entries=(I,J,Ω) 上三角（供判据 B 用）；ores=参与近共振步的最大 Ω。
+    判据用 Ω 的峰值（不看包络时刻），偏保守（此刻包络为 0 的边也算）。
     """
     E = np.asarray(E, float).ravel()
-    n = E.size
     w = float(g['omega_mhz'])
-    Om = _pair_omega(g, n)
-    same = np.eye(n, dtype=bool)
+    I, J, Om = _coupling_entries(g, E.size)
     edges = []
-    for s in (1, -1):
-        d = np.abs(E[None, :] - E[:, None] - s * w)
-        ok = (Om > 0.0) & (~same) & (d <= eta * Om)
-        for i, j in zip(*np.nonzero(ok)):
-            edges.append((int(i), int(j), int(s)))
-    return edges, Om
+    ores = 0.0
+    for i, j, om in zip(I, J, Om):
+        d = float(E[j] - E[i])
+        hit = False
+        if abs(d - w) <= eta * om:
+            edges.append((int(i), int(j), 1))
+            edges.append((int(j), int(i), -1))
+            hit = True
+        if abs(d + w) <= eta * om:
+            edges.append((int(i), int(j), -1))
+            edges.append((int(j), int(i), 1))
+            hit = True
+        if hit:
+            ores = max(ores, float(om))
+    return edges, (I, J, Om), ores
 
 
 def _required_blocks(E, groups, psi0, labels=None, T=None):
@@ -693,14 +745,14 @@ def _required_blocks(E, groups, psi0, labels=None, T=None):
     changed = True
     while changed:
         changed = False
-        for edges, _om in per_g:
+        for edges, _en, _or in per_g:
             for (i, j, _s) in edges:
                 if i in reach and j not in reach:
                     reach.add(j)
                     changed = True
     ks, info = [], []
     for gi, g in enumerate(groups):
-        edges, Om = per_g[gi]
+        edges, (Ie, Je, Oe), ores = per_g[gi]
         w = float(g['omega_mhz'])
         outs = [[] for _ in range(n)]
         for (i, j, s) in edges:
@@ -759,31 +811,27 @@ def _required_blocks(E, groups, psi0, labels=None, T=None):
         # δ 取该对到载频的最小失谐（|Δ∓ω|）；本步若仍"有效共振"则归判据 A。
         # 驱动尺度 Ω_res = 本组**参与近共振步**的最大耦合（不是 20 GHz 窗里的
         # 峰值——那会把 ∝n² 的强耦合伙伴自己算成"驱动"，比值恒 <1 反而不报）。
-        ores = max((float(Om[i, j]) for (i, j, _s) in edges), default=0.0)
         kdress, dress = 0, None
-        for j in range(n):
-            for p in range(j + 1, n):
-                om = float(Om[j, p])
-                if om <= 0.0:
-                    continue
-                if (j not in reach) and (p not in reach):
-                    continue            # 两态都没被任何载频送达 ⇒ 不参与动力学
-                delta = abs(float(E[p] - E[j]))
-                if delta > 0.5 * abs(w):
-                    continue            # 非同块带：±1 伙伴本就在窗内，成对抵消
-                d = min(abs(float(E[p] - E[j]) - w),
-                        abs(float(E[p] - E[j]) + w))
-                if d <= _M_CHAIN_ETA * om:
-                    continue            # 仍是共振步 ⇒ 判据 A 管
-                shift = (0.5 * om) ** 2 / max(d, 1e-12)     # MHz（单边二阶移）
-                phase = (2.0 * shift * CONV * float(T)
-                         if (T is not None and T > 0) else 0.0)
-                sig = ((ores > 0.0 and shift >= _M_DRESS_RATIO * ores)
-                       or phase >= _M_DRESS_PHASE_RAD)
-                if sig:
-                    kdress = 2
-                    if dress is None or shift > dress[2]:
-                        dress = (j, p, shift, int(delta), om, phase)
+        for j0, p0, om0 in zip(Ie, Je, Oe):
+            j, p, om = int(j0), int(p0), float(om0)
+            if (j not in reach) and (p not in reach):
+                continue            # 两态都没被任何载频送达 ⇒ 不参与动力学
+            delta = abs(float(E[p] - E[j]))
+            if delta > 0.5 * abs(w):
+                continue            # 非同块带：±1 伙伴本就在窗内，成对抵消
+            d = min(abs(float(E[p] - E[j]) - w),
+                    abs(float(E[p] - E[j]) + w))
+            if d <= _M_CHAIN_ETA * om:
+                continue            # 仍是共振步 ⇒ 判据 A 管
+            shift = (0.5 * om) ** 2 / max(d, 1e-12)     # MHz（单边二阶移）
+            phase = (2.0 * shift * CONV * float(T)
+                     if (T is not None and T > 0) else 0.0)
+            sig = ((ores > 0.0 and shift >= _M_DRESS_RATIO * ores)
+                   or phase >= _M_DRESS_PHASE_RAD)
+            if sig:
+                kdress = 2
+                if dress is None or shift > dress[2]:
+                    dress = (j, p, shift, int(delta), om, phase)
         kg = max(1, int(kchain), int(kdress))
         kg = int(min(kg, KMAX))
         ks.append(kg)
@@ -833,7 +881,7 @@ def _block_shortfall_message(ks, info, Ms, explicit):
                f"本引擎无法表示该谱结构——请减小基组或拆分载频。")
     if explicit:
         ask = (f'请把 per_freq_M 改到 ≥{kmax}'
-               f'（逐载频 {[max(1, k) for k in ks]}；或运行级 '
+               f'（逐载频 per_freq_M={[max(1, k) for k in ks]}；或运行级 '
                f'solve.PER_FREQ_M={kmax}）')
     else:
         ask = (f'请**显式设 M≥k**：单原子 sambe 传 per_freq_M={kmax}'
@@ -1170,14 +1218,7 @@ def evolve_sambe(states, fields, psi0, t_grid, tol=1e-6, decays=None,
     if any(k > int(_M_MAX) for k in ks):
         # 所需阶数超过引擎上限：不是"探针慢/费内存"，是根本表示不了
         stage_progress(progress_arr, 2, 1.0)
-        kmax = max(ks)
-        raise PhotonBlockOrderError(
-            f'光子块阶数不足：检测到 {kmax} 阶连续共振/近简并装扮，'
-            f'超过光子块上限 _M_MAX={int(_M_MAX)} ⇒ 本引擎无法表示该谱结构；'
-            f'请减小基组或拆分载频（不自动升 M：升阶会静默变慢/爆维）。\n'
-            f'逐载频所需 k={ks}：' + '；'.join(
-                f'载频 {inf["omega"]:.6g}MHz（k_chain={inf["k_chain"]}，'
-                f'k_dress={inf["k_dress"]}）' for inf in kinfo))
+        raise PhotonBlockOrderError(_cap_violation_message(ks, kinfo))
 
     # ---- 光子块收敛：显式 per_freq_M 优先，否则逐载频常数包络探针 ----
     if per_freq_M is not None:
@@ -1896,6 +1937,30 @@ def evolve_sambe_pair(states, fields_A, fields_B, psi0_A, psi0_B, t_grid,
             M = [int(per_freq_M)] * G
         log(f'[pair_exact] 逐载频光子块 M={M}'
             f'（用户指定 per_freq_M；dim = N²·Π(2M_g+1)）')
+
+    # ---- 连续共振判据（与单体同一份实现 `_required_blocks`）----
+    # 实测（tools/morder_rydberg_pair.py：doc 的红线段谱结构、单侧驱动、V_dd=0）：
+    #   per_freq_M=[1,1] → A 侧 60S=2e-6（**静默 0**）；[2,2] → 0.999485
+    #   ⇒ 两体同样会被 M=1 静默截断（同一对 60S↔60P 的 ±2 块缺失）。
+    # 自动路径 `_pair_m_probe` 的起点写死 M=2，所以 **k=2 的结构自动路径本来
+    # 就不触发**（这正是两体比单体"安全"的地方）；但显式 per_freq_M=1 会，且
+    # k≥3 的链探针未必追得上 ⇒ 同一守门：M<k 报错，绝不静默升 M。
+    M_list = ([int(M)] * len(groups) if isinstance(M, (int, np.integer))
+              else [int(m) for m in M])
+    if N2 <= _PAIR_BLOCK_CHECK_MAX:
+        pair_labels = [f'{states[i]["label"]}⊗{states[j]["label"]}'
+                       for i in range(N) for j in range(N)]
+        ks, kinfo = _required_blocks(E_pair, groups, psi0_2d, pair_labels, T=T)
+        if any(k > int(_M_MAX) for k in ks):
+            raise PhotonBlockOrderError(_cap_violation_message(ks, kinfo))
+        if any(k > m for k, m in zip(ks, M_list)):
+            raise PhotonBlockOrderError(
+                _block_shortfall_message(ks, kinfo, M_list,
+                                         per_freq_M is not None))
+    else:
+        log(f'[pair_exact] 连续共振判据跳过：两体基组 N²={N2} > '
+            f'{_PAIR_BLOCK_CHECK_MAX}（判据本身 O(nnz) 可行，但 BFS 容器规模'
+            f'不划算；M 由探针负责，请注意 per_freq_M 显式值不要偏小）')
 
     if device == 'cuda':
         # t57：GPU 全驻留路径（torch；const 段合并移植自 scripts/tmp/_t50_full）

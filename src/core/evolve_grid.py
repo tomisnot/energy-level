@@ -338,13 +338,31 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
         # of megahertz) would fall outside that window and silently project to
         # zero, and the projector cannot split them because its blocks must not
         # share columns. Refuse instead of returning a wrong zero.
-        windows = {int(np.rint(energies[idx] / 1000.)) for idx in indices}
-        if len(windows) > 1:
+        # Group by the quantum-number labels, not by an absolute energy bucket:
+        # rounding E/1000 shifts with the overall energy zero point, so adding a
+        # constant to every level would fake a cross-manifold error.  Fall back to
+        # the RELATIVE energy span (which is translation invariant) for inputs
+        # that carry no quantum numbers.
+        def _manifold_key(i):
+            s = states[i]
+            if all(s.get(k) is not None for k in ('n', 'l', 'j')):
+                return (int(s['n']), int(s['l']), float(s['j']), s.get('F'))
+            return None
+
+        keys = {_manifold_key(i) for i in indices}
+        if None not in keys and len(keys) > 1:
             raise ValueError(
                 'grid recapture.projector 的 state_labels 跨越了 %d 个超精细流形'
                 '（能量相差 GHz 量级，而阱深只有几十 MHz）。投影读出只接受同一流形'
                 '（同一束缚窗）的目标；请按流形分别给 state_labels，或改用显式束缚模'
-                % len(windows))
+                % len(keys))
+        if None in keys:
+            span = float(np.max(energies[indices]) - np.min(energies[indices]))
+            if span > 1000.0:
+                raise ValueError(
+                    'grid recapture.projector 的 state_labels 相对能量跨度 %.6g MHz'
+                    '（阱深只有几十 MHz），投影读出只接受同一束缚窗的目标'
+                    % span)
     for group in groups.values():
         targets = tuple(sorted(group))
         idx = min(targets, key=energies.__getitem__)

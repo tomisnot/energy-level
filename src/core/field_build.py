@@ -172,7 +172,19 @@ def sublevel_row(s):
 
 
 def _spatial_polarization(wave, coefficients, elliptical):
-    """Rotate the Jones basis into the lab frame of the declared beam."""
+    """Rotate the Jones basis into the lab frame of the declared beam.
+
+    ⚠ 方位相位（2026-11-25 审查第 8 条修正）：球基分量在**绕 z 主动旋转 φ**
+    下是 c_q → e^{−i q φ} c_q（c_{+1} 取 e^{−iφ}、c_{−1} 取 e^{+iφ}）。
+    原实现取的是相反号（e^{+iφ} / e^{−iφ}）⇒ 不同 q 通道的相对相位随方位角
+    反向变化；两束磁子能级共同耦合到一个激发态时，"光束+偏振+原子初态一起
+    绕 z 转"不再保持不变（实测 φ=45° 时激发概率掉到 1e-32）。
+    本式与 `dipole_q` 的 ARC dme 相位约定配对；φ=0/π 时新旧式相同（全局号）。
+
+    π 偏振的横向性：不再"只在显式给了 direction 时才检查"。缺省 direction
+    是 +z，因此 π 不填方向会得到**纵向**电场——现在统一报错（与显式填 +z
+    的行为一致），不再静默产生耦合。σ± 沿 +z 仍合法（缺省即可）。
+    """
     from .evolve_grid import spatial_geometry
 
     space = dict(wave.space or {})
@@ -186,15 +198,18 @@ def _spatial_polarization(wave, coefficients, elliptical):
         cp, c0, cm = core.elliptical_coeffs(
             alpha, float(elliptical.get('theta_deg', 0.0)),
             float(elliptical.get('eps_deg', 0.0)))
-        coefficients = ((1, cp * np.exp(1j * phi)), (0, c0),
-                        (-1, cm * np.exp(-1j * phi)))
-    elif 'direction' in space:
-        direction, _, _ = spatial_geometry(space)
+        coefficients = ((1, cp * np.exp(-1j * phi)), (0, c0),
+                        (-1, cm * np.exp(1j * phi)))
+    else:
+        direction, _, _ = spatial_geometry(space)     # 缺省 +z 也按同一判据
         longitudinal = (abs(direction[2]) if wave.pol == 'π'
                         else np.linalg.norm(direction[:2]))
         if longitudinal > 1e-8:
-            raise ValueError('%s 场的 %s 偏振不垂直于传播方向；请指定椭偏'
-                             % (wave.name, wave.pol))
+            raise ValueError(
+                '%s 场的 %s 偏振不垂直于传播方向（direction=%r）；'
+                'π 需要 direction 在 xy 平面（缺省 +z 时电场纵向），'
+                'σ± 需要 direction 沿 ±z，或改用「椭圆偏」并给椭偏角'
+                % (wave.name, wave.pol, [round(float(x), 6) for x in direction]))
     return space, coefficients
 
 

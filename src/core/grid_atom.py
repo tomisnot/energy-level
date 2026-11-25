@@ -54,40 +54,6 @@ def _occupation(freq_hz, temperature):
     return 1.0 / np.expm1(exponent) if exponent < 700.0 else 0.0
 
 
-def _state_key(state):
-    """Identity key used by the hyperfine-manifold completeness check."""
-    if state['kind'] == 'F':
-        return (int(state['n']), int(state['l']), round(float(state['j']), 6),
-                'F', round(float(state['F']), 6), round(float(state['mF']), 6))
-    return (int(state['n']), int(state['l']), round(float(state['j']), 6),
-            'mJ', round(float(state.get('mj', 0.0)), 6),
-            round(float(state.get('mI', 0.0)), 6))
-
-
-def _manifold_closed(index, state, nuclear_spin):
-    """Is every partner of this state inside its own hyperfine manifold present?
-
-    A truncated target manifold is not the same thing as a truncated basis:
-    ARC reports one total rate per fine-structure level, and the branching of
-    each m_F state over its targets is fixed by the dipole strengths.  If only
-    part of a target manifold survives in the basis, the surviving channels
-    must keep their own rates (the missing partners become a LOSS residual);
-    they must not be rescaled by ``total / resolved`` to soak up the missing
-    partners, which is what the old per-state rescaling did.
-    """
-    if state['kind'] == 'F':
-        F = float(state['F'])
-        return all((int(state['n']), int(state['l']), round(float(state['j']), 6),
-                    'F', round(F, 6), round(float(mF), 6)) in index
-                   for mF in np.arange(-F, F + 1.0, 1.0))
-    if state.get('mI') is None or nuclear_spin == 0:
-        return True
-    mj = float(state['mj'])
-    return all((int(state['n']), int(state['l']), round(float(state['j']), 6),
-                'mJ', round(mj, 6), round(float(mI), 6)) in index
-               for mI in np.arange(-nuclear_spin, nuclear_spin + 1.0, 1.0))
-
-
 def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
     """Resolve E1 branching in the basis and account for omitted bound levels."""
     if not np.isfinite(temperature) or temperature < 0.0:
@@ -102,6 +68,7 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
     result = []
     electronic = [(int(s['n']), int(s['l']), float(s['j'])) for s in states]
     totals = {}
+    spontaneous = {}
     for configuration in set(electronic):
         lifetime = cache.atom.getStateLifetime(
             *configuration, temperature=temperature if temperature > 0.1 else 0.0,
@@ -109,7 +76,13 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
         if not np.isfinite(lifetime) or lifetime <= 0.0:
             raise ValueError('ARC 寿命不可用：%r' % (configuration,))
         totals[configuration] = 1e-6 / lifetime
+        # T=0 lifetime = the purely spontaneous budget.  It is the only budget
+        # that may legitimately become LOSS when a *downward* target is absent;
+        # missing black-body *absorption* targets (e.g. 61P+ for 60S) must not
+        # be mis-booked as decay.
+        spontaneous[configuration] = 1e-6 / cache.atom.getStateLifetime(*configuration)
     accounted = np.zeros(len(states))
+    emission_bare = np.zeros(len(states))
     emitted = {}
     fine_energy = {key: float(cache.E_mhz(*key)) for key in totals}
     coefficient = (2 * np.pi * 1e6) ** 3 * (atom.E_CHARGE * atom.A0) ** 2
@@ -136,60 +109,39 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
             fine_nb = _occupation(fine_freq * 1e6, temperature)
             accounted[hi] += fine_rate * (1.0 + fine_nb)
             accounted[lo] += fine_rate * fine_nb
-    # ARC reports one total rate per fine-structure configuration, so the
-    # resolved channels must be summed over every state of that configuration
-    # before subtracting. Comparing the total against a single state invents a
-    # large "omitted" branch for every state and turns real E1 decay into loss.
-    grouped = {}
-    for i, configuration in enumerate(electronic):
-        grouped.setdefault(configuration, []).append(i)
-    index = {_state_key(state) for state in states}
-    closed = {}
-    for configuration, members in grouped.items():
-        closed[configuration] = all(
-            _manifold_closed(index, states[k], cache.I) for k in members)
-    # Completeness is a property of the *target* manifolds: a source state may
-    # itself be a single m_F member of its own manifold, but its decay targets
-    # must be intact for the calibrated rescaling to be legitimate.
-    complete = {}
-    for i, channel_indices in emitted.items():
-        complete[i] = all(closed[electronic[result[k]['to']]]
-                          for k in channel_indices)
-    # `accounted[i]` is the *outgoing* budget of state i: spontaneous emission
-    # to lower states (with the 1+n_B factor) plus black-body absorption to
-    # higher states (n_B).  Black-body absorption is already emitted as a real
-    # transition by the grid engine, so it must never be booked again as LOSS.
-    # ARC's lifetime is the authoritative total rate (it is exactly the sum of
-    # the per-pair transition rates over every lower configuration).  A state
-    # whose target manifolds are all present may therefore be rescaled to it;
-    # the rescale also absorbs the small fine-vs-hyperfine frequency difference.
-    # If part of a target manifold was cut in the basis, the surviving branches
-    # keep their own dipole rates and the unresolved residual becomes LOSS --
-    # rescaling them would hand the missing partners' rate to the survivors and
-    # silently change cascades/recoil.
-    # NOTE: a target *configuration* that is absent in its entirety (e.g. 6S/4D
-    # for 6P in the reduced green-line basis) is still folded into the present
-    # channels by the rescale.  That is the legacy behaviour the green line
-    # pins; see the acceptance report for the honest alternative.
+            emission_bare[hi] += fine_rate
+    # Branch accounting.  Every surviving channel keeps its own dipole rate:
+    # rescaling them by total/resolved is exactly what used to hand a missing
+    # branch's rate to the survivors (A), and it also re-folded an entirely
+    # absent target configuration (4D(3/2) for 6P) into 5S/6S/4D(5/2) (B).
+    #
+    #   accounted[i]      = outgoing budget at T (emission 1+n_B + absorption n_B)
+    #   emission_bare[i]  = raw spontaneous rate of the resolved emission channels
+    #   totals[i]         = 1/lifetime(T)   (emission + absorption, BBR included)
+    #   spontaneous[i]    = 1/lifetime(0)   (spontaneous only)
+    #
+    # The LOSS residual is the *smaller* of the total deficit and the purely
+    # spontaneous deficit.  That keeps a closed two-level atom loss-free even
+    # when its lower level carries a finite ARC budget (absorption is a real
+    # transition, not LOSS), while a missing downward branch (4D(3/2) etc.)
+    # still becomes LOSS.  Missing BBR absorption targets produce a total
+    # deficit but no spontaneous deficit, so they are not booked as loss.
     for i in range(len(states)):
         total = totals[electronic[i]]
+        spont = spontaneous[electronic[i]]
         resolved = accounted[i]
+        bare = emission_bare[i]
         channels = emitted.get(i, ())
         scale = 1.0
-        residual = total - resolved
-        if resolved <= 0.0:
-            pass
-        elif channels and complete.get(i, False):
+        if channels and resolved > total > 0.0:
+            # Over-resolved dipole strengths are shrunk to the calibrated
+            # total; never scale anything up.
             scale = total / resolved
-            residual = 0.0
-        elif channels and resolved > total:
-            # Over-resolved channels may be shrunk to the calibrated total, but
-            # a truncated manifold must never be scaled up.
-            scale = total / resolved
-            residual = 0.0
-        if channels and scale != 1.0:
             for k in channels:
                 result[k]['gamma_mhz'] *= scale
-        if residual > max(abs(total), 1e-12) * 1e-9:
-            result.append({'from': i, 'to': None, 'gamma_mhz': residual})
+            deficit = 0.0
+        else:
+            deficit = min(total - resolved, spont - bare)
+        if deficit > max(abs(total), abs(spont), 1e-12) * 1e-9:
+            result.append({'from': i, 'to': None, 'gamma_mhz': deficit})
     return result, bbr_n_max
