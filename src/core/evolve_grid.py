@@ -845,24 +845,27 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         if rng.random() * norm >= total:
             survival = norm - total
             scale = xp.exp(-0.5e-3 * dt * gamma_step) / np.sqrt(survival)
-            return scale, None, None
+            return scale, None, None, 0.0
         channel = rng.choice(len(channels), p=weights / total)
         source, target, _, q, recoil = channels[channel]
         if target is None:
             if fluorescence is not None:
                 fluorescence.lost(tv)
-            return None, None, None
+            return None, None, None, 0.0
         # Apply the jump to the reconstructed physical state, discarding every
         # other component. The central photon sector has unit reconstruction phase.
         source_slot = int(np.searchsorted(physical_ids, source)) if compact else source
         projected = _copy(amp[..., source_slot]) / np.sqrt(populations[source])
+        # Per-axis recoil variance this jump contributes (direction is isotropic).
+        recoil2 = 0.0
         if recoil:
             direction = _recoil_direction(q, rng)
             vector = recoil * direction
             projected *= xp.asarray(np.exp(1j * _dot_grid(vector, coordinates)), dtype=dtype)
             if fluorescence is not None:
                 fluorescence.emitted(channel, tv, direction)
-        return None, projected, target
+            recoil2 = float(np.sum(np.square(np.asarray(vector, dtype=float)))) / 3.0
+        return None, projected, target, recoil2
 
     def apply_decay(psi, scale):
         if compact:
@@ -1024,6 +1027,10 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     recapture_samples = np.zeros(n_traj) if recapture is not None else None
     phase_space_samples = np.zeros(n_traj) if phase_space is not None else None
     phase_space_k = np.zeros((n_traj, 3)) if phase_space is not None else None
+    # Per-axis momentum variance from the recoils actually applied to each
+    # trajectory.  This replaces the launch thermal spread, which by construction
+    # could never show heating.
+    recoil_var = np.zeros(n_traj) if phase_space is not None else None
     trajectory_k = np.zeros((n_traj, 3)) if phase_space is not None else None
     if projector is not None:
         recapture_bounds = np.zeros((n_traj, 2))
@@ -1238,8 +1245,10 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                         change_gauge(psi_x)
                     amp = physical(psi_x, boundary)
                     if channels:
-                        scale, projected, target = dissipate(amp, boundary, step_dt)
+                        scale, projected, target, recoil2 = dissipate(amp, boundary, step_dt)
                         n_jumps += int(scale is None)
+                        if recoil_var is not None:
+                            recoil_var[trajectory] += recoil2
                         if scale is not None:
                             apply_decay(psi_k, scale)
                             if is_sample:
@@ -1331,7 +1340,9 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         # resolve the few-percent tail that decides the recapture fraction.
         from .grid_phase_space import ensemble_capture
 
-        spread = phase_space_k.var(axis=0)                      # 1/um^2, per axis
+        # Launch spread plus the recoil variance actually accumulated by the
+        # jumps.  The latter is what makes heating visible at all.
+        spread = phase_space_k.var(axis=0) + float(recoil_var.mean())   # 1/um^2
         # v[um/ns] = (hbar/m) * k[1/m] * 1e-3 and k[1/m] = k[1/um] * 1e6, so the
         # combined factor is 1e3 — using 1e-3 made the spread 1e9 too small.
         sigma_v = np.sqrt(np.maximum(spread, 0.0)) * (HBAR / g['mass_kg']) * 1e3
