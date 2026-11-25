@@ -152,13 +152,20 @@ class SquareEnv:
 
 
 class FileEnv:
-    """**文件导入的光强包络**（保留载频）：env(τ) = interp(τ, t_ns, |amp|)。
+    """**文件导入的包络**（保留载频）：env(τ) = interp(τ, t_ns, |amp|)。
+
+    ⚠ 语义（2026-11-25 审查澄清，**无任何数值改动**）：`env` 是**振幅因子**
+    （0..1），不是光强。场 = E0·env，**光强 = intensity_mwcm2·env²**。
+    文件样品只用来定**形状**（取 |amp| 峰值归一 ⇒ 文件自带的绝对标定被丢弃，
+    光强只认 `Wave.intensity_mwcm2`；把文件峰值改成 25% 不会改变场幅）。
+    若文件本身是一条实测**光强**曲线 I(t)，直接当振幅用等于 "把 I 当 E"；
+    这种输入应先用 sqrt(I/I_peak) 折算成振幅再导入（本类不做、也不假装做）。
 
     与 `ArbitraryWave` 的分工（两者都从文件来，但语义完全不同）：
-      · `FileEnv`  —— 只提供 0..1 的**光强包络**；载频由所附 `Wave` 决定。
+      · `FileEnv`  —— 只提供 0..1 的**振幅形状**（峰值归一）；载频由所附 `Wave` 决定。
         因为载频明确，**sambe / mixed / hard 三引擎全支持**（sambe 正是靠
         "包络自适应分段"处理任意形状包络：不连续、任意分段、快速调制都行）。
-        文件里的振荡会被**忽略**（取 |amp| 峰值归一）——它表示的是光强形状。
+        文件里的振荡会被**忽略**（取 |amp| 峰值归一）——振荡/标定都不参与。
       · `ArbitraryWave` —— 文件是**完整时域驱动信号**，无载频概念，只有 hard 认。
 
     ⚠ 本类**故意不定义 `start_ns`**：hard/twofield 用 `hasattr(env,'start_ns')`
@@ -177,7 +184,7 @@ class FileEnv:
         if mx <= 0:
             raise ValueError('包络文件幅值全零')
         self.t_ns = t
-        self.amp = np.abs(a) / mx          # 光强包络：非负、峰值归一
+        self.amp = np.abs(a) / mx          # 振幅因子：非负、峰值归一；光强 = intensity·amp²
 
     def __call__(self, tau):
         return np.interp(np.asarray(tau, float), self.t_ns, self.amp,
@@ -398,7 +405,8 @@ def waveforms_to_env(waves, t_grid):
     """各波形的光强曲线数据（画光强，不画载波）。
 
     返回 [(label, t, env, freq_mhz, intensity_mwcm2), ...]——每波形一条。
-    env 为 0~1 包络，光强曲线 = intensity × env。采样直接用输出网格 t_grid。
+    env 为 0~1 的**振幅因子**；**光强曲线 = intensity × env²**（不是 env——
+    把 env 当光强会让"光强 25%"变成"振幅 25%"/光强 6.25%）。采样直接用输出网格 t_grid。
     """
     t = np.asarray(t_grid, float)
     out = []

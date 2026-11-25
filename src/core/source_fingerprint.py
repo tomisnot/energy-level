@@ -18,12 +18,27 @@ _SUFFIX = '.py'
 
 
 def _files():
+    """Every runtime source file.  Never raises.
+
+    Editors and tools create/remove transient directories under src/ (e.g.
+    `.sambe.py.1234.<uuid>.tmpdir`) while this walker is running, so a plain
+    ``rglob`` can die mid-iteration with FileNotFoundError.  A stale-source
+    guard must not crash the run it is guarding: skip anything unreadable and
+    treat the missing entries as "not there".
+    """
     for name in _PATHS:
         base = _PACKAGE / name if name == 'core' else _PACKAGE.parent / name
         if not base.is_dir():
             continue
-        for path in sorted(base.rglob('*.py')):
-            if '__pycache__' in path.parts:
+        try:
+            candidates = sorted(base.rglob('*.py'))
+        except OSError:
+            continue
+        for path in candidates:
+            parts = path.parts
+            if '__pycache__' in parts or any(
+                    part.endswith('.tmpdir') or part.startswith('.~')
+                    for part in parts):
                 continue
             yield path
 

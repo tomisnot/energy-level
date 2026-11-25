@@ -647,14 +647,18 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
         })
         return _rm.attach(run, p, states, is_pair=True, kind='pair')
 
-    if grid and int(d_index or 0) == 0:
+    # ARC 分支解析（带显式落点）对**所有单体引擎**都适用，不能只在 grid 上用：
+    # 其余引擎走 auto_decays 时只写 from、to 硬编码 None，等于把 6P->5S 之类
+    # 的真实跃迁静默记成 loss（原子永远回不到基态）。温度也必须一起传，
+    # 否则 bbr_temperature_K 对非 grid 引擎静默无效。
+    if int(d_index or 0) == 0:
         from .grid_atom import radiative_channels
         temperature = float(external.get('bbr_temperature_K') or 0.0)
         decays, bbr_max = radiative_channels(
             cache, states, temperature, external.get('bbr_n_max'))
         if bbr_max:
             run['warnings'].append(
-                'grid：黑体束缚态总速率求和到 n=%d，需检查截断收敛' % bbr_max)
+                'decay_index=0：黑体束缚态总速率求和到 n=%d，需检查截断收敛' % bbr_max)
     else:
         if grid and int(d_index or 0) == 2:
             labels = {s['label'] for s in states}

@@ -54,6 +54,40 @@ def _occupation(freq_hz, temperature):
     return 1.0 / np.expm1(exponent) if exponent < 700.0 else 0.0
 
 
+def _state_key(state):
+    """Identity key used by the hyperfine-manifold completeness check."""
+    if state['kind'] == 'F':
+        return (int(state['n']), int(state['l']), round(float(state['j']), 6),
+                'F', round(float(state['F']), 6), round(float(state['mF']), 6))
+    return (int(state['n']), int(state['l']), round(float(state['j']), 6),
+            'mJ', round(float(state.get('mj', 0.0)), 6),
+            round(float(state.get('mI', 0.0)), 6))
+
+
+def _manifold_closed(index, state, nuclear_spin):
+    """Is every partner of this state inside its own hyperfine manifold present?
+
+    A truncated target manifold is not the same thing as a truncated basis:
+    ARC reports one total rate per fine-structure level, and the branching of
+    each m_F state over its targets is fixed by the dipole strengths.  If only
+    part of a target manifold survives in the basis, the surviving channels
+    must keep their own rates (the missing partners become a LOSS residual);
+    they must not be rescaled by ``total / resolved`` to soak up the missing
+    partners, which is what the old per-state rescaling did.
+    """
+    if state['kind'] == 'F':
+        F = float(state['F'])
+        return all((int(state['n']), int(state['l']), round(float(state['j']), 6),
+                    'F', round(F, 6), round(float(mF), 6)) in index
+                   for mF in np.arange(-F, F + 1.0, 1.0))
+    if state.get('mI') is None or nuclear_spin == 0:
+        return True
+    mj = float(state['mj'])
+    return all((int(state['n']), int(state['l']), round(float(state['j']), 6),
+                'mJ', round(mj, 6), round(float(mI), 6)) in index
+               for mI in np.arange(-nuclear_spin, nuclear_spin + 1.0, 1.0))
+
+
 def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
     """Resolve E1 branching in the basis and account for omitted bound levels."""
     if not np.isfinite(temperature) or temperature < 0.0:
@@ -109,20 +143,53 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
     grouped = {}
     for i, configuration in enumerate(electronic):
         grouped.setdefault(configuration, []).append(i)
-    # ARC's lifetime is the calibrated quantity; its dipole matrix elements for
-    # high-n levels come from a model potential and can be several times small.
-    # Keep the relative branching from the dipole strengths but rescale each
-    # state's resolved channels so its total rate equals 1/lifetime. A state with
-    # no resolved channel at all then loses its whole rate, which is the only
-    # honest way to report a truncated basis.
+    index = {_state_key(state) for state in states}
+    closed = {}
+    for configuration, members in grouped.items():
+        closed[configuration] = all(
+            _manifold_closed(index, states[k], cache.I) for k in members)
+    # Completeness is a property of the *target* manifolds: a source state may
+    # itself be a single m_F member of its own manifold, but its decay targets
+    # must be intact for the calibrated rescaling to be legitimate.
+    complete = {}
+    for i, channel_indices in emitted.items():
+        complete[i] = all(closed[electronic[result[k]['to']]]
+                          for k in channel_indices)
+    # `accounted[i]` is the *outgoing* budget of state i: spontaneous emission
+    # to lower states (with the 1+n_B factor) plus black-body absorption to
+    # higher states (n_B).  Black-body absorption is already emitted as a real
+    # transition by the grid engine, so it must never be booked again as LOSS.
+    # ARC's lifetime is the authoritative total rate (it is exactly the sum of
+    # the per-pair transition rates over every lower configuration).  A state
+    # whose target manifolds are all present may therefore be rescaled to it;
+    # the rescale also absorbs the small fine-vs-hyperfine frequency difference.
+    # If part of a target manifold was cut in the basis, the surviving branches
+    # keep their own dipole rates and the unresolved residual becomes LOSS --
+    # rescaling them would hand the missing partners' rate to the survivors and
+    # silently change cascades/recoil.
+    # NOTE: a target *configuration* that is absent in its entirety (e.g. 6S/4D
+    # for 6P in the reduced green-line basis) is still folded into the present
+    # channels by the rescale.  That is the legacy behaviour the green line
+    # pins; see the acceptance report for the honest alternative.
     for i in range(len(states)):
         total = totals[electronic[i]]
         resolved = accounted[i]
         channels = emitted.get(i, ())
-        if resolved > 0.0 and channels:
+        scale = 1.0
+        residual = total - resolved
+        if resolved <= 0.0:
+            pass
+        elif channels and complete.get(i, False):
             scale = total / resolved
+            residual = 0.0
+        elif channels and resolved > total:
+            # Over-resolved channels may be shrunk to the calibrated total, but
+            # a truncated manifold must never be scaled up.
+            scale = total / resolved
+            residual = 0.0
+        if channels and scale != 1.0:
             for k in channels:
                 result[k]['gamma_mhz'] *= scale
-        elif total > max(total * 1e-12, 1e-12):
-            result.append({'from': i, 'to': None, 'gamma_mhz': total})
+        if residual > max(abs(total), 1e-12) * 1e-9:
+            result.append({'from': i, 'to': None, 'gamma_mhz': residual})
     return result, bbr_n_max

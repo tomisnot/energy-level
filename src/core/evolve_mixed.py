@@ -36,6 +36,7 @@ from .sambe import (_SambeSetup, _m_analytic, embed,
                     sector_sum_pops, sector_sum_amp)
 
 from .static_atom import MW_MAX_MHZ
+from .evolve_reference import evolve_reference
 from .coupling import PHASE_TOL, R_CRIT, _RHS_ENV_TAB_N
 from .param import Param   # 就地参数声明（值+元数据同处；protocol.engine_params() 扫出全表）
 
@@ -412,6 +413,15 @@ def evolve_mixed(states, fields, psi0, t_grid, tol=None,
     psi0v = as_vector(states, psi0)
     C = CONV
 
+    # 有显式落点（落点=某个内态）时，NonHermitian 的"只支持汇"契约不覆盖它，
+    # 转交给已被 grid / sambe / reference 三方验证的 Lindblad 参考积分器，
+    # 而不是静默地把整个速率记成 loss（那会让原子永远回不到基态）。
+    if decays and any(ch.get('to') is not None for ch in decays):
+        if log:
+            log('[mixed] 衰变含显式落点 → 转 evolve_reference（Lindblad）')
+        return evolve_reference(states, fields, psi0, t_grid, decays=decays,
+                                progress_arr=progress_arr, log=log,
+                                record_amp=record_amp)
     # t62 耗散（落点=丢失）：Gamma_ns（/ns）→ gamma（MHz）传给内核；
     # Gamma_ns 收尾的 loss 曲线复用，不重复计算（t77 清理）
     gamma = None
