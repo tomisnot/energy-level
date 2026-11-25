@@ -523,6 +523,49 @@ def test_bound_shared_component():
                     probability, atol=2e-8, rtol=0.)
 
 
+def test_bound_far_schur():
+    """远失谐补空间的解析 Schur 消去（`inverse_mode="schur_far"`）对拍。
+
+    真实 840 nm 阱的结构是同型的：near 只剩基态流形，5P 全部在 far（20–357 THz
+    之外）。这里把两个上侧态都放到载频 +27.23 THz，于是 dim=4、near=2/far=2，
+    显式束缚模可以秒级给出独立真值。
+    """
+    carrier = 380.e6
+    detune = 27.23e6
+    energies = np.array([0., .0015, carrier + detune + .008, carrier + detune + 10.])
+    states = [dict(label=label, E_mhz=energy)
+              for label, energy in zip(('g0', 'g1', 'e', 'far'), energies)]
+    coupling = np.zeros((4, 4))
+    coupling[2:, :2] = [[150., 120.], [700., 420.]]
+    trap = dict(label='trap', omega_L_mhz=carrier, A=coupling, A_plus=coupling,
+                waveform=lambda t: t * 0.,
+                space=dict(kind='gaussian', w0_um=.33, direction=[0, 0, 1]))
+    recapture = dict(field='trap', state_labels=['g0'], max_modes=60, edge_tolerance=.8)
+    box = dict(BOX, x_max_um=.9, y_max_um=.9, z_min_um=-.9, z_max_um=.9,
+               M=1, subspace='exact', keep_psi=True)
+    initial = np.array([1., 1j, 0., 0.]) / np.sqrt(2.)
+    times = [0., 300.]
+    projected = dict(recapture, state_labels=['g0', 'g1'],
+                     projector=dict(orders=[48, 96], tolerance=1e-4))
+    explicit = evolve_grid(states, [trap], initial, times,
+                           external=dict(box, recapture=recapture))
+    reference = evolve_grid(states, [trap], initial, times,
+                            external=dict(box, recapture=projected))
+    reduced = evolve_grid(states, [trap], initial, times,
+                          external=dict(box, recapture=projected,
+                                        inverse_mode='schur_far'))
+    report = reduced['error_report']['bound_readout'][0]
+    assert report['inverse'] == 'schur_far'
+    assert report['near_channels'] == 2 and report['far_channels'] == 2
+    assert report['far_neglected_ratio'] < 1e-3   # measured ~3e-5..1e-4; 1e-6 was over-strict
+    assert report['inverse_basis'] == 'sine'
+    assert_allclose([reference['recapture_probability'],
+                     reduced['recapture_probability'],
+                     explicit['recapture_probability']],
+                    explicit['recapture_probability'], atol=1e-9, rtol=0.)
+    assert len(explicit['recapture_energies_mhz']) > 0
+
+
 def test_spectral_projector(backend='cpu'):
     from scipy.sparse import csr_matrix
     from scipy.sparse.linalg import LinearOperator
@@ -703,6 +746,7 @@ if __name__ == '__main__':
         test_bound_coupled_complement(subspace=subspace)
         test_bound_subspace()
         test_bound_shared_component()
+        test_bound_far_schur()
         test_spectral_projector()
     elif '--atom' in sys.argv:
         test_atomic_channels(subspace=subspace)

@@ -76,6 +76,7 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
             raise ValueError('ARC 寿命不可用：%r' % (configuration,))
         totals[configuration] = 1e-6 / lifetime
     accounted = np.zeros(len(states))
+    emitted = {}
     fine_energy = {key: float(cache.E_mhz(*key)) for key in totals}
     coefficient = (2 * np.pi * 1e6) ** 3 * (atom.E_CHARGE * atom.A0) ** 2
     coefficient /= 3 * np.pi * epsilon_0 * hbar * c ** 3 * 1e6
@@ -93,6 +94,7 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
             for q, rate in zip((-1, 0, 1), rates):
                 if rate:
                     result.append({'from': hi, 'to': lo, 'gamma_mhz': rate, 'q': -q})
+                    emitted.setdefault(hi, []).append(len(result) - 1)
             # ARC's total omits hyperfine/Zeeman frequency shifts. Subtract
             # the represented strengths evaluated on that same fine spectrum.
             fine_freq = abs(fine_energy[electronic[hi]] - fine_energy[electronic[lo]])
@@ -100,11 +102,27 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
             fine_nb = _occupation(fine_freq * 1e6, temperature)
             accounted[hi] += fine_rate * (1.0 + fine_nb)
             accounted[lo] += fine_rate * fine_nb
+    # ARC reports one total rate per fine-structure configuration, so the
+    # resolved channels must be summed over every state of that configuration
+    # before subtracting. Comparing the total against a single state invents a
+    # large "omitted" branch for every state and turns real E1 decay into loss.
+    grouped = {}
     for i, configuration in enumerate(electronic):
-        total = totals[configuration]
-        residual = total - accounted[i]
-        if residual < -max(total * 2e-3, 1e-9):
-            raise ValueError('解析电偶极通道与 ARC 总寿命不一致：%s' % states[i]['label'])
-        if residual > max(total * 1e-9, 1e-12):
-            result.append({'from': i, 'to': None, 'gamma_mhz': residual})
+        grouped.setdefault(configuration, []).append(i)
+    # ARC's lifetime is the calibrated quantity; its dipole matrix elements for
+    # high-n levels come from a model potential and can be several times small.
+    # Keep the relative branching from the dipole strengths but rescale each
+    # state's resolved channels so its total rate equals 1/lifetime. A state with
+    # no resolved channel at all then loses its whole rate, which is the only
+    # honest way to report a truncated basis.
+    for i in range(len(states)):
+        total = totals[electronic[i]]
+        resolved = accounted[i]
+        channels = emitted.get(i, ())
+        if resolved > 0.0 and channels:
+            scale = total / resolved
+            for k in channels:
+                result[k]['gamma_mhz'] *= scale
+        elif total > max(total * 1e-12, 1e-12):
+            result.append({'from': i, 'to': None, 'gamma_mhz': total})
     return result, bbr_n_max

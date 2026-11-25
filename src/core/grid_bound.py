@@ -4,11 +4,19 @@ import numpy as np
 import scipy.sparse as sp
 from scipy import fft
 from scipy.sparse.csgraph import connected_components
-from scipy.sparse.linalg import LinearOperator, cg, eigsh, gmres
+from scipy.sparse.linalg import (ArpackNoConvergence, LinearOperator, bicgstab, cg,
+                                 eigsh, gmres)
 
 from .grid_bound_modes import PackedModes, orthogonalizer
 from .grid_subspace import ReachableBlocks
 from .evolve_util import CONV
+
+# Shifted-inverse policy. `schur` is the historical nested solve; `krylov`
+# solves (H - sigma) in one preconditioned BiCGSTAB level with the block-diagonal
+# inverse as M, which removes the inner GMRES entirely.
+INVERSE_RTOL = 1e-9
+INVERSE_MAXITER = 400
+INVERSE_MODE = 'schur'
 
 def _solve(operator, rhs, preconditioner, solver, tolerance):
     if not np.any(rhs):
@@ -21,7 +29,7 @@ def _solve(operator, rhs, preconditioner, solver, tolerance):
     return value
 
 
-def _bound_partition(diagonal, coupling, primary, kinetic):
+def _bound_partition(diagonal, coupling, primary, kinetic, info=None):
     """Choose the channels solved together and enclose the two sides of Q."""
     kmin, kmax = kinetic.min(), kinetic.max()
     magnitude = np.abs(coupling)
@@ -74,6 +82,10 @@ def _bound_partition(diagonal, coupling, primary, kinetic):
         high = (norm_high + mixing * norm_low) / above
         low = (norm_low + mixing * norm_high) / (sigma - below)
         amplitude = min(1., np.hypot(high, low))
+        if info is not None:
+            info.update(primary_channels=len(p), lower_channels=len(lower),
+                        upper_channels=len(upper), below_mhz=float(below),
+                        above_mhz=float(above), depth_mhz=float(depth))
         return np.r_[p, lower, upper], len(p), sigma, amplitude, below, above, depth
 
 
@@ -95,7 +107,8 @@ def _scalar_shift(diagonal, coupling, kinetic):
 def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
                 max_modes=64, edge_tolerance=0.01, check_cancel=lambda: None,
                 fft_workers=None, compact=False, graph=None, reduction=None, report=None,
-                projector=False):
+                projector=False, inverse_mode=None, inverse_rtol=None, anchor=None,
+                backend=None, far_split=None, inverse_basis=None, inverse_backend=None):
     """Return the bound spectrum for targets in one connected component.
 
     Kinetic energy and all connected photon/internal components remain in H.
@@ -104,6 +117,16 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
     """
     if len(ops) != 1 or not np.isfinite(amplitude) or amplitude <= 0.0:
         raise ValueError('grid 束缚态需要一束固定非零振幅的高斯阱光')
+    inverse_mode = str(inverse_mode or INVERSE_MODE)
+    inverse_rtol = float(INVERSE_RTOL if inverse_rtol is None else inverse_rtol)
+    if far_split is None:
+        from .grid_bound_reduced import FAR_SPLIT
+
+        far_ratio = FAR_SPLIT
+    else:
+        far_ratio = float(far_split)
+    if not np.isfinite(far_ratio) or far_ratio <= 0.:
+        raise ValueError('grid 远通道判据 far_split 须为有限正数（耦合尺度的倍数）')
     _, raising, profile = ops[0]
     if profile is None:
         raise ValueError('grid 束缚态需要空间局域的高斯阱光')
@@ -113,7 +136,15 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
     size = int(np.prod(shape))
     profile = amplitude * np.broadcast_to(profile, full_shape)[interior]
     channels = np.atleast_1d(channel)
-    reference_channel = channels[np.argmin(geometry['diag'][channels])]
+    # The bound window is anchored at the reference channel, so a target sitting
+    # above it lands outside the window and projects to zero. Anchoring at the
+    # lowest target can push the Zeeman partners of the same manifold (tens of
+    # megahertz up) above zero; ``anchor="highest"`` selects the topmost target
+    # instead. The default keeps the established behaviour.
+    if str(anchor or '').lower() == 'highest':
+        reference_channel = channels[np.argmax(geometry['diag'][channels])]
+    else:
+        reference_channel = channels[np.argmin(geometry['diag'][channels])]
     compact = compact or reduction is not None or projector
     if compact or graph is not None:
         graph = graph if graph is not None else ReachableBlocks(
@@ -133,7 +164,9 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
                       accepted_dimension=len(selected), expansions=0, method='exact',
                       connected_unknowns=size * len(selected), accepted_unknowns=size * len(selected),
                       primary_channels=channels.tolist(), primary_dimension=len(channels),
-                      threshold_channel=int(reference_channel), edge_weights=[])
+                      threshold_channel=int(reference_channel), edge_weights=[],
+                      reference_mhz=float(geometry['diag'][reference_channel]),
+                      primary_energies_mhz=[float(geometry['diag'][c] - geometry['diag'][reference_channel]) for c in channels])
     if len(selected) == 1:
         if projector:
             if report is not None:
@@ -187,8 +220,11 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
         if report is not None:
             report['expansions'] = 1
 
+    partition = {}
     order, p_dim, sigma, complement_weight, below, above, depth = _bound_partition(
-        diagonal, coupling, np.arange(len(channels)), kinetic)
+        diagonal, coupling, np.arange(len(channels)), kinetic, partition)
+    if report is not None:
+        report['partition'] = partition
     scalar_shift = _scalar_shift(diagonal, coupling, kinetic) if p_dim == 1 and not projector else None
     if scalar_shift is not None:
         sigma = scalar_shift
@@ -231,19 +267,37 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
     spatial_axes = (0, 1, 2)
     use_sine = not has_q_coupling
 
+    # 束缚谱读出的重活（三次 3D 正弦变换）可以落到 torch 上：scipy 的
+    # Krylov/ARPACK 外壳保持不变，只把 spectral_apply 的实现按后端切换。
+    # 缺省（backend 未设置）时与历史逐位一致。
+    spectral = None
+    if str(backend or '').strip().lower() == 'torch':
+        from .grid_torch import SineOps
+        spectral = SineOps(shape, device='cpu', dtype=complex)
+        if report is not None:
+            report['spectral_backend'] = 'torch:%s' % spectral.dtype
+
     def to_sine(value):
+        if spectral is not None:
+            return spectral.dstn(value)
         return fft.dstn(value, type=1, norm='ortho', axes=spatial_axes,
                         workers=fft_workers)
 
     def from_sine(value):
+        if spectral is not None:
+            return spectral.idstn(value)
         return fft.idstn(value, type=1, norm='ortho', axes=spatial_axes,
                          workers=fft_workers)
 
-    def spectral_apply(spatial, multiplier, phase=None):
-        lab = spatial if phase is None else phase * spatial
-        transformed = to_sine(lab)
-        value = from_sine(multiplier * transformed)
-        return value if phase is None else phase.conj() * value
+    if spectral is not None:
+        def spectral_apply(spatial, multiplier, phase=None):
+            return spectral.apply(spatial, multiplier, phase)
+    else:
+        def spectral_apply(spatial, multiplier, phase=None):
+            lab = spatial if phase is None else phase * spatial
+            transformed = to_sine(lab)
+            value = from_sine(multiplier * transformed)
+            return value if phase is None else phase.conj() * value
 
     def q_matvec(flat):
         value = flat.reshape((*shape, q_dim))
@@ -348,24 +402,139 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
         return out.ravel() + sigma * flat
 
     total = size * dim
+    operator = LinearOperator((total, total), matvec=matvec, dtype=complex)
+    inv = LinearOperator((total, total), matvec=inverse, dtype=complex)
+
+    # ---- alternative shifted inverse: one Krylov level, not two ------------
+    # The Schur `inverse` above is a nested iteration: a CG solve whose every
+    # matvec runs a GMRES for the complement, so one application costs roughly
+    # 30 x 6.3 two-transform pairs.  ARPACK only needs an honest inverse, not a
+    # specific block formula, so the same system can be solved in a single
+    # preconditioned Krylov level with the block-diagonal inverse as M.  That
+    # keeps ARPACK's sigma transformation valid (the operator really is (H-sigma)^-1)
+    # while removing the inner level.  Selected with
+    # ``dynamic.external.inverse_mode = "krylov"``; the default stays "schur".
+    def block_inverse(flat):
+        value = flat.reshape((*shape, dim))
+        q = value[..., p_dim:]
+        q0 = q_pre(q.ravel()).reshape(q.shape) if q_dim else q
+        primary = value[..., :p_dim] - q_to_a(q0)
+        if use_sine:
+            a = a_from_sine(a_inv_free * a_to_sine(primary))
+        else:
+            a = spectral_apply(primary, a_inv_free, primary_gauge)
+        out = np.empty_like(value)
+        out[..., :p_dim] = a
+        out[..., p_dim:] = q0
+        return out.ravel()
+
+    inv_block = LinearOperator((total, total), matvec=block_inverse, dtype=complex)
+
+    def shifted_matvec(flat):
+        return matvec(flat) - sigma * flat
+
+    shifted = LinearOperator((total, total), matvec=shifted_matvec, dtype=complex)
+    krylov = {'applications': 0, 'iterations': 0}
+
+    def inverse_krylov(flat):
+        check_cancel()
+        counter = {'n': 0}
+
+        def watch(_):
+            counter['n'] += 1
+
+        solution, status = bicgstab(shifted, flat, M=inv_block, rtol=inverse_rtol,
+                                    atol=0.0, maxiter=INVERSE_MAXITER, callback=watch)
+        krylov['applications'] += 1
+        krylov['iterations'] += counter['n']
+        if report is not None:
+            report['krylov_applications'] = krylov['applications']
+            report['krylov_iterations'] = krylov['iterations']
+            report['krylov_per_application'] = round(
+                krylov['iterations'] / krylov['applications'], 2)
+        if status != 0:
+            raise RuntimeError('grid 束缚态 Krylov 逆未收敛（bicgstab 状态 %s，'
+                               '已迭代 %d）' % (status, counter['n']))
+        return solution
+
+    inv_krylov = LinearOperator((total, total), matvec=inverse_krylov, dtype=complex)
+    inverse_used = inv_krylov if inverse_mode == 'krylov' else inv
+    if report is not None:
+        report['inverse'] = 'krylov' if inverse_mode == 'krylov' else 'schur'
+        # 嵌套可变字典：Lanczos 在 bound_modes 返回之后才真正调用逆算符，
+        # 标量快照抓不到最终计数，这里留活引用。
+        report['krylov_counter'] = krylov
+
+    # ---- 结构性约化：消去远失谐通道 --------------------------------
+    # 真实光镊里绝大多数通道离能窗 20–357 THz，而耦合只有 GHz 量级。远块的
+    # ``D_f`` 与位置无关，丢掉 ``T_f``/``V_ff``（相对 1e-4）后 Schur 补可以
+    # **逐格点解析**地作用，于是 Krylov 系统只剩 near 通道，且没有嵌套 GMRES。
+    # 开启方式：``dynamic.external.inverse_mode = "schur_far"``；缺省 "schur"
+    # 路径逐位不变。
+    if projector and inverse_mode == 'schur_far':
+        from .grid_bound_projection import BoundSpectrum
+        from .grid_bound_reduced import negated, reduced_inverse, split_channels
+
+        scale = np.abs(raising + raising.conj().T).max() if raising.size else 0.
+        near, far, threshold, neglected = split_channels(
+            diagonal, scale, sigma, p_dim, far_ratio, float(kinetic.max()))
+        reduced = None
+        if len(far):
+            reduced = reduced_inverse(shape, kinetic, diagonal, raising, profile,
+                                      gauge[..., near], near, far, sigma, inverse_rtol,
+                                      check_cancel, fft_workers,
+                                      basis=str(inverse_basis or 'sine'),
+                                      backend=str(inverse_backend or 'numpy'))
+        if reduced is not None:
+            reduced_op, counters, info = reduced
+            if report is not None:
+                report.update(method='lanczos_projector', shift_mhz=float(sigma),
+                              complement_amplitude_bound=float(complement_weight),
+                              inverse='schur_far', far_split=float(far_ratio),
+                              far_threshold_mhz=float(threshold),
+                              far_neglected_ratio=neglected,
+                              near_channels=info['near_channels'],
+                              far_channels=info['far_channels'],
+                              inverse_backend=info['backend'],
+                              inverse_solver=info['solver'],
+                              inverse_basis=info['basis'],
+                              primary_dimension=p_dim)
+                report['schur_far'] = info
+            columns = selected[near]
+            near_total = len(near) * size
+            if getattr(reduced_op, 'is_cupy', False):
+                return None, BoundSpectrum(columns, gauge[..., near],
+                                           negated(reduced_op),
+                                           1. / sigma, complement_weight, p_dim)
+            return None, BoundSpectrum(columns, gauge[..., near],
+                                       LinearOperator((near_total, near_total),
+                                                      dtype=complex,
+                                                      matvec=lambda v: -reduced_op(v)),
+                                       1. / sigma, complement_weight, p_dim)
+        if report is not None:
+            report.update(inverse='schur_far->schur',
+                          far_split=float(far_ratio), far_threshold_mhz=float(threshold),
+                          near_channels=len(near), far_channels=0)
+        inverse_mode = 'schur'
+        inverse_used = inv
+
     if projector:
         from .grid_bound_projection import BoundSpectrum
 
         # The negative inverse maps sigma < E < 0 to eigenvalues below 1/sigma.
-        op = LinearOperator((total, total), matvec=lambda v: -inverse(v), dtype=complex)
+        op = LinearOperator((total, total), matvec=lambda v: -inverse_used(v),
+                            dtype=complex)
         if report is not None:
             report.update(method='lanczos_projector', shift_mhz=float(sigma),
                           complement_amplitude_bound=float(complement_weight))
         return None, BoundSpectrum(selected, gauge, op, 1. / sigma, complement_weight, p_dim)
 
-    operator = LinearOperator((total, total), matvec=matvec, dtype=complex)
-    inv = LinearOperator((total, total), matvec=inverse, dtype=complex)
     def solve_modes():
         # Increase the Ritz sample until it crosses the continuum threshold.
         count = min(8, max_modes + 1)
         while True:
             v0 = np.random.default_rng(0).normal(size=total)
-            energies, vectors = eigsh(operator, k=count, sigma=sigma, OPinv=inv,
+            energies, vectors = eigsh(operator, k=count, sigma=sigma, OPinv=inverse_used,
                                        which='LM' if scalar_shift is not None else 'LA',
                                        tol=1e-9, v0=v0)
             order = np.argsort(energies)

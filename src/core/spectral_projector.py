@@ -48,7 +48,10 @@ def _lanczos(operator, probes, steps, xp, check_cancel):
     beta = xp.zeros(q.shape[1], dtype=xp.float64)
     # For a real sparse H, apply H to the real and imaginary parts in one
     # sparse matrix product. No complex copy of the sparse matrix is needed.
-    paired = xp is not np and operator.dtype.kind != 'c' and q.dtype.kind == 'c'
+    # `paired` 只对 cupy 稀疏矩阵有意义（一次实数稀疏乘法同时吃实/虚部）。
+    # torch 后端没有这条捷径，且 torch 的 `.view` 语义不同，显式排除。
+    paired = xp is not np and not getattr(xp, 'is_torch', False) and operator.dtype.kind != 'c' \
+        and q.dtype.kind == 'c'
     for i in range(steps):
         if i % 16 == 0:
             check_cancel()
@@ -59,6 +62,9 @@ def _lanczos(operator, probes, steps, xp, check_cancel):
             w = operator @ q
         w = w - previous * beta
         alpha = xp.sum(q.conj() * w, axis=0).real
+        if xp is not np:
+            # cupy 的 `.real` 是跨步视图，就地 scatter 会报 Out shape mismatched。
+            alpha = xp.ascontiguousarray(alpha)
         w -= q * alpha
         diagonal[i] = alpha
         if i + 1 < steps:
@@ -96,7 +102,7 @@ def _fixed_node_bounds(diagonal, off, threshold):
 
 
 def estimate_projector(operator, vectors, orders, thresholds, check_cancel=lambda: None,
-                       *, backend='cpu', return_bounds=False):
+                       *, backend='cpu', return_bounds=False, debug=False):
     """Return normalized weights below each threshold, and squared probe norms.
 
     `vectors` has shape (dimension, n_probes). All requested quadrature orders
@@ -104,8 +110,8 @@ def estimate_projector(operator, vectors, orders, thresholds, check_cancel=lambd
     matrices; other Hermitian matrix operators use the CPU. With return_bounds,
     also return the cumulative quadrature brackets in exact arithmetic.
     """
-    if backend not in ('auto', 'cpu', 'cuda'):
-        raise ValueError('谱投影 backend 须为 auto、cpu 或 cuda')
+    if backend not in ('auto', 'cpu', 'cuda', 'torch', 'cupy'):
+        raise ValueError('谱投影 backend 须为 auto、cpu、cuda、torch 或 cupy')
     vectors = np.asarray(vectors)
     orders = tuple(sorted(set(orders)))
     thresholds = np.asarray(thresholds, dtype=float)
@@ -120,7 +126,34 @@ def estimate_projector(operator, vectors, orders, thresholds, check_cancel=lambd
     use_cuda = (backend == 'cuda' or (backend == 'auto' and issparse(operator)
                 and operator.nnz * vectors.shape[1] * steps >= _CUDA_MIN_WORK))
     check_cancel()
-    if use_cuda:
+    if backend == 'cupy':
+        # 算子已经是 cupy 原生的（`grid_bound_reduced.CupyInverse`）：整条 Lanczos
+        # 递推留在显存里，向量只在入口搬一次。稀疏矩阵那条 CUDA 分支要求显式稀疏
+        # 矩阵，本项目的光镊算符是基于 FFT 的，走不到它。
+        from .grid_cupy import cupy as device_cupy
+
+        xp = device_cupy()
+        diagonal, off, norms_sq = _lanczos(
+            operator, xp.asarray(vectors, dtype=dtype), steps, xp, check_cancel)
+        device_operator = 'cupy'
+    elif backend == 'torch':
+        # Lanczos 递推在 torch 上跑；算符来自 scipy 的 LinearOperator，torch 没有
+        # 对应物，用 grid_torch.HostOperator 这个可调用壳接上（内存只做一次转制）。
+        from .grid_torch import HostOperator, TorchBackend, host_operator
+        torch_xp = TorchBackend(dict(gpu=False))
+        if getattr(operator, 'matvec', None) is not None:
+            torch_operator = host_operator(torch_xp, operator)
+        else:
+            # 稀疏矩阵没有 `matvec`：乘一次就够，稀疏乘法留在 scipy 侧，只在
+            # 边界把 torch 张量转成宿主数组（torch 没有 LinearOperator 对应物）。
+            def torch_matvec(value, matrix=operator):
+                return torch_xp.asarray(matrix @ torch_xp.asnumpy(value))
+            torch_operator = HostOperator(torch_xp, operator, torch_matvec=torch_matvec)
+        diagonal, off, norms_sq = _lanczos(
+            torch_operator, torch_xp.asarray(vectors, dtype=dtype), steps,
+            torch_xp, check_cancel)
+        device_operator = 'torch'
+    elif use_cuda:
         try:
             device_operator = _cuda_operator(operator, vectors, dtype, backend)
             if device_operator is not None:
@@ -148,6 +181,14 @@ def estimate_projector(operator, vectors, orders, thresholds, check_cancel=lambd
         for j in np.flatnonzero(norms_sq):
             d, b = diagonal[:order, j], off[:order-1, j]
             energies, modes = eigh_tridiagonal(d, b)
+            if debug:
+                print('[lanczos] order=%d threshold=%.12g energies=[%.6g, %.6g] '
+                      'below=%d/%d mass_below=%.6g'
+                      % (order, float(thresholds[0]), float(energies.min()),
+                         float(energies.max()),
+                         int((energies < thresholds[0]).sum()), len(energies),
+                         float((modes[0] ** 2 * (energies < thresholds[0])).sum())),
+                      flush=True)
             masses = modes[0] ** 2
             weights[:, j] = (masses * (energies < thresholds[:, None])).sum(axis=1)
             if return_bounds:

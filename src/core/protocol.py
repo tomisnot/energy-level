@@ -101,7 +101,11 @@ CONFIG_SCHEMA = {
     'dynamic.external': dict(type='dict',
                              desc='外态网格参数：n_xyz/z_min_um/z_max_um/x_max_um/y_max_um/'
                                   'sigma_z_um/dt_ns/n_traj/seed/thermal_K/gpu/single_precision/'
-                                  'force_slow/M/bbr_temperature_K/bbr_n_max/initial_mI。'
+                                  'force_slow/M/bbr_temperature_K/bbr_n_max/initial_mI/cache_mb。'
+                                  'backend=torch 把传播与束缚谱读出切到 torch（缺省不设置='
+                                  '历史 numpy/cupy 分派，逐位不变；配套 torch_device/'
+                                  'torch_eigh_policy/torch_eigh_single_max/torch_eigh_batch_gpu_min/'
+                                  'torch_eigh_autotune/torch_eigh_single_autotune 调 eigh 分派）。'
                                   'subspace=off（默认稠密）或 exact（严格可达块）。'
                                   'prepare/recapture 可指定光镊波形 field 和探测态 state_labels。'
                                   'recapture.projector 可直接求多通道束缚谱投影权重。'

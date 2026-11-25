@@ -114,6 +114,20 @@ STIRAP 的 420 nm 光可用 `[1,0,0]`，1013 nm 光用 `[-cos(θ),sin(θ),0]` �
 
 重复的恒定空间光场会在内存预算内复用传播矩阵，全时段无场且无辐射通道时只在输出时刻推进自由传播。束缚谱计算遇到互不耦合的补空间通道时，在正弦基直接求逆。以上路径使用相同的离散哈密顿量。
 
+### PyTorch 后端
+
+`dynamic.external.backend = "torch"` 把传播与束缚谱读出切到 torch 张量。**不设置该键时仍是历史的 numpy/cupy 分派，逐位不变**（同一配置下缺省与显式 `backend = "numpy"` 的 `pops`/`psi`/`detector` 逐位相同，`error_report` 里也不会出现 `torch` 段）。设备由 `torch_device` 指定；省略时按 `gpu` 决定（`gpu` 也未设置则按 CUDA 可用性自动选）。GPU 传播默认 `complex64`，CPU 传播与束缚谱读出用 `complex128`；`single_precision` 仍按原规则覆盖。
+
+三维正弦变换用 FFT 加奇延拓实现（`torch.fft` 没有 `dstn`）。长度 n 的 DST-I 等于把数据奇延拓到 2(n+1) 后做 FFT，`norm='ortho'` 的归一化因子是 `i/sqrt(2(n+1))`；与 `scipy.fft.dstn(type=1, norm='ortho')` 在 CPU/`complex128` 上相对差 ≤1e-12（`complex64` ≤1e-6），且 DST-I 自逆。束缚谱读出的重活（`spectral_apply`/`q_solve`/`inverse` 与谱投影的 Lanczos 递推）复用同一实现；scipy 的 ARPACK/BiCGSTAB 外壳不动，torch 没有 `LinearOperator` 的对应物，用 `grid_torch.HostOperator` 这个可调用包装在边界转制。
+
+局部哈密顿量的批量 `eigh` 按规模分派，参数都在 `dynamic.external` 里：`batch == 1 且 n <= torch_eigh_single_max`（默认 `512`）走 CPU 的 `scipy.linalg.eigh`；`batch >= torch_eigh_batch_gpu_min`（默认 `8`）走 GPU 的 `torch.linalg.eigh`；其余规模实测择优（每个 `(batch, n)` 只测一次并缓存）。`torch_eigh_policy` 可强制 `scipy` / `torch_cpu` / `torch_gpu`，`torch_eigh_autotune = false` 关掉实测择优，`torch_eigh_single_autotune = true` 让单矩阵分支也实测。
+
+阈值是实测校准的：本机（RTX 4050，`complex128` 密集随机厄米矩阵）单矩阵交叉点在 n≈96——n≤64 时 scipy 0.7–2.0 ms、torch/GPU 1.2–3.9 ms；n≥96 时 torch/GPU 5.8 ms、scipy 17.5 ms。单矩阵很大时把 `torch_eigh_single_max` 压到 96 左右即有收益。批量侧的分岔更明显：`(64,200)` 时 torch/GPU 619 ms 对 cupy/GPU 4079 ms（×6.6），`(32,440)` 时 993 ms 对 12190 ms（×12.3）；小阶数（`(256,18)`、`(4096,6)`）两者持平。注意 cuSOLVER 的批量 Jacobi 是数据相关的：网格里的 H 近对角，实际每次 eigh 比密集随机矩阵便宜数倍，实测择优用随机矩阵量的是最坏情形。
+
+`error_report.torch` 给出设备、分派策略、`eigh_hits`（各档命中次数）、`autotuned`（实测缓存）与 FFT 次数。跨后端一致性（同一配置只换后端）：`complex128` 的 `pops`/`detector`/`recapture` 相对差 ≤1e-15，`complex64` ≤1e-6——差异只来自浮点运算顺序与 cuSOLVER/cuFFT 的实现选择，不是离散格式不同。
+
+16³ 同一段驱动传播（`dim=18`、每步 16 个 `(256,18,18)` 批量 eigh、共 320 次、传播子缓存关闭）实测：cupy/GPU 2435 ms、torch/GPU 2265 ms（×1.07），torch/CPU 7444 ms 对 numpy/CPU 10539 ms（×1.42）；eigh 占各自墙钟的 71–85%。也就是说这个规模下 GPU 上两者基本持平（同一个 cuSOLVER 批量路径撑着），torch 的优势主要在 CPU、以及矩阵阶数大的场合。基准脚本：[scripts/bench_grid_torch.py](../scripts/bench_grid_torch.py)（`--crosscheck` 出三量对拍表，`--eigh` 出批量 eigh 表）。
+
 ### 束缚读出
 
 原生三维 `prepare` 和 `recapture` 使用包含所有连通内态与光子通道的束缚谱。同一连通块里的指定目标态和简并阈值先进入主块。求解器依据动能范围、阈值和耦合估计补空间的谱，从需要联立的通道自动扩张主块。主块以外的通道通过移位逆计入完整哈密顿量。对于低阈值补空间，高、低部分的谱分别估计并保留两者之间的耦合。低阈值谱可能进入整个目标能窗时，引擎报告隔离问题。对于明确存在的开放通道，有限时间存活或荧光读出可直接定义所需观测量。
@@ -146,6 +160,43 @@ STIRAP 的 420 nm 光可用 `[1,0,0]`，1013 nm 光用 `[-cos(θ),sin(θ),0]` �
 `recapture_probability` 给出仪器标定前的物理概率。`recapture_projection` 返回阶数对拍、估计区间和光子通道重构的误差界。`absolute_error` 是平均重捕概率到区间两端距离的较大值。超过 `tolerance` 时引擎报告错误。`0.005` 是 0.5 个百分点，轨迹采样的标准误由 `recapture_stderr` 单列。投影区间来自累积谱的 Lanczos 求积和实验室系重构界，按所选离散模型解释。实际精度还取决于线性求解、浮点运算、空间盒、网格和光子阶截断。
 
 这条 CPU 路径只求投影权重。结果中的模态能量列表为空，逐模盒边权重与 `max_modes` 适用于显式束缚模路径。`prepare` 使用显式模式，可以与直接读出配合。`projector` 与 `reduction` 分别用于两种 `recapture` 求解方式。直接投影和显式模式使用相同的连通块与束缚阈值。当前要求目标谱窗可认证隔离。临近阈值、较大空间盒和很多轨迹都可能增加计算量。
+
+#### 远失谐通道的解析约化（`inverse_mode = "schur_far"`）
+
+投影读出把 `(H − σ)⁻¹` 交给 Lanczos，缺省把**全部连通通道**留在 Krylov 系统里。真实光镊里绝大多数通道其实离能窗极远（840 nm 阱下 5P 内态离目标 20–27 THz、光子 −1 阶再远 357 THz），而耦合只有 GHz 量级。`inverse_mode = "schur_far"` 把这些远通道解析地 Schur 掉：
+
+```json
+{"dynamic": {"external": {
+  "inverse_mode": "schur_far",
+  "inverse_basis": "sine",
+  "inverse_backend": "numpy",
+  "far_split": 32,
+  "inverse_rtol": 1e-9,
+  "projector_backend": "cpu"
+}}}
+```
+
+判据是 `|diagonal − σ| ≥ far_split × max(耦合尺度, 动能上限)`。**动能上限必须进判据**：只看耦合尺度会把「失谐只有几十倍耦合、动能与失谐同量级」的通道误判成远通道。远块的 `D_f`（内态能量 + 光子阶 − σ）与位置无关，丢掉 `T_f` 与 `V_ff`（相对失谐 `1/far_split` 量级）后它的格林函数是常量对角 `1/D_f`，于是 Schur 补逐格点解析：
+
+```
+V_eff(r) = −[ |p(r)|² (B2 + B1†) + p(r)² B1 + conj(p(r))² B1† ]
+B1 = Σ_f A[near,f] A[f,near] / D_f        B2 = Σ_f A[near,f] conj(A[near,f]) / D_f
+```
+
+`p(r)` 是阱的复空间包络。注意本引擎的耦合矩阵只存“上行”半边（`A[high,low] ≠ 0`、`A[low,high] = 0`），两个方向都必须进 `V_nf = p·A[near,far] + conj(p)·conj(A[far,near])ᵀ`，否则光移会整段丢掉。
+
+`inverse_basis = "sine"`（缺省）把 Krylov 迭代放在正弦基里：动能/对角项变成纯乘法，预条件子是精确的块对角逆，每次 matvec 只花一对三维正弦变换。`inverse_basis = "lab"` 保留实验室系的旧写法。`inverse_backend = "cupy"` 把 DST-I（`cupyx.scipy.fft` 没有 DST-I，用奇延拓 + FFT 实现）和 Hermitian CG 都放到显存，配合 `projector_backend = "cupy"` 让 Lanczos 递推也留在 GPU。`error_report.bound_readout` 里新增 `near_channels`/`far_channels`/`far_neglected_ratio`/`inverse_basis`/`inverse_solver`/`inverse_backend`。
+
+实测（真实 840 nm 夹具：ARC 真实 Rabi、5S1/2 F=1,2 + 5P1/2 F=1,2 + 5P3/2 F=0..3 全 mF、椭圆线偏、M=2 → 连通 72 通道）：
+
+| 规模 | 缺省 `schur` | `krylov` | `krylov` rtol=1e-5 | `schur_far` sine | `schur_far` sine + cupy |
+| --- | --- | --- | --- | --- | --- |
+| 16³（3375 点）单次应用 | 10.855 s | 5.32 s（10.7 次） | 3.94 s（7.7 次） | **0.140 s（6 次）** | 0.162 s（11 次） |
+| 64³（250047 点）单次应用 | 外推 ≈665 s | — | — | 10.867 s（5 次） | **0.626 s（10 次）** |
+
+同规模对照：16³ 上 `schur_far` 比缺省快 **×77**；64³ 上 cupy 比同路径的 CPU 快 **×17.3**。单看一次三维正弦正反变换（cupy 对 scipy CPU）：31³×8 为 ×2.8、31³×72 为 ×12.0、63³×8 为 ×11.4、63³×72 为 ×10.4——小规模下 kernel launch 会把收益吃掉。
+
+精度：10×10×12 玩具、补空间全部放在载频 +27.23 THz（near=2/far=2，与真实夹具同型）上，`schur_far` 与缺省相对差 `4.4e-11`，与稠密对角化的显式束缚模真值差 `4.6e-11`（`checks/grid_external_selfcheck.py::test_bound_far_schur`）。缺省路径与未设置任何新键时逐位不变。
 
 ### 严格可达块
 

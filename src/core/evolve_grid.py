@@ -16,7 +16,38 @@ from .grid_subspace import ReachableBlocks
 from .sambe import _m_analytic, photon_geometry
 
 
+# Envelope values below this fraction of the peak count as exactly zero. Without
+# it a Gaussian tail keeps every step of a long flight "driven", which forces a
+# fresh local propagator per step instead of the cached uniform one.
+ENV_FLOOR = 1e-8
+
+
 SPATIAL_AXES = (0, 1, 2)
+
+
+def _cast(value, dtype):
+    """Device array cast that works for numpy, cupy and torch alike."""
+    cast = getattr(value, 'astype', None)
+    if cast is not None:
+        return cast(dtype)
+    from .grid_torch import to_torch_dtype
+    return value.to(to_torch_dtype(dtype))
+
+
+def _copy(value):
+    """Backend-neutral copy: numpy/cupy `copy` vs torch `clone`."""
+    copier = getattr(value, 'copy', None)
+    return copier() if copier is not None else value.clone()
+
+
+def _fill(value, scalar):
+    """In-place fill that works for numpy, cupy and torch alike."""
+    fill = getattr(value, 'fill', None)
+    if fill is None:
+        value.fill_(scalar)
+    else:
+        fill(scalar)
+    return value
 
 
 def grid_from_spec(spec):
@@ -281,7 +312,8 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
     geo, shift, ops = _assemble_grid_fields(
         traps, energies - energies.min(), dict(M=order), grid, compact=compact)
     graph = ReachableBlocks(ops, geo['dim'])
-    projector = (BoundSpectralProjector(projection, geo, grid, tv, len(states), check_cancel)
+    projector = (BoundSpectralProjector(projection, geo, grid, tv, len(states), check_cancel,
+                                        backend=external.get('projector_backend'))
                  if projection is not None else None)
     tolerance = float(spec.get('edge_tolerance', 0.01))
     if not np.isfinite(tolerance) or not 0.0 < tolerance < 1.0:
@@ -297,6 +329,19 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
     components = graph.labels((0,))
     for idx in indices:
         groups.setdefault(components[center + idx], []).append(idx)
+    if projector is not None:
+        # A bound window is anchored at the lowest target of its group. Targets in
+        # another hyperfine manifold (gigahertz apart while the trap depth is tens
+        # of megahertz) would fall outside that window and silently project to
+        # zero, and the projector cannot split them because its blocks must not
+        # share columns. Refuse instead of returning a wrong zero.
+        windows = {int(np.rint(energies[idx] / 1000.)) for idx in indices}
+        if len(windows) > 1:
+            raise ValueError(
+                'grid recapture.projector 的 state_labels 跨越了 %d 个超精细流形'
+                '（能量相差 GHz 量级，而阱深只有几十 MHz）。投影读出只接受同一流形'
+                '（同一束缚窗）的目标；请按流形分别给 state_labels，或改用显式束缚模'
+                % len(windows))
     for group in groups.values():
         targets = tuple(sorted(group))
         idx = min(targets, key=energies.__getitem__)
@@ -310,7 +355,22 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
                 max_modes=max_modes, edge_tolerance=tolerance,
                 check_cancel=check_cancel, fft_workers=external.get('fft_workers'),
                 compact=compact, graph=graph, reduction=reduction, report=report,
-                projector=projector is not None)
+                projector=projector is not None,
+                # ``anchor`` may sit inside ``projector`` or at the ``recapture``
+                # level; both must be honoured, otherwise the bound window falls
+                # back to anchoring at the lowest target channel and the weight
+                # collapses to ~0 (silent wrong answer, not an error).
+                anchor=((projection.get('anchor') if projection is not None else None)
+                        or (spec.get('anchor') if isinstance(spec, dict) else None)),
+                inverse_mode=external.get('inverse_mode'),
+                inverse_rtol=external.get('inverse_rtol'),
+                far_split=external.get('far_split'),
+                inverse_basis=external.get('inverse_basis'),
+                inverse_backend=external.get('inverse_backend'),
+                # The readout's own backend, never inferred from the propagation
+                # backend: the bound operator is a SciPy LinearOperator, so a cupy
+                # vector handed to it dies in ``np.asarray``.
+                backend=external.get('projector_backend'))
             cache[key] = levels, modes, report
         levels, modes, report = cache[key]
         if reports is not None:
@@ -331,26 +391,73 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
     return np.asarray(eigenvalues), modes
 
 
-def _local_propagator(xp, dtype, shape, diagonal, waves, *, cache_spatial, check_cancel):
-    """Build the local exponential action for one active block or the dense reference."""
+#: `eigh_dtype="compute"` 允许的每步相位误差上界（rad）。fp32 的尾数只有 24 位，
+#: 对角能量 |E| 的分辨率是 eps32*|E|；乘以 CONV*dt 就是传播子相位的绝对误差。
+FP32_PHASE_BUDGET = 1e-4
+FP32_UNIT_ROUNDOFF = 1.19e-7
+
+
+def _fp32_phase_error(diagonal, dt_ns):
+    """按对角量程估计 fp32 局部传播子每步的相位误差上界（rad）。"""
+    scale = float(np.max(np.abs(diagonal))) if len(diagonal) else 0.0
+    return abs(CONV) * abs(float(dt_ns)) * FP32_UNIT_ROUNDOFF * scale
+
+
+def _check_fp32_spectrum(diagonal, dt_ns):
+    """`eigh_dtype="compute"` 的安全闸门：量程超出 fp32 尾数就明确报错。
+
+    光学载频的基组对角可以到 1e8–1e9 MHz（内态能量 + 光子阶），而 float32 在 1e9
+    处的最小间隔是 ~64 MHz：耦合只有几百 MHz 时相位精度已经被吃掉，结果会系统性
+    偏错（实测 pops 0.53 → 0.99997）。宁可报错也不静默给错数。
+    """
+    error = _fp32_phase_error(diagonal, dt_ns)
+    if error > FP32_PHASE_BUDGET:
+        raise ValueError(
+            'dynamic.external.eigh_dtype="compute" 把局部哈密顿量降到 fp32，但本基组'
+            '对角量程 %.3g MHz 在 dt=%.4g ns 下的每步相位误差上界是 %.3g rad（上限 %.1g）。'
+            '请用缺省的 complex128，或减小 dt / 载频量程'
+            % (float(np.max(np.abs(diagonal))), float(dt_ns), error, FP32_PHASE_BUDGET))
+
+
+def _local_propagator(xp, dtype, shape, diagonal, waves, *, cache_spatial, check_cancel,
+                      probe=None, eigh_dtype=None, batch_mb=8.0, batch_max=256):
+    """Build the local exponential action for one active block or the dense reference.
+
+    `eigh_dtype` 默认 complex128（历史行为：H 与对角化都用双精度，与 cupy 路径一致）。
+    `eigh_dtype=complex64`（`dynamic.external.eigh_dtype = "compute"`）把 H 与
+    批量对角化降到传播精度：消费级 GPU 的 fp64 只有 fp32 的 1/64，实测同一
+    近对角 18x18 矩阵的批量 eigh 从 54 µs/矩阵 降到 1.5 µs/矩阵。默认不改；
+    调用前必须过 _check_fp32_spectrum 的量程闸门（光学载频会被拒）。
+    """
     dim = len(diagonal)
-    matrix = xp.asarray(np.diag(diagonal), dtype=xp.complex128)
-    use_gpu = xp is not np
+    eigh_dtype = xp.complex128 if eigh_dtype is None else eigh_dtype
+    if np.dtype(eigh_dtype) != np.complex128:
+        # profile 是复数（高斯场的波前相位/古伊相位），只能降到复数精度，不能取实部。
+        waves = [(_cast(plus, eigh_dtype), _cast(minus, eigh_dtype),
+                  profile if profile is None else _cast(profile, eigh_dtype))
+                 for plus, minus, profile in waves]
+    matrix = xp.asarray(np.diag(diagonal), dtype=eigh_dtype)
+    use_gpu = bool(getattr(xp, 'is_gpu', xp is not np))
     cache_bytes = np.prod(shape) * dim ** 2 * np.dtype(dtype).itemsize
     previous_key = None
     cached_local = None
 
     def unitary(H, dt):
         energy, vectors = xp.linalg.eigh(H)
-        return ((vectors * xp.exp(-1j * CONV * dt * energy)[..., None, :])
-                @ vectors.conj().swapaxes(-1, -2)).astype(dtype)
+        return _cast((vectors * xp.exp(-1j * CONV * dt * energy)[..., None, :])
+                     @ vectors.conj().swapaxes(-1, -2), dtype)
 
     @lru_cache(maxsize=8)
     def uniform_step(envs, dt):
-        H = matrix.copy()
+        H = _copy(matrix)
         for value, (plus, minus, profile) in zip(envs, waves):
             if value and profile is None:
                 H += value * (plus + minus)
+        if probe is not None:
+            row, col = int(probe['row']), int(probe['col'])
+            print('[probe] envs=%s H[%d,%d]=%s  H[%d,%d]-(diag gap)=%s'
+                  % ([round(float(v), 5) for v in envs], row, col, H[row, col],
+                     row, col, H[row, row] - H[col, col]), flush=True)
         return unitary(H, dt)
 
     def local_step(psi, envs, dt):
@@ -371,16 +478,18 @@ def _local_propagator(xp, dtype, shape, diagonal, waves, *, cache_spatial, check
             available = xp.cuda.runtime.memGetInfo()[0] if use_gpu else 4 * cache_bytes
             if cache_bytes <= available // 4:
                 cached_local = xp.empty((len(flat), dim, dim), dtype=dtype)
-        H0 = matrix.copy()
+        H0 = _copy(matrix)
         for value, (plus, minus, profile) in zip(envs, waves):
             if value and profile is None:
                 H0 += value * (plus + minus)
         # Bound temporary eigensystem arrays independently of grid size.
-        batch = max(1, min(256, (8 * 1024 ** 2) // (16 * dim * dim)))
+        # 默认 8 MiB / 256 就是历史公式；`eigh_batch_mb`/`eigh_batch_max` 可以放宽
+        # （complex64 下更大的批更划算，见 grid_torch 的分派说明）。
+        batch = max(1, min(int(batch_max), int(float(batch_mb) * 1024 ** 2) // (16 * dim * dim)))
         for lo in range(0, len(flat), batch):
             check_cancel()
             hi = min(lo + batch, len(flat))
-            H = xp.broadcast_to(H0, (hi - lo, dim, dim)).copy()
+            H = _copy(xp.broadcast_to(H0, (hi - lo, dim, dim)))
             for value, plus, minus, profile in local:
                 field = value * profile[lo:hi, None, None]
                 H += field * plus + field.conj() * minus
@@ -391,6 +500,12 @@ def _local_propagator(xp, dtype, shape, diagonal, waves, *, cache_spatial, check
                 updated = W @ column
             else:
                 energy, vectors = xp.linalg.eigh(H)
+                # H 是 complex128（与 cupy 路径一致），psi 可能只有 complex64：
+                # torch 的 matmul 不接受混型，先把列向量提升到 eigh 的精度（cupy
+                # 的隐式提升本来就是这么算的）。默认 complex128 下 dtype 相同，
+                # 这一步不触发任何拷贝。
+                if column.dtype != vectors.dtype:
+                    column = _cast(column, vectors.dtype)
                 phased = vectors.conj().swapaxes(-1, -2) @ column
                 phased *= xp.exp(-1j * CONV * dt * energy)[..., None]
                 updated = vectors @ phased
@@ -463,22 +578,49 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     if ext.get('profile_bins'):
         warnings.append('[grid] 按各格点的复电场传播，profile_bins 已停用')
 
+    # ``dynamic.external.backend`` 只新增 torch 一路；缺省（未设置）时逐位保留
+    # 历史的 numpy/cupy 分派，选路逻辑与 dtype 规则都不变。
+    backend = str(ext.get('backend') or 'auto').strip().lower()
+    if backend not in ('auto', 'numpy', 'cupy', 'torch'):
+        raise ValueError('dynamic.external.backend 须为 auto/numpy/cupy/torch'
+                         '（缺省 = 现有 numpy/cupy 分派）')
+    torch_backend = backend == 'torch'
+    torch_real_dtype = None
     xp = np
-    if ext.get('gpu'):
+    if torch_backend:
+        from .grid_torch import TorchBackend, real_of
+        xp = TorchBackend(ext)
+        torch_real_dtype = real_of
+    elif backend in ('auto', 'cupy') and (backend == 'cupy' or ext.get('gpu')):
         try:
             import cupy
             if cupy.cuda.runtime.getDeviceCount() == 0:
                 raise RuntimeError('无 CUDA 设备')
             xp = cupy
         except Exception as exc:
+            if backend == 'cupy':
+                raise
             warnings.append('[grid] CUDA 不可用（%s），回落 CPU' % exc)
-    use_gpu = xp is not np
+    use_gpu = bool(getattr(xp, 'is_gpu', xp is not np))
     dtype = xp.complex64 if ext.get('single_precision', use_gpu) else xp.complex128
+    # 局部传播子的对角化精度。默认 complex128（历史行为）；"compute" 表示跟随传播
+    # dtype —— GPU 单精度传播时用 complex64 对角化，消费级显卡上快一个量级。
+    eigh_option = str(ext.get('eigh_dtype') or 'complex128').strip().lower()
+    if eigh_option not in ('complex128', 'compute'):
+        raise ValueError('dynamic.external.eigh_dtype 须为 complex128（默认）或 compute')
+    eigh_dtype = dtype if eigh_option == 'compute' else xp.complex128
+    batch_mb = float(ext.get('eigh_batch_mb', 8.0))
+    batch_max = int(ext.get('eigh_batch_max', 256))
+    if not np.isfinite(batch_mb) or batch_mb <= 0.0 or batch_max < 1:
+        raise ValueError('eigh_batch_mb 须为正数、eigh_batch_max 须为正整数')
     fast = not ext.get('force_slow')
-    host = xp.asnumpy if use_gpu else np.asarray
+    host = xp.asnumpy if (use_gpu or torch_backend) else np.asarray
     workers = ext.get('fft_workers')
-    fft = xp.fft.fftn if use_gpu else partial(sfft.fftn, workers=workers)
-    ifft = xp.fft.ifftn if use_gpu else partial(sfft.ifftn, workers=workers)
+    if torch_backend:
+        fft, ifft = xp.fft.fftn, xp.fft.ifftn
+    else:
+        fft = xp.fft.fftn if use_gpu else partial(sfft.fftn, workers=workers)
+        ifft = xp.fft.ifftn if use_gpu else partial(sfft.ifftn, workers=workers)
 
     waveforms = [field['waveform'] for field, _, _ in ops]
     profiles = [None if profile is None else xp.asarray(np.broadcast_to(profile, shape).ravel())
@@ -494,7 +636,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
 
     @lru_cache(maxsize=2)
     def half_kick(dt):
-        return xp.exp((-0.5j * CONV * dt) * kinetic).astype(dtype)
+        return _cast(xp.exp((-0.5j * CONV * dt) * kinetic), dtype)
 
     @lru_cache(maxsize=2)
     def internal_phase(dt):
@@ -566,8 +708,13 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         return plus, plus.conj().T, profile
 
     def build_local(diag, waves, cache_spatial):
+        if eigh_option == 'compute':
+            _check_fp32_spectrum(diag, float(ext.get('dt_ns', 0.05)))
         return _local_propagator(xp, dtype, shape, diag, waves, cache_spatial=cache_spatial,
-                                 check_cancel=check_cancel)
+                                 check_cancel=check_cancel,
+                                 probe=ext.get('debug_probe'),
+                                 eigh_dtype=eigh_dtype, batch_mb=batch_mb,
+                                 batch_max=batch_max)
 
     block_steps = ()
     isolated = None
@@ -587,7 +734,11 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         singletons = np.ones(len(packed), dtype=bool)
         block_steps = []
         spatial_blocks = False
-        cache_budget = 128 * 1024 ** 2
+        # Propagator cache budget: a pure memory-for-speed knob. A spatially
+        # varying field needs one matrix per grid point, so the default 128 MB
+        # only covers small blocks; raising ``dynamic.external.cache_mb`` lets a
+        # run trade VRAM for repeated-step reuse without changing the operator.
+        cache_budget = float(ext.get('cache_mb', 128.0)) * 1024 ** 2
         if use_gpu and blocks:
             cache_budget = min(cache_budget, xp.cuda.runtime.memGetInfo()[0] // 4)
         for part in blocks:
@@ -608,12 +759,27 @@ def evolve_grid(states, fields, psi0, t_grid, *,
             block_steps.append((part, indices, build_local(diagonal[part], terms, use_cache)))
             max_block = max(max_block, len(ids))
         isolated = xp.asarray(np.flatnonzero(singletons))
+        if ext.get('debug_blocks'):
+            print('[debug_blocks] columns=%d blocks=%d sizes=%s singletons=%d fields=%s'
+                  % (len(packed), len(block_steps),
+                     [int(len(packed[part])) for part, _, _ in block_steps],
+                     int(singletons.sum()),
+                     [[int(i) for i in indices] for _, indices, _ in block_steps]),
+                  flush=True)
+        if ext.get('debug_columns'):
+            columns_probe = np.asarray(ext['debug_columns'], dtype=int)
+            local = np.full(columns_probe.shape, -1, dtype=int)
+            hits = np.flatnonzero(np.isin(columns_probe, packed))
+            if len(hits):
+                local[hits] = np.searchsorted(packed, columns_probe[hits])
+            print('[debug_columns] %s'
+                  % [(int(c), int(l)) for c, l in zip(columns_probe, local)], flush=True)
         return psi_k
 
     def propagate_local(psi, envs, dt):
         if not compact:
             return dense_local(psi, envs, dt)
-        if isolated.size:
+        if len(isolated):
             psi[..., isolated] *= internal_phase(dt)[isolated]
         for part, indices, local_step in block_steps:
             psi[..., part] = local_step(psi[..., part], tuple(envs[i] for i in indices), dt)
@@ -651,7 +817,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         warnings.append('[grid] 最大 Γ dt > 0.1；每步只允许一次跳跃，请检查 dt 收敛')
     if any(abs(ch[4]) >= nyquist.min() for ch in channels):
         warnings.append('[grid] 自发/热辐射反冲可能超出 FFT Nyquist 范围')
-    gamma_step = xp.asarray(gamma)
+    if torch_backend:
+        # torch 的原地乘除不允许 complex128 结果塞回 complex64：衰减因子按传播
+        # dtype 的实部宽度建，别让 float64 把 complex64 拉成 complex128。
+        gamma_step = xp.asarray(gamma, dtype=torch_real_dtype(dtype))
+    else:
+        gamma_step = xp.asarray(gamma)
     sources = np.array([ch[0] for ch in channels], int)
     fractions = np.array([ch[2] / gamma[ch[0]] for ch in channels])
     max_norm_error = 0.0
@@ -684,7 +855,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         # Apply the jump to the reconstructed physical state, discarding every
         # other component. The central photon sector has unit reconstruction phase.
         source_slot = int(np.searchsorted(physical_ids, source)) if compact else source
-        projected = amp[..., source_slot].copy() / np.sqrt(populations[source])
+        projected = _copy(amp[..., source_slot]) / np.sqrt(populations[source])
         if recoil:
             direction = _recoil_direction(q, rng)
             vector = recoil * direction
@@ -702,6 +873,50 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     internal_initial = as_vector(states, psi0)
     sigma = np.array([float(ext.get('sigma_' + a + '_um',
                                    ext.get('sigma_z_um', 1.0))) for a in 'xyz'])
+    prep_spec = ext.get('prepare')
+    if isinstance(prep_spec, dict) and str(prep_spec.get('kind', '')) == 'harmonic':
+        # Harmonic analytic preparation.  The widths come from the trap curvature
+        # derived from the field, so nothing is hand-set — but this IS an
+        # approximation (no bound-mode solve), and EL requires it to be loud.
+        from .grid_harmonic import trap_harmonic_state
+        from .grid_phase_space import derive_depth_mhz
+
+        traps = [f for f in fields if f.get('label') == prep_spec.get('field')]
+        if len(traps) != 1 or (traps[0].get('space') or {}).get('kind') != 'gaussian':
+            raise ValueError('grid prepare.kind=harmonic 的 field 须唯一指向一束高斯阱光')
+        labels = prep_spec.get('state_labels')
+        target_state = [i for i, s in enumerate(states)
+                        if labels is None or s.get('label') in labels]
+        if not target_state:
+            raise ValueError('grid prepare.kind=harmonic 的 state_labels 未匹配任何态')
+        energies_prep = np.array([float(s['E_mhz']) for s in states])
+        geo_p, _, ops_p = _assemble_grid_fields(
+            traps, energies_prep - energies_prep.min(), dict(M=ext.get('M')), g,
+            compact=False)
+        _, raising_p, _ = ops_p[0]
+        depth_mhz = derive_depth_mhz(
+            geo_p['diag'], raising_p,
+            int(geo_p['p_center'] * len(states) + target_state[0]))
+        space = traps[0]['space']
+        waist_um = float(space.get('w0_um') or space.get('w0') or 1.0)
+        wavelength_nm = 2.99792458e8 / (float(traps[0]['omega_L_mhz']) * 1e6) * 1e9
+        sigma, nbar, omega = trap_harmonic_state(
+            depth_mhz=depth_mhz, waist_um=waist_um, wavelength_nm=wavelength_nm,
+            mass_kg=g['mass_kg'],
+            temperature_K=float(prep_spec.get('temperature_K', ext.get('thermal_K') or 0.0)))
+        warnings.append(
+            '[grid] prepare.kind=harmonic：用的是谐振近似初态（宽度由场曲率解析得到，'
+            '未解束缚模）。阱深 %.6g MHz、sigma=%.3f/%.3f/%.3f um、nbar=%.2f/%.2f/%.2f；'
+            '要精确请改用 prepare 显式束缚模。'
+            % (depth_mhz, sigma[0], sigma[1], sigma[2], nbar[0], nbar[1], nbar[2]))
+        harmonic_report = dict(
+                stage='prepare', kind='harmonic', depth_mhz=depth_mhz, waist_um=waist_um,
+                wavelength_nm=wavelength_nm, sigma_um=[float(v) for v in sigma],
+                nbar=[float(v) for v in nbar],
+                omega_hz=[float(v) for v in omega], approximation=True,
+                states=[states[i]['label'] for i in target_state])
+    else:
+        harmonic_report = None
     if np.any(~np.isfinite(sigma)) or np.any(sigma <= 0):
         raise ValueError('grid 高斯初始原子波包的宽度须为有限正数')
     xyz0 = [float(ext.get(a + '0_um', 0.0)) for a in 'xyz']
@@ -734,7 +949,10 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     prep_energies = None
     trap_cache = {}
     readout_reports = []
-    if prep_spec is not None:
+    if harmonic_report is not None:
+        readout_reports.append(harmonic_report)
+    if prep_spec is not None and not (
+            isinstance(prep_spec, dict) and str(prep_spec.get('kind', '')) == 'harmonic'):
         prep_energies, preparation = _trap_modes(
             prep_spec, states, fields, ext, g, 0.0, internal_initial, check_cancel,
             trap_cache, readout_reports, 'prepare')
@@ -755,15 +973,58 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         warnings.append('[grid] thermal_K 使用自由高斯包加热速度抽样，未制备光镊热态')
     recapture = None
     recapture_energies = None
+    phase_space = None
     if ext.get('recapture') is not None:
-        recapture_energies, recapture = _trap_modes(
-            ext['recapture'], states, fields, ext, g, t[-1], internal_initial, check_cancel,
-            trap_cache, readout_reports, 'recapture')
+        spec_rs = ext['recapture']
+        if isinstance(spec_rs, dict) and spec_rs.get('phase_space') is not None:
+            # Classical phase-space capture with the potential derived from H.
+            from .grid_phase_space import PhaseSpaceReadout
+            from scipy.constants import hbar as HBAR
+
+            ps_spec = spec_rs['phase_space'] if isinstance(spec_rs['phase_space'], dict) else {}
+            label = spec_rs.get('field')
+            label_ps = label
+            traps = [f for f in fields if f.get('label') == label]
+            if len(traps) != 1 or (traps[0].get('space') or {}).get('kind') != 'gaussian':
+                raise ValueError('grid recapture.phase_space.field 须唯一指向一束高斯阱光')
+            labels = spec_rs.get('state_labels')
+            wanted = [i for i, s in enumerate(states)
+                      if labels is None or s.get('label') in labels]
+            if not wanted:
+                raise ValueError('grid recapture.phase_space.state_labels 未匹配任何态')
+            energies_for_trap = np.array([float(s['E_mhz']) for s in states])
+            geo_ps, _, ops_ps = _assemble_grid_fields(
+                traps, energies_for_trap - energies_for_trap.min(),
+                dict(M=ext.get('M')), g, compact=False)
+            field_ps, raising_ps, profile_ps = ops_ps[0]
+            del field_ps
+            target = int(geo_ps['p_center'] * len(states) + wanted[0])
+            phase_space = PhaseSpaceReadout(
+                g, geo_ps['diag'], raising_ps, target, profile_ps,
+                temperature_K=ps_spec.get('temperature_K', thermal or 1e-9),
+                mass_kg=g['mass_kg'],
+                samples=int(ps_spec.get('samples', 96)))
+            phase_space_columns = np.asarray(wanted)
+            phase_space_sum = np.zeros(len(t))
+            phase_space_sq = np.zeros(len(t))
+            readout_reports.append(dict(
+                    stage='recapture',
+                    depth_mhz=phase_space.depth_mhz,
+                    temperature_K=phase_space.temperature_K,
+                    sigma_v_m_per_s=phase_space.sigma_v,
+                    field=label, states=[states[i]['label'] for i in wanted]))
+        else:
+            recapture_energies, recapture = _trap_modes(
+                ext['recapture'], states, fields, ext, g, t[-1], internal_initial,
+                check_cancel, trap_cache, readout_reports, 'recapture')
     trap_cache.clear()
     recapture_basis = recapture if isinstance(recapture, TrapBasis) else None
     projector = recapture if isinstance(recapture, BoundSpectralProjector) else None
     recapture_rows = recapture.conj() if isinstance(recapture, np.ndarray) else None
     recapture_samples = np.zeros(n_traj) if recapture is not None else None
+    phase_space_samples = np.zeros(n_traj) if phase_space is not None else None
+    phase_space_k = np.zeros((n_traj, 3)) if phase_space is not None else None
+    trajectory_k = np.zeros((n_traj, 3)) if phase_space is not None else None
     if projector is not None:
         recapture_bounds = np.zeros((n_traj, 2))
         recapture_order_scan = np.zeros((n_traj, len(projector.orders)))
@@ -807,9 +1068,42 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 for key, value in view.items():
                     views[sample][key] += value
 
-        if sample != len(t) - 1 or (not keep_final and recapture_samples is None):
+        if (sample != len(t) - 1
+                or (not keep_final and recapture_samples is None
+                    and phase_space_samples is None)):
             return None
         amp_host = host(amp)
+        if phase_space is not None:
+            cols = phase_space_columns
+            if compact:
+                # physical_ids maps compact column j -> physical state index; the
+                # readout labels are physical indices too, so select by membership
+                # (searchsorted on label indices returns the wrong columns).
+                cols = np.where(np.isin(physical_ids, cols))[0]
+            density = np.sum(np.abs(amp_host[..., cols]) ** 2, axis=-1)
+            # The capture test needs this trajectory's *actual* mean velocity, not
+            # the initial thermal sample: STIRAP/DEX recoil moves it.  The first
+            # moment of the momentum distribution is enough (no phase needed).
+            selected = amp_host[..., cols]
+            spectrum = np.abs(np.fft.fftn(selected, axes=(0, 1, 2))) ** 2
+            total = spectrum.sum()
+            k_mean = []
+            for axis_index, axis, npts in zip(range(3), 'xyz',
+                                              (shape[0], shape[1], shape[2])):
+                freq = np.fft.fftfreq(npts, d=g['d' + axis])
+                # spectrum keeps the internal-state axis last; collapse it too.
+                axes_out = tuple(i for i in range(3) if i != axis_index) + (-1,)
+                marginal = spectrum.sum(axis=axes_out)
+                k_mean.append(float((marginal * freq).sum() / total) if total > 0 else 0.0)
+            # The engine works in a gauge that tracks the mean momentum, so the
+            # first moment of psi is ~0 by construction.  The launch momentum is
+            # what the capture test needs (plus any recoil already in the state).
+            v_now = (trajectory_k[trajectory] if trajectory_k is not None
+                     else np.asarray(k_mean))
+            phase_space_k[trajectory] = np.asarray(v_now, dtype=float)
+            phase_space_samples[trajectory] = phase_space.estimate(
+                density, dv, velocity_k_per_um=np.asarray(v_now),
+                kinetic_coefficient=g['kinetic_coefficient'])
         if projector is not None:
             ids_readout = physical_ids if compact else np.arange(n)
             probability, bounds, scan = projector.estimate(amp_host, ids_readout, norm)
@@ -836,9 +1130,17 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         return None
 
     for trajectory in range(n_traj):
+        if use_gpu:
+            # Release per-trajectory temporaries before the next one starts. The
+            # pool otherwise keeps 4D wavefunctions and batched eigensystem
+            # buffers alive across trajectories; once the device allocation
+            # spills into shared memory every step becomes many times slower,
+            # and a near-full device still reports "used" without a clear sign.
+            xp.get_default_memory_pool().free_all_blocks()
+            xp.get_default_pinned_memory_pool().free_all_blocks()
         if fluorescence is not None:
             fluorescence.start_trajectory()
-        initial = psi_initial.copy()
+        initial = _copy(psi_initial)
         ids = initial_ids if compact else None
         if preparation is not None:
             selected_mode = rng.choice(len(preparation), p=prep_probability)
@@ -849,19 +1151,21 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                     ids = ids[present]
                     initial = xp.asarray(mode[..., present])
                 else:
-                    initial.fill(0.0)
+                    _fill(initial, 0.0)
                     initial[..., center.start + ids] = xp.asarray(mode)
             elif compact:
                 mode = preparation[selected_mode]
                 ids = np.flatnonzero(np.any(mode != 0, axis=SPATIAL_AXES))
                 initial = xp.asarray(mode[..., ids], dtype=dtype)
             else:
-                initial.fill(0.0)
+                _fill(initial, 0.0)
                 initial[..., center] = xp.asarray(preparation[selected_mode], dtype=dtype)
         elif thermal_k:
             sampled_k = rng.normal(scale=thermal_k, size=3)
             initial *= xp.asarray(np.exp(1j * _dot_grid(sampled_k, coordinates)),
                                   dtype=dtype)[..., None]
+            if trajectory_k is not None:
+                trajectory_k[trajectory] = np.asarray(sampled_k, dtype=float)
         if compact:
             set_columns(center.start + ids)
             block_steps = ()
@@ -882,6 +1186,14 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 tv = lo + (step + 0.5) * step_dt
                 envs = tuple(1.0 if wf is None else float(np.asarray(wf(np.array([tv]))).flat[0])
                              for wf in waveforms)
+                # A Gaussian envelope never reaches zero, so without a floor every
+                # step of a long field-free flight counts as driven and misses the
+                # cached uniform propagator. Treat relative values below ENV_FLOOR
+                # as exactly zero: the neglected drive is bounded by ENV_FLOOR of
+                # the peak coupling, and it also lets the reachability blocks and
+                # the step plan see the flight as genuinely field-free.
+                if ENV_FLOOR > 0.0:
+                    envs = tuple(0.0 if abs(value) < ENV_FLOOR else value for value in envs)
                 driven = any(envs)
                 if compact:
                     active = tuple(i for i, value in enumerate(envs) if value)
@@ -910,6 +1222,13 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                     psi_k = fft(psi_x, axes=SPATIAL_AXES)
                 else:
                     psi_k = propagate_local(psi_k, envs, propagator_dt)
+                if ext.get('debug_pop') and compact:
+                    columns_probe = np.asarray(ext['debug_pop'], dtype=int)
+                    norms = xp.sum(xp.abs(psi_k) ** 2, axis=SPATIAL_AXES)
+                    print('[debug_pop] t=%.1f tv=%.1f ns  envs=%s  %s'
+                          % (boundary, tv, [round(float(v), 5) for v in envs],
+                             [round(float(norms[i]), 8) for i in columns_probe]),
+                          flush=True)
                 psi_k *= kick
                 del kick
                 is_sample = sample is not None and step + 1 == count
@@ -937,7 +1256,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                             block_steps = ()
                             active_before = None
                         else:
-                            psi_x.fill(0.0)
+                            _fill(psi_x, 0.0)
                             psi_x[..., center.start + target] = projected
                     if is_sample:
                         if channels and scale is None:
@@ -995,6 +1314,42 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     if prep_energies is not None:
         trap_result.update(preparation_energies_mhz=prep_energies,
                            preparation_probabilities=prep_probability)
+    if phase_space_samples is not None:
+        trap_result.update(
+            recapture_probability=float(phase_space_samples.mean()),
+            recapture_stderr=(float(phase_space_samples.std(ddof=1) / np.sqrt(n_traj))
+                              if n_traj > 1 else None),
+            recapture_energies_mhz=None,
+            recapture_time_ns=float(t[-1]),
+            recapture_phase_space=dict(
+                depth_mhz=phase_space.depth_mhz,
+                temperature_K=phase_space.temperature_K,
+                sigma_v_m_per_s=phase_space.sigma_v,
+                method='phase_space'))
+        # Ensemble estimate from the *measured* spread, not from a handful of
+        # trajectories: eight of them carry a ~0.05 statistical floor and cannot
+        # resolve the few-percent tail that decides the recapture fraction.
+        from .grid_phase_space import ensemble_capture
+
+        spread = phase_space_k.var(axis=0)                      # 1/um^2, per axis
+        # v[um/ns] = (hbar/m) * k[1/m] * 1e-3 and k[1/m] = k[1/um] * 1e6, so the
+        # combined factor is 1e3 — using 1e-3 made the spread 1e9 too small.
+        sigma_v = np.sqrt(np.maximum(spread, 0.0)) * (HBAR / g['mass_kg']) * 1e3
+        profile_spec = next(f for f in fields if f.get('label') == label_ps)
+        waist_um = float((profile_spec.get('space') or {}).get('w0_um', 1.0))
+        wavelength_nm = 2.99792458e8 / (float(profile_spec['omega_L_mhz']) * 1e6) * 1e9
+        ensemble_p, ensemble_err = ensemble_capture(
+            depth_mhz=phase_space.depth_mhz, waist_um=waist_um,
+            wavelength_nm=wavelength_nm, sigma0_um=sigma,
+            sigma_v_um_per_ns=sigma_v, time_ns=float(t[-1]),
+            mass_kg=g['mass_kg'])
+        trap_result.update(
+            recapture_probability_ensemble=ensemble_p,
+            recapture_stderr_ensemble=ensemble_err,
+            recapture_sigma_v_um_per_ns=[float(v) for v in sigma_v],
+            recapture_ensemble=dict(method='gaussian_moments',
+                                    samples=20000,
+                                    note='σ_v 来自实测轨迹平均动量的散布（含脉冲反冲）'))
     if recapture_samples is not None:
         trap_result.update(recapture_probability=float(recapture_samples.mean()),
                            recapture_stderr=float(recapture_samples.std(ddof=1) / np.sqrt(n_traj))
@@ -1035,6 +1390,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                                   profile_bins=None, mass_kg=g['mass_kg'],
                                   max_physical_norm_error=max_norm_error,
                                   gpu=use_gpu, momentum_gauge=fast,
+                                  **(dict(torch=xp.report()) if torch_backend else {}),
+                                  **(dict(eigh=dict(dtype=str(np.dtype(eigh_dtype)),
+                                                    batch_max=batch_max,
+                                                    batch_mb=float(batch_mb))
+                                           ) if (eigh_option != 'complex128' or batch_max != 256
+                                                 or float(batch_mb) != 8.0) else {}),
                                   **(dict(bound_readout=readout_reports) if readout_reports else {}),
                                   **(dict(subspace='exact', max_active_channels=max_channels,
                                           max_block_dim=max(1, max_block),

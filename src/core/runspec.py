@@ -508,6 +508,9 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
     然后按单体/两体各自组装。两体的差异只在
     `fields_A/B`、`psi0_A/B/psi0_pair`、`vdd_matrix`、`pair`、`frozen_h_ns`。
     """
+    from .source_fingerprint import guard as _guard_source
+
+    _guard_source('build_run')
     p = params or {}
     mode = int(p.get('dynamic.mode') or 0)
     if mode == 2:
@@ -1000,7 +1003,17 @@ def _result_summary(run, res, top_n=8, want_labels=None):
                    recapture_stderr=res['recapture_stderr'],
                    recapture_time_ns=res['recapture_time_ns'],
                    recapture_n_bound=(None if 'recapture_projection' in res
-                                      else len(res['recapture_energies_mhz'])))
+                                      else (len(res['recapture_energies_mhz'])
+                                            if res.get('recapture_energies_mhz') is not None
+                                            else None)))
+    # Carry the ensemble estimator's own keys through to the card.  Without this
+    # they are computed and then silently dropped (the card only copies keys that
+    # are named here), which is exactly how a "no result" looked earlier tonight.
+    for _key in ('recapture_probability_ensemble', 'recapture_stderr_ensemble',
+                 'recapture_sigma_v_um_per_ns', 'recapture_ensemble',
+                 'recapture_phase_space'):
+        if _key in res:
+            out[_key] = res[_key]
     if 'recapture_projection' in res:
         out['recapture_projection'] = dict(res['recapture_projection'])
     if 'detector' in res:

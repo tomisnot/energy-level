@@ -1,0 +1,58 @@
+"""Source fingerprint guard.
+
+EL runs as a long-lived process (the MCP backend) and the remote devices run a
+*synced copy* of the source.  Both can silently keep using stale code after an
+edit, and the only symptom is a numerically wrong answer — exactly the failure
+mode that cost a day.  This module records the source hash when the package is
+imported and refuses to start a run when the files on disk no longer match,
+i.e. when the process is older than the code.
+"""
+import hashlib
+from pathlib import Path
+
+_ROOT = Path(__file__).resolve().parent          # src/core
+_PACKAGE = _ROOT.parent                          # src
+
+_PATHS = ('core', 'remote_compute')
+_SUFFIX = '.py'
+
+
+def _files():
+    for name in _PATHS:
+        base = _PACKAGE / name if name == 'core' else _PACKAGE.parent / name
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob('*.py')):
+            if '__pycache__' in path.parts:
+                continue
+            yield path
+
+
+def fingerprint():
+    """Hash of every runtime source file, stable across machines."""
+    digest = hashlib.sha256()
+    for path in _files():
+        digest.update(path.relative_to(_PACKAGE.parent).as_posix().encode())
+        digest.update(b'\0')
+        try:
+            digest.update(path.read_bytes())
+        except OSError:
+            digest.update(b'<unreadable>')
+        digest.update(b'\0')
+    return digest.hexdigest()
+
+
+BASELINE = fingerprint()
+
+
+def guard(stage='run'):
+    """Raise when the files on disk changed since this process imported them."""
+    current = fingerprint()
+    if current == BASELINE:
+        return current
+    raise RuntimeError(
+        'EL 进程比源码旧：磁盘指纹 %s… ≠ 进程指纹 %s…。'
+        '改动源码后必须重启 EL（close_software + open_software）再提交；'
+        '远程设备还必须先 `python -m remote_compute sync <device>`，'
+        '否则它会静默跑旧代码（本次拦截发生在此 %s 阶段）。'
+        % (current[:12], BASELINE[:12], stage))
