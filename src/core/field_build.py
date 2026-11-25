@@ -184,6 +184,20 @@ def _spatial_polarization(wave, coefficients, elliptical):
     π 偏振的横向性：不再"只在显式给了 direction 时才检查"。缺省 direction
     是 +z，因此 π 不填方向会得到**纵向**电场——现在统一报错（与显式填 +z
     的行为一致），不再静默产生耦合。σ± 沿 +z 仍合法（缺省即可）。
+
+    ⚠ 主轴角 θ 与方位角 φ 的**同一套约定**（2026-11-25 审查第 8 条补漏）：
+    本函数把「绕 z 的主动旋转 ψ」统一写成
+
+        c_q  →  e^{−i q ψ} c_q      （c_{+1}: e^{−iψ}；c_{−1}: e^{+iψ}）
+
+    （φ 是光束方位的旋转；α=0 时 θ 就是偏振主轴绕 z 的旋转）。
+    这个号是**由旋转不变性测试钉住**的：它必须与 `dipole_q` 的 ARC dme
+    q 相位约定配对，否则"场+原子初态一起绕 z 转"会改变激发概率。
+    而 `static_atom.elliptical_coeffs` 用的是**标准**球基（θ 方向是
+    e^{+i q θ}），所以这里喂 **−θ**：三元组的振幅因子全为实数，故
+    θ→−θ 恰好等于对 (c_{+1},c_0,c_{−1}) 取共轭，即把标准表示变成
+    本代码 d_q 所需的那一套。φ=0/π 或 θ∈{0,90°,180°} 时该变换只是
+    全局相位 ⇒ 现有 STIRAP/DEX（θ=90°）与 840nm 阱（θ=0°）逐位不变。
     """
     from .evolve_grid import spatial_geometry
 
@@ -195,8 +209,9 @@ def _spatial_polarization(wave, coefficients, elliptical):
         direction, _, _ = spatial_geometry(space)
         alpha = np.rad2deg(np.arccos(np.clip(direction[2], -1.0, 1.0)))
         phi = np.arctan2(direction[1], direction[0])
+        # θ 走与 φ 同一套 z 相位约定（见 docstring：喂 −θ ⇔ 取共轭）。
         cp, c0, cm = core.elliptical_coeffs(
-            alpha, float(elliptical.get('theta_deg', 0.0)),
+            alpha, -float(elliptical.get('theta_deg', 0.0)),
             float(elliptical.get('eps_deg', 0.0)))
         coefficients = ((1, cp * np.exp(-1j * phi)), (0, c0),
                         (-1, cm * np.exp(1j * phi)))
@@ -297,7 +312,7 @@ def build_fields_exact(cache, states, waves, *, spatial=False):
             raise ValueError(
                 'build_fields_exact（sambe / mixed 的 kind="exact" 场）不支持'
                 '任意波形——其扩展空间需要**单一载频**，而任意波形无载频概念。'
-                '请把该文件按「光强包络」导入（Wave + 载频，三引擎全支持），'
+                '请把该文件按「场幅包络」导入（Wave + 载频，三引擎全支持），'
                 '或改用「完整驱动」（经 arbitrary_mw_group 走 hard 任意相位路径）。')
         # 偏振 → 球基复系数。旧版只取单个 q，于是 '椭圆偏' 落进
         # `_POL_Q.get(..., 0)` 的默认值 0 = **静默按 π 算**（错的）；现在
@@ -310,9 +325,12 @@ def build_fields_exact(cache, states, waves, *, spatial=False):
                 # 本函数会在 Qt 槽内被调用，异常 = qFatal = 进程崩溃。
                 ell = dict(alpha_deg=0.0, theta_deg=0.0, eps_deg=0.0)
             ell = dict(ell)
+            # θ 走与空间分支**同一套** z 相位约定（见 _spatial_polarization：
+            # 喂 −θ ⇔ 对三元组取共轭，配 `dipole_amplitude` 的 dme q 约定）。
+            # 单 q 对或 θ∈{0,90°} 时只是全局相位 ⇒ 现有配置逐位不变。
             cp, c0, cm = core.elliptical_coeffs(
                 float(ell.get('alpha_deg', 0.0)),
-                float(ell.get('theta_deg', 0.0)),
+                -float(ell.get('theta_deg', 0.0)),
                 float(ell.get('eps_deg', 0.0)))
             _qs = ((1, cp), (0, c0), (-1, cm))
         else:
@@ -491,7 +509,7 @@ def arb_applicability(cache, states, wave, t_end_ns=None):
         warns.append(
             f'文件带宽 f_max≈{fmax:.3g} MHz 低于基组最小偶极跃迁 '
             f'{nu_min:.3g} MHz → 驱动不到任何跃迁（效果为零）。'
-            '若这份文件其实是"光强形状"，请按「光强包络」导入'
+            '若这份文件其实是实测"光强曲线"：先开平方，再按「场幅包络」导入'
             '（保留载频，sambe/mixed/hard 全支持）。')
     if nu_max > MW_MAX_MHZ:
         warns.append(

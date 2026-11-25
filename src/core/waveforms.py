@@ -322,8 +322,8 @@ class ArbitraryWave:
       · 微波场支持任意波形 —— hard 直接支持；**sambe / mixed 选中时会自动
         改道 hard**（src/ui/ui_dynamic.py 有日志提示）。
       · 光学场**不支持**任意波形：无载频 → 不参与光场旋转 → RHS 带 THz
-        相位 → 积分器被钉死。光学只能用 `FileEnv`（光强包络 + 载频），
-        **三款引擎全支持**。
+        相位 → 积分器被钉死。光学只能用 `FileEnv`（场幅包络 + 载频，
+        实测光强曲线须先开平方），**三款引擎全支持**。
 
     ⚠ 旧 `method='arbitrary'`（实验室系相互作用绘景 RK4）与 `build_fields`
     管线已于 t74 归档（src/_archive/evolve_arbitrary.py），不要再引用。

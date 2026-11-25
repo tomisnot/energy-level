@@ -89,11 +89,14 @@ class WavePanel(QWidget):
         b_a.setText('＋任意 ▾')
         b_a.setPopupMode(QToolButton.InstantPopup)
         b_a.setToolTip('从文件导入任意时间形状（txt/csv/dat/npy）。两种语义：\n'
-                       '· 光强包络：文件=光强形状，载频由波形自带 → 三引擎全支持\n'
+                       '· 场幅包络：文件=场幅形状（强度 ∝ env²），载频由波形自带 → 三引擎全支持\n'
                        '· 完整驱动：文件=驱动信号本身（含振荡），无载频 → 仅 hard')
-        act_env = QAction('作为光强包络（配载频）', b_a)
-        act_env.setToolTip('文件给出 0..1 的光强形状，载频另填（默认取基组内\n'
-                           '最小偶极跃迁）。sambe / mixed / hard 全支持，推荐。')
+        act_env = QAction('作为场幅包络（配载频）', b_a)
+        act_env.setToolTip('文件给出 0..1 的**场幅**形状（光强 = intensity·env²），\n'
+                           '载频另填（默认取基组内最小偶极跃迁）。\n'
+                           '⚠ 实测光强曲线（如光电二极管）要先开平方再导入；\n'
+                           '把 0..1 的强度当幅值用会让"强度 50%"变成"幅值 50%"（强度 25%）。\n'
+                           'sambe / mixed / hard 全支持，推荐。')
         act_env.triggered.connect(lambda: self._add('envfile'))
         act_drv = QAction('作为完整驱动（无载频，仅 hard）', b_a)
         act_drv.setToolTip('文件本身就是时域驱动信号（必须含目标跃迁的振荡，\n'
@@ -156,13 +159,13 @@ class WavePanel(QWidget):
         self.changed.emit()
 
     def _add_env_file(self):
-        """＋任意 → 作为**光强包络**：文件给形状，载频另填（保留载频语义）。
+        """＋任意 → 作为**场幅包络**：文件给场幅形状（强度 ∝ env²），载频另填（保留载频语义）。
 
         与「完整驱动」的关键区别：本路径产出普通 `Wave`（载频 + 包络 callable），
         因此 sambe / mixed / hard 三引擎都支持，也不会踩"无载频"那串坑。
         """
         from PyQt5.QtWidgets import QInputDialog, QMessageBox
-        data = self._load_samples('载入光强包络文件')
+        data = self._load_samples('载入场幅包络文件')
         if data is None:
             return
         t, a = data
@@ -705,7 +708,7 @@ class WavePanel(QWidget):
 
             def _reload_env(_e=e, _lb=_fi):
                 from PyQt5.QtWidgets import QMessageBox
-                data = self._load_samples('重新载入光强包络文件')
+                data = self._load_samples('重新载入场幅包络文件')
                 if data is None:
                     return
                 try:
