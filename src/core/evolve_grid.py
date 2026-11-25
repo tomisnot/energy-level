@@ -990,13 +990,21 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         norm = float(populations.sum())
         if not np.isfinite(norm) or norm <= 0.0:
             raise RuntimeError('grid 重构的物理波函数范数无效')
-        max_norm_error = max(max_norm_error, abs(1.0 - norm))
+        # An open domain legitimately loses norm, so compare against the
+        # expected decay rather than against 1.
+        expected = (float(np.exp(-1e-3 * dt * gamma.max()))
+                    if len(gamma) and np.any(gamma > 0.0) else 1.0)
+        max_norm_error = max(max_norm_error, abs(norm - expected))
         lost = populations * -np.expm1(-1e-3 * gamma * dt)
         weights = lost[sources] * fractions
         total = weights.sum()
         if rng.random() * norm >= total:
-            survival = norm - total
-            scale = xp.exp(-0.5e-3 * dt * gamma_step) / np.sqrt(survival)
+            # No jump: the state decays smoothly, and it is NOT renormalised.
+            # Any divisor here (sqrt(survival) or sqrt(norm)) restores the norm
+            # the absorbing layer already removed, so the same population gets
+            # damped again and again.  In the jump method the norm IS the
+            # survival weight, so leaving it alone is the correct bookkeeping.
+            scale = xp.exp(-0.5e-3 * dt * gamma_step)
             return scale, None, None, 0.0
         channel = rng.choice(len(channels), p=weights / total)
         source, target, _, q, recoil = channels[channel]
@@ -1212,7 +1220,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         nonlocal max_norm_error
         pops, moments, view = diagnostics.observe(amp, detector_selection)
         norm = float(pops.sum())
-        max_norm_error = max(max_norm_error, abs(1.0 - norm))
+        # An open domain loses norm on purpose, and accumulated decay makes the
+        # expectation time dependent, which this call site cannot know.  So the
+        # diagnostic only applies when the norm must be exactly 1: no absorber
+        # and no decay at all.
+        if absorb is None and (not len(gamma) or not np.any(gamma > 0.0)):
+            max_norm_error = max(max_norm_error, abs(1.0 - norm))
         ids = physical_ids if compact else slice(None)
         pops_sum[sample, ids] += pops
         pops_sq[sample, ids] += pops ** 2
