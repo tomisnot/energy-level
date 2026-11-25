@@ -108,6 +108,8 @@ def describe_elementary(result, model=None):
     _append(descriptors, result, 'recapture_probability_ensemble', 'bound_state_probability', ())
     _append(descriptors, result, 'recapture_stderr_ensemble', 'standard_error', ())
     _append(descriptors, result, 'recapture_sigma_v_um_per_ns', 'velocity_spread_um_per_ns', ())
+    _append(descriptors, result, 'recapture_mean_k_per_um', 'mean_wave_vector_per_um', ())
+    _append(descriptors, result, 'absorbed_fraction', 'escaped_norm_fraction', ())
     _append(descriptors, result, 'recapture_projection.lower', 'spectral_probability_lower_bound', ())
     _append(descriptors, result, 'recapture_projection.upper', 'spectral_probability_upper_bound', ())
     _append(descriptors, result, 'recapture_projection.absolute_error', 'spectral_probability_error', ())
