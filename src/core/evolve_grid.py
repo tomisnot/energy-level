@@ -85,8 +85,39 @@ def grid_from_spec(spec):
     kin = (hbar * 1e6) ** 2 / (2.0 * mass) / h / 1e6
     kin3 = (kin * (kx[:, None, None] ** 2 + ky[None, :, None] ** 2
                    + kz[None, None, :] ** 2))
+    # Absorbing layer: the FFT grid is periodic, so an atom that leaves the box
+    # comes back in on the other side and would be judged "still trapped".  A
+    # quadratic complex-absorbing layer near each wall makes the domain open,
+    # which is what the experiment does.  ``absorber_frac`` is the fraction of
+    # each half-axis used by the layer (0 disables it, the historical behaviour).
+    frac = float(s.get('absorber_frac', 0.15) or 0.0)
+    depth = float(s.get('absorber_optical_depth', 12.0) or 0.0)
+    ref = float(s.get('absorber_ref_mm_s', 20.0) or 20.0) * 1e-3 * 1e-3   # mm/s -> um/ns
+    absorb = None
+    if frac > 0.0 and depth > 0.0:
+        if not 0.0 < frac < 1.0:
+            raise ValueError('dynamic.external.absorber_frac 须在 (0,1)')
+        rate = []
+        # Distance from each axis's own centre, so the layer hugs every wall and
+        # nothing else.  (Comparing a distance-to-wall against a distance-from-centre
+        # threshold would put the absorber in the middle of the box.)
+        for axis, centre, half in ((x, 0.0, Lx / 2.0),
+                                   (y, 0.0, Ly / 2.0),
+                                   (z, 0.5 * (zmin + zmax), 0.5 * (zmax - zmin))):
+            dist = np.abs(axis - centre)
+            outer = half
+            width = frac * outer
+            start = outer - width
+            # W = A*((d-start)/width)^2 ; A chosen so an atom crossing at ``ref``
+            # accumulates ``depth`` in the exponent over the whole layer.
+            scale = 3.0 * depth * ref / max(width, 1e-12)
+            rate.append(np.where(dist > start,
+                                 scale * ((dist - start) / width) ** 2, 0.0))
+        absorb = (rate[0][:, None, None] + rate[1][None, :, None]
+                  + rate[2][None, None, :])
     return dict(nx=nx, ny=ny, nz=nz, dx=dx, dy=dy, dz=dz, dv=dx * dy * dz,
-                x=x, y=y, z=z, kx=kx, ky=ky, kz=kz, kin3=kin3, kinetic_coefficient=kin, mass_kg=mass)
+                x=x, y=y, z=z, kx=kx, ky=ky, kz=kz, kin3=kin3, kinetic_coefficient=kin,
+                mass_kg=mass, absorb=absorb)
 
 
 def spatial_geometry(space):
@@ -561,6 +592,10 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     nx, ny, nz = shape = tuple(g['n' + a] for a in 'xyz')
     x, y, z = coordinates = tuple(g[a] for a in 'xyz')
     dv = g['dv']
+    # Absorbing layer (see grid_from_spec).  ``None`` keeps the historical
+    # periodic-box behaviour bit for bit.
+    absorb = g.get('absorb')
+    absorbed_norm = [0.0]
     n = len(states)
     detector = (GridDetector(ext['detector'], g, states)
                 if ext.get('detector') is not None else None)
@@ -658,6 +693,11 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     @lru_cache(maxsize=2)
     def half_kick(dt):
         return _cast(xp.exp((-0.5j * CONV * dt) * kinetic), dtype)
+
+    @lru_cache(maxsize=4)
+    def absorb_step(dt):
+        # Real damping factor of the absorbing layer (exponent = rate[1/ns]*dt).
+        return _cast(xp.exp(-dt * absorb[..., None]), dtype)
 
     @lru_cache(maxsize=2)
     def internal_phase(dt):
@@ -1261,19 +1301,42 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                             block_steps = ()
                     active_before = active
                     driven = bool(active and block_steps)
-                    position_step = not fast or spatial_blocks
+                    position_step = not fast or spatial_blocks or absorb is not None
                 else:
-                    position_step = not fast or any(
+                    position_step = not fast or absorb is not None or any(
                         value and profile is not None for value, profile in zip(envs, profiles))
                 kick = half_kick(propagator_dt)
                 psi_k *= kick
                 if not driven:
                     psi_k *= internal_phase(propagator_dt)
+                    if absorb is not None:
+                        # No field is active, so the step never leaves k space and
+                        # the layer would be skipped.  Damp explicitly (first order
+                        # in dt; verified by halving dt).
+                        psi_x = ifft(psi_k, axes=SPATIAL_AXES)
+                        if not fast:
+                            change_gauge(psi_x, inverse=True)
+                        damp = absorb_step(propagator_dt)
+                        before = float(xp.sum(xp.abs(psi_x) ** 2) * dv)
+                        psi_x *= damp
+                        absorbed_norm[0] += before - float(xp.sum(xp.abs(psi_x) ** 2) * dv)
+                        if not fast:
+                            change_gauge(psi_x)
+                        psi_k = fft(psi_x, axes=SPATIAL_AXES)
                 elif position_step:
                     psi_x = ifft(psi_k, axes=SPATIAL_AXES)
                     if not fast:
                         change_gauge(psi_x, inverse=True)
+                    if absorb is not None:
+                        damp = absorb_step(propagator_dt)
+                        before = float(xp.sum(xp.abs(psi_x) ** 2) * dv)
+                        psi_x *= damp
+                        absorbed_norm[0] += before - float(xp.sum(xp.abs(psi_x) ** 2) * dv)
                     psi_x = propagate_local(psi_x, envs, propagator_dt)
+                    if absorb is not None:
+                        before = float(xp.sum(xp.abs(psi_x) ** 2) * dv)
+                        psi_x *= damp
+                        absorbed_norm[0] += before - float(xp.sum(xp.abs(psi_x) ** 2) * dv)
                     if not fast:
                         change_gauge(psi_x)
                     psi_k = fft(psi_x, axes=SPATIAL_AXES)
@@ -1393,6 +1456,9 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         # verify the momentum channel against an analytic photon recoil.
         trap_result.update(recapture_mean_k_per_um=[
             float(v) for v in phase_space_k.mean(axis=0)])
+        # Norm removed by the absorbing layer: an open domain means this is
+        # escaped population, and it must not be silently missing from the books.
+        trap_result.update(absorbed_fraction=float(absorbed_norm[0]))
         trap_result.update(recapture_sigma_v_um_per_ns=[
             float(v) for v in (np.sqrt(np.maximum(phase_space_k.var(axis=0), 0.0))
                                * (HBAR / g['mass_kg']) * 1e3)])
