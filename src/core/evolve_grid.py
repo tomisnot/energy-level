@@ -1,11 +1,14 @@
 # -*- coding: utf-8 -*-
 """单原子三维外态。Sambe 光场、FFT 动能和逐轨迹辐射跳跃。"""
 from functools import lru_cache, partial
+import os
 
 import numpy as np
 import scipy.sparse as sp
 from scipy import fft as sfft
 from scipy.constants import c, h, k
+
+_DEBUG_K = bool(os.environ.get('EL_DEBUG_K'))   # 临时：定位动量读出的 8 倍差
 
 from .calibrated_readout import CalibratedReadout
 from .evolve_util import CONV, as_vector
@@ -1088,26 +1091,42 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 # (searchsorted on label indices returns the wrong columns).
                 cols = np.where(np.isin(physical_ids, cols))[0]
             density = np.sum(np.abs(amp_host[..., cols]) ** 2, axis=-1)
-            # The capture test needs this trajectory's *actual* mean velocity, not
-            # the initial thermal sample: STIRAP/DEX recoil moves it.  The first
-            # moment of the momentum distribution is enough (no phase needed).
-            selected = amp_host[..., cols]
-            spectrum = np.abs(np.fft.fftn(selected, axes=(0, 1, 2))) ** 2
+            # Velocity must be read off the WHOLE state (the atom may sit in an
+            # untrapped internal state); only the position density is restricted
+            # to the recapturable labels.  The stored state is in the momentum
+            # gauge, which took out exp(-i recoil_c r) per channel, so the lab
+            # momentum is (FFT momentum) + recoil_c channel by channel.
+            spectrum = np.abs(np.fft.fftn(amp_host, axes=(0, 1, 2))) ** 2
             total = spectrum.sum()
+            recoil_all = np.asarray(shift[ids] if compact else shift, dtype=float)
             k_mean = []
+            k_gauge_list = []
+            recoil_weighted = []
             for axis_index, axis, npts in zip(range(3), 'xyz',
                                               (shape[0], shape[1], shape[2])):
-                freq = np.fft.fftfreq(npts, d=g['d' + axis])
-                # spectrum keeps the internal-state axis last; collapse it too.
-                axes_out = tuple(i for i in range(3) if i != axis_index) + (-1,)
-                marginal = spectrum.sum(axis=axes_out)
-                k_mean.append(float((marginal * freq).sum() / total) if total > 0 else 0.0)
-            # The engine works in a gauge that tracks the mean momentum, so the
-            # first moment of psi is ~0 by construction.  The launch momentum is
-            # what the capture test needs (plus any recoil already in the state).
-            v_now = (trajectory_k[trajectory] if trajectory_k is not None
-                     else np.asarray(k_mean))
-            phase_space_k[trajectory] = np.asarray(v_now, dtype=float)
+                # fftfreq gives spatial FREQUENCY (cycles/um); the physics, and
+                # ``shift``, use the angular wavenumber (rad/um) = 2*pi*freq.
+                freq = 2.0 * np.pi * np.fft.fftfreq(npts, d=g['d' + axis])
+                axes_out = tuple(i for i in range(3) if i != axis_index)
+                marginal = spectrum.sum(axis=axes_out)          # (npts, ncols)
+                if total > 0:
+                    k_gauge = float((marginal * freq[:, None]).sum() / total)
+                    k_gauge_list.append(k_gauge)
+                    weights = marginal.sum(axis=0) / total
+                    weighted = float((weights * recoil_all[:, axis_index]).sum())
+                    recoil_weighted.append(weighted)
+                    k_lab = k_gauge + weighted
+                else:
+                    k_lab = 0.0
+                k_mean.append(k_lab)
+            if _DEBUG_K and trajectory == 0:
+                print('[dbg] record: k_gauge=%s  recoil_weighted=%s  k_lab=%s  (k_max=%.1f /um)'
+                      % (np.round(np.asarray(k_gauge_list), 3),
+                         np.round(np.asarray(recoil_weighted), 3),
+                         np.round(np.asarray(k_mean), 3),
+                         np.pi / g['dx']))
+            v_now = np.asarray(k_mean, dtype=float)
+            phase_space_k[trajectory] = v_now
             phase_space_samples[trajectory] = phase_space.estimate(
                 density, dv, velocity_k_per_um=np.asarray(v_now),
                 kinetic_coefficient=g['kinetic_coefficient'])
@@ -1169,6 +1188,9 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 initial[..., center] = xp.asarray(preparation[selected_mode], dtype=dtype)
         elif thermal_k:
             sampled_k = rng.normal(scale=thermal_k, size=3)
+            if _DEBUG_K and trajectory == 0:
+                print('[dbg] thermal_k=%.4f /um  sampled_k=%s /um'
+                      % (float(thermal_k), np.round(np.asarray(sampled_k), 3)))
             initial *= xp.asarray(np.exp(1j * _dot_grid(sampled_k, coordinates)),
                                   dtype=dtype)[..., None]
             if trajectory_k is not None:
@@ -1340,9 +1362,10 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         # resolve the few-percent tail that decides the recapture fraction.
         from .grid_phase_space import ensemble_capture
 
-        # Launch spread plus the recoil variance actually accumulated by the
-        # jumps.  The latter is what makes heating visible at all.
-        spread = phase_space_k.var(axis=0) + float(recoil_var.mean())   # 1/um^2
+        # phase_space_k now holds each trajectory's LAB mean momentum (read off
+        # its wavefunction, gauge shift restored), so this variance already
+        # contains both the thermal spread and the accumulated recoil.
+        spread = phase_space_k.var(axis=0)                              # 1/um^2
         # v[um/ns] = (hbar/m) * k[1/m] * 1e-3 and k[1/m] = k[1/um] * 1e6, so the
         # combined factor is 1e3 — using 1e-3 made the spread 1e9 too small.
         sigma_v = np.sqrt(np.maximum(spread, 0.0)) * (HBAR / g['mass_kg']) * 1e3
