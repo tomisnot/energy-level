@@ -254,6 +254,7 @@ class _Grid2Run:
                                                                       self.ids)])
             waves.append((plus, plus.conj().T.copy(), profile))
         self.kernel = LocalKernel(self.space, geo['diag'][self.ids], waves, ext)
+        self._internal_cache = {}
         self.detector = None
         if ext.get('detector') is not None:
             # 判据（区域 + 内态白名单 → 切片）直接复用 grid_detector.GridDetector，
@@ -769,6 +770,14 @@ class _Grid2Run:
         return psi, psi_x, jumped_mask
 
     # -- 单步 --------------------------------------------------------
+    def _internal_phase(self, dt_key):
+        """exp(-i·c·dt·E_internal)，按 dt 缓存（内态对角与时间无关）。"""
+        got = self._internal_cache.get(dt_key)
+        if got is None:
+            got = torch.exp(-1j * (CONV * float(dt_key)) * self.kernel.diag_t)
+            self._internal_cache = {dt_key: got}
+        return got
+
     def _step_once(self, psi, dt, tv):
         """走一个完整分裂步；返回张量（可能原地改过 ``psi``）。
 
@@ -801,7 +810,7 @@ class _Grid2Run:
                                                  space.K), dim=(1, 2, 3))
                 del psi_x, flat
         else:
-            internal = torch.exp(-1j * (CONV * key_dt) * kernel.diag_t)
+            internal = self._internal_phase(key_dt)
             if space.has_absorber():
                 psi_x = torch.fft.ifftn(psi, dim=(1, 2, 3))
                 damp = space.damp_flat(key_dt).view(1, *self.shape, 1)
