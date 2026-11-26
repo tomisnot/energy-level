@@ -255,6 +255,9 @@ class _Grid2Run:
             waves.append((plus, plus.conj().T.copy(), profile))
         self.kernel = LocalKernel(self.space, geo['diag'][self.ids], waves, ext)
         self._internal_cache = {}
+        _flag = (ext or {}).get('timing')
+        self._timing = bool(_flag)
+        self._t_acc = {}
         self.detector = None
         if ext.get('detector') is not None:
             # 判据（区域 + 内态白名单 → 切片）直接复用 grid_detector.GridDetector，
@@ -786,12 +789,22 @@ class _Grid2Run:
         ``norm_drift`` 去报，二者不混。
         """
         space, kernel = self.space, self.kernel
+        _tm = None
+        if self._timing:
+            import time as _time
+            _tm = _time.perf_counter
+            acc = self._t_acc
+            def _mark(k, t0):
+                acc[k] = acc.get(k, 0.0) + (_time.perf_counter() - t0)
+            _t0 = _tm()
         self._lost_step.zero_()
         envs = _floored(tuple(_envelope(wf, tv) for wf in self.waveforms),
                         self.ENV_FLOOR)
         driven = any(envs)
         key_dt = float(format(dt, '.14g'))
         space.apply_kick(psi, key_dt)
+        if _tm is not None:
+            _mark('kick', _t0); _t0 = _tm()
         if driven:
             damp = space.damp_flat(key_dt) if space.has_absorber() else None
             if kernel.uniform:
@@ -810,6 +823,8 @@ class _Grid2Run:
                                                  space.K), dim=(1, 2, 3))
                 del psi_x, flat
         else:
+            if _tm is not None:
+                _mark('driven_or_local', _t0); _t0 = _tm()
             internal = self._internal_phase(key_dt)
             if space.has_absorber():
                 psi_x = torch.fft.ifftn(psi, dim=(1, 2, 3))
@@ -821,9 +836,13 @@ class _Grid2Run:
                 psi_x.mul_(internal.view(1, 1, 1, 1, space.K))
                 psi = torch.fft.fftn(psi_x, dim=(1, 2, 3))
                 del psi_x
+                if _tm is not None:
+                    _mark('fft_roundtrip+damp+lost', _t0); _t0 = _tm()
             else:
                 psi.mul_(internal.view(1, 1, 1, 1, space.K))
         space.apply_kick(psi, key_dt)
+        if _tm is not None:
+            _mark('kick2', _t0)
         return psi
 
     def _anchor(self, psi, tracked):
@@ -1169,7 +1188,12 @@ class _Grid2Run:
         result = dict(
             t=t, pops=pops, states=self.states, method='grid2',
             backend='grid2-torch-batched',
-            loss=loss, psi_phys=psi_final, psi_all=psi_all,
+            loss=loss,
+            # 波函数只在显式要求时返回：它是 (dim, nx, ny, nz) 的整块数组，
+            # 48^3/dim=32 就是 54 MB，随结果搬回客户端会主导整个运行时长
+            # （实测引擎本身 1.6 s、搬运 117 s）。旧引擎同样只在 keep_psi 时给。
+            psi_phys=psi_final if self.ext.get('keep_psi') else None,
+            psi_all=psi_all,
             pops_err=pops_err, warnings=self.warnings,
             observables=dict(
                 z_mean_um=mean[:, 0], k_mean_per_um=mean[:, 1],
@@ -1241,6 +1265,13 @@ class _Grid2Run:
                     n_traj, self.n_jumps,
                     int(self.ext.get('traj_batch') or min(n_traj, 16)),
                     time.perf_counter() - start))
+        if self._timing and self._t_acc:
+            _tot = sum(self._t_acc.values()) or 1.0
+            _parts = ['%s=%.3fs(%.0f%%)' % (k, v, 100.0 * v / _tot)
+                      for k, v in sorted(self._t_acc.items(), key=lambda kv: -kv[1])]
+            print('[grid2-timing] 步循环 %.3f s | 全run %.1f s | %s' % (_tot,
+                                                              time.perf_counter() - start, '  '.join(_parts),
+                                                      ), flush=True)
         return result
 
 
