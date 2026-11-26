@@ -88,7 +88,7 @@ _ENGINE_TABLE = {
     # 外态（z 一维网格）：内态 + 质心运动，与其它单体引擎同一条 H（无 RWA）
     ('grid', 'single'): ('.evolve_grid', 'evolve_grid'),
     # grid2：单体三维外态的 torch 批处理版（初态/读出 torch 原生）
-    ('grid2', 'single'): ('grid2.engine', 'evolve_grid2'),
+    ('grid2', 'single'): ('src.core.grid2.engine', 'evolve_grid2'),
     ('hard', 'pair'): ('.hard', 'evolve_hard_pair'),
     # 平衡态产品入口（manybody.eq_engine）：method 即请求量，走 eq_route 路由到
     # ed/gpu-batch/lanczos/kpm/dmrg。spec['equilibrium']=True 时由 evolve_run 旁路。

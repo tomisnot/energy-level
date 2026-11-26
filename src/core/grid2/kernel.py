@@ -307,7 +307,7 @@ class LocalKernel:
         self._matrix_cache = {key: W}
         return W
 
-    def step_uniform(self, psi, envs, dt, damp_flat=None):
+    def step_uniform(self, psi, envs, dt, damp_flat=None, lost=None):
         """逐点 ``W·psi``（即 psi @ Wᵀ），再逐点乘 exp(-W dt)。
 
         整块一次 gemm：实测按格点分块会把每个 gemm 变成 (B,512,102)×(102,102)
@@ -323,11 +323,16 @@ class LocalKernel:
         else:
             out = torch.matmul(psi, W.transpose(-1, -2))
         if damp_flat is not None:
+            if lost is not None:
+                # 吸收的**确定**损失：Σ|ψ|²(1-e^{-2Wdt})·dv（作用前算，不掺 FFT 漂移）
+                lost += ((out.real ** 2 + out.imag ** 2)
+                         * (1.0 - damp_flat.view(-1, 1) ** 2)).sum(dim=(1, 2)) \
+                    * self.space.dv
             out.mul_(damp_flat.view(-1, 1))
         return out
 
     # -- 空间轮廓：逐格点对角化，轨迹维在 eigh 之外 ----------------
-    def step_spatial(self, psi, envs, dt, damp_flat=None):
+    def step_spatial(self, psi, envs, dt, damp_flat=None, lost=None):
         B = psi.shape[0]
         P = psi.shape[1]
         K = self.K
@@ -354,6 +359,11 @@ class LocalKernel:
                 phase = phase * damp_flat[lo:hi].unsqueeze(-1)
             # V†psi → 相位 → V·(...)。用 einsum 写死下标，避免 matmul 把
             # (B,c,1,K) 与 (c,K,K) 的批维按右对齐广播成 (B,c,c)。
+            if damp_flat is not None and lost is not None:
+                lost += ((flat[:, lo:hi, :].real ** 2
+                          + flat[:, lo:hi, :].imag ** 2)
+                         * (1.0 - damp_flat[lo:hi].view(-1, 1) ** 2)).sum(dim=(1, 2)) \
+                    * self.space.dv
             coeff = torch.einsum('cjk,bcj->bck', vectors.conj(), flat[:, lo:hi, :])
             coeff = coeff * phase
             flat[:, lo:hi, :] = torch.einsum('cjk,bck->bcj', vectors, coeff)

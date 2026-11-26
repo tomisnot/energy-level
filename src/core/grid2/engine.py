@@ -250,11 +250,21 @@ class _Grid2Run:
                                                                       self.ids)])
             waves.append((plus, plus.conj().T.copy(), profile))
         self.kernel = LocalKernel(self.space, geo['diag'][self.ids], waves, ext)
+        self.detector = None
+        if ext.get('detector') is not None:
+            # 判据（区域 + 内态白名单 → 切片）直接复用 grid_detector.GridDetector，
+            # 这里只把它变成 torch 切片求和。
+            from src.core.grid_detector import GridDetector
+            self.detector = GridDetector(ext['detector'], g, self.states)
+            cols = self.detector.selection(self.recon.physical_ids)
+            self.det_columns = cols[0]
+            self.det_region = tuple(cols[1:])
 
         self.gamma_t = torch.as_tensor(np.asarray(self.gamma, float),
                                        dtype=self.space.real, device=self.device)
 
         self.norm_guard = bool(ext.get('norm_guard', True))
+        self.norm_track = bool(ext.get('norm_track', True))
         self.norm_every = max(1, int(ext.get('norm_guard_every', 20)))
         self._readouts()
         if self.n_chan and self.gamma.max() * self._dt_max() * 1e-3 > 0.1:
@@ -268,8 +278,7 @@ class _Grid2Run:
     def _refuse_unimplemented(self):
         """把"另一套判据/另一套账目"的入口显式拒绝，绝不静默。"""
         ext = self.ext
-        for key, what in (('detector', 'detector 读出（投影算符判据）'),
-                          ('fluorescence', '荧光账目'),
+        for key, what in (('fluorescence', '荧光账目'),
                           ('calibrated_readout', '标定读出')):
             if ext.get(key) is not None:
                 raise NotImplementedError(
@@ -757,8 +766,14 @@ class _Grid2Run:
 
     # -- 单步 --------------------------------------------------------
     def _step_once(self, psi, dt, tv):
-        """走一个完整分裂步；返回张量（可能原地改过 ``psi``）。"""
+        """走一个完整分裂步；返回张量（可能原地改过 ``psi``）。
+
+        吸收损失在这里按 ``Σ|ψ|²(1−e^{−2Wdt})·dv`` **直接算**（作用前），累加进
+        ``self._lost_step``：这样 ``tracked`` 只含物理损失，FFT 往返的漂移留给
+        ``norm_drift`` 去报，二者不混。
+        """
         space, kernel = self.space, self.kernel
+        self._lost_step.zero_()
         envs = _floored(tuple(_envelope(wf, tv) for wf in self.waveforms),
                         self.ENV_FLOOR)
         driven = any(envs)
@@ -769,13 +784,15 @@ class _Grid2Run:
             if kernel.uniform:
                 # 逐点同一矩阵 ⇒ 在动量空间直接作用（与旧引擎的 uniform 路一致）
                 flat = psi.reshape(psi.shape[0], -1, space.K)
-                flat = kernel.step_uniform(flat, envs, key_dt, damp)
+                flat = kernel.step_uniform(flat, envs, key_dt, damp,
+                                           lost=self._lost_step)
                 psi = flat.reshape(psi.shape[0], *self.shape, space.K)
             else:
                 # 空间轮廓是位置的函数 ⇒ 必须在位置空间作用
                 psi_x = torch.fft.ifftn(psi, dim=(1, 2, 3))
                 flat = psi_x.reshape(psi.shape[0], -1, space.K)
-                flat = kernel.step_spatial(flat, envs, key_dt, damp)
+                flat = kernel.step_spatial(flat, envs, key_dt, damp,
+                                           lost=self._lost_step)
                 psi = torch.fft.fftn(flat.reshape(psi.shape[0], *self.shape,
                                                  space.K), dim=(1, 2, 3))
                 del psi_x, flat
@@ -783,7 +800,11 @@ class _Grid2Run:
             internal = torch.exp(-1j * (CONV * key_dt) * kernel.diag_t)
             if space.has_absorber():
                 psi_x = torch.fft.ifftn(psi, dim=(1, 2, 3))
-                psi_x.mul_(space.damp_flat(key_dt).view(1, *self.shape, 1))
+                damp = space.damp_flat(key_dt).view(1, *self.shape, 1)
+                self._lost_step += ((psi_x.real ** 2 + psi_x.imag ** 2)
+                                    * (1.0 - damp ** 2)).sum(dim=(1, 2, 3, 4)) \
+                    * space.dv
+                psi_x.mul_(damp)
                 psi_x.mul_(internal.view(1, 1, 1, 1, space.K))
                 psi = torch.fft.fftn(psi_x, dim=(1, 2, 3))
                 del psi_x
@@ -791,6 +812,15 @@ class _Grid2Run:
                 psi.mul_(internal.view(1, 1, 1, 1, space.K))
         space.apply_kick(psi, key_dt)
         return psi
+
+    def _anchor(self, psi, tracked):
+        """把状态重标到 ``sqrt(tracked)``（只清数值漂移，物理不动）。
+
+        采样前也调一次：否则报告出来的布居/RR 会带着"上一次重标以来"的漂移。
+        """
+        n_now = self._norm_k(psi)
+        scale = torch.sqrt(tracked / n_now.clamp_min(1e-300))
+        return psi * scale.view(-1, 1, 1, 1, 1)
 
     def _norm_book(self, psi, n_prev, absorbed, drift, tracked, jumped, step):
         """物理范数账本：吸收是确定损失，FFT 往返漂移是纯数值 —— 分开记。
@@ -804,19 +834,16 @@ class _Grid2Run:
             live = ~torch.as_tensor(jumped, device=self.device)
         else:
             live = None
-        if live is None:
-            d = (n_prev - n_now).clamp_min(0.0)
-            diff = (n_now - tracked).abs()
-        else:
-            d = torch.where(live, (n_prev - n_now).clamp_min(0.0),
-                            torch.zeros_like(n_now))
-            diff = torch.where(live, (n_now - tracked).abs(),
-                               torch.zeros_like(n_now))
+        d = self._lost_step.to(torch.float64)
+        diff = (n_now - tracked).abs()
+        if live is not None:
+            d = torch.where(live, d, torch.zeros_like(d))
+            diff = torch.where(live, diff, torch.zeros_like(diff))
         absorbed = absorbed + d
         tracked = 1.0 - absorbed
         drift = torch.maximum(drift, diff)
         n_prev = torch.where(live, n_now, tracked) if live is not None else n_now
-        if int(step) % self.norm_every == 0:
+        if self.norm_guard and int(step) % self.norm_every == 0:
             scale = torch.sqrt(tracked / n_now.clamp_min(1e-300))
             psi = psi * scale.view(-1, 1, 1, 1, 1)
             n_prev = tracked
@@ -874,6 +901,9 @@ class _Grid2Run:
         self.ps_k = (torch.zeros((n_traj, 3), dtype=f64, device=dev)
                      if self.recapture_mode == 'phase_space' else None)
         self.absorbed_t = torch.zeros(n_traj, dtype=f64, device=dev)
+        if self.detector is not None:
+            self.detected_sum = torch.zeros(n_samples, dtype=f64, device=dev)
+            self.detected_sq = torch.zeros(n_samples, dtype=f64, device=dev)
         self.drift_t = torch.zeros(n_traj, dtype=f64, device=dev)
         self.measured_t = torch.zeros(n_traj, dtype=f64, device=dev)
         self.recapture_bounds = (np.zeros((n_traj, 2))
@@ -901,11 +931,14 @@ class _Grid2Run:
             drift_b = torch.zeros(B, dtype=torch.float64, device=self.device)
             tracked_b = torch.ones(B, dtype=torch.float64, device=self.device)
             step_global = 0
+            self._lost_step = torch.zeros(B, dtype=torch.float64,
+                                          device=self.device)
             last_boundary = float(t[0])
             next_sample = 0
             while (next_sample < n_samples
                    and abs(t[next_sample] - t[0]) <= tol_sample * max(1.0, abs(t[0]))):
-                self._sample(next_sample, psi, t[0], local, alive, recapture,
+                psi0 = (self._anchor(psi, tracked_b) if self.norm_guard else psi)
+                self._sample(next_sample, psi0, t[0], local, alive, recapture,
                              keep_final, psi_all)
                 if next_sample == n_samples - 1:
                     psi_final = self._snapshot(psi, t[0])
@@ -922,7 +955,7 @@ class _Grid2Run:
                     if self.n_chan:
                         psi, _psi_x, jumped = self._dissipate(
                             psi, step_dt, alive, lost_at, rng_b, boundary)
-                    if self.norm_guard:
+                    if self.norm_track:
                         psi, n_prev, absorbed_b, drift_b, tracked_b = self._norm_book(
                             psi, n_prev, absorbed_b, drift_b, tracked_b,
                             jumped, step_global)
@@ -938,6 +971,8 @@ class _Grid2Run:
                             sample_psi = self._step_once(
                                 psi.clone(), remain, 0.5 * (last_boundary + t_s))
                         final = next_sample == n_samples - 1
+                        if self.norm_guard:
+                            sample_psi = self._anchor(sample_psi, tracked_b)
                         self._sample(next_sample, sample_psi, t_s, local, alive,
                                      recapture, keep_final, psi_all, final=final)
                         if final:
@@ -961,7 +996,7 @@ class _Grid2Run:
                                   device=self.device)
             self.absorbed_t[idx] = absorbed_b
             self.drift_t[idx] = drift_b
-            self.measured_t[idx] = norms
+            self.measured_t[idx] = norms.to(torch.float64)
             for b in range(B):
                 final_norm[lo_traj + b] = (float(tracked_b[b]) if alive[b]
                                            else 0.0)
@@ -980,7 +1015,7 @@ class _Grid2Run:
         没有衰变时，整条步循环里没有任何 ``.cpu()``/``.item()`` —— 这与旧引擎
         "每步一次 host 归约"是主要的差别（见 ``--sync`` 的计数）。
         """
-        pops, moments, amp = self._record(psi, tv)
+        pops, moments, amp, detected = self._record(psi, tv)
         dev = self.device
         w = torch.as_tensor(np.asarray(alive, np.float64), dtype=torch.float64,
                             device=dev)
@@ -990,6 +1025,11 @@ class _Grid2Run:
         cols = torch.as_tensor(np.asarray(local, np.int64), dtype=torch.long,
                                device=dev)
         self.k_by_traj[cols, index] = moments[:, 1] * w
+        if detected is not None:
+            # 与旧引擎同义：概率 = 区域/内态内的布居 / 该轨迹的范数
+            norm = pops.sum(dim=1).clamp_min(1e-300)
+            self.detected_sum[index] += (detected / norm * w).sum()
+            self.detected_sq[index] += ((detected / norm * w) ** 2).sum()
         if recapture is not None and final:
             if self.recapture_mode == 'phase_space':
                 values, momenta = self._phase_space_values(amp)
@@ -1015,7 +1055,17 @@ class _Grid2Run:
         # 直接用 observe 的 (B, len(physical_ids)) 会在累积时被广播成整行。
         pops = self._pops(amp).to(torch.float64)
         _pops_cols, moments = self.obs.observe(amp3)
-        return pops, moments, amp
+        detected = None
+        if self.detector is not None:
+            view = amp3[:, self.det_region[0], self.det_region[1],
+                        self.det_region[2], :]
+            if self.det_columns != slice(None):
+                view = view[..., torch.as_tensor(np.asarray(self.det_columns),
+                                                 dtype=torch.long,
+                                                 device=self.device)]
+            detected = (view.real ** 2 + view.imag ** 2).sum(dim=(1, 2, 3, 4)) \
+                * self.dv
+        return pops, moments, amp, detected
 
     def _snapshot(self, psi, tv):
         """末态 ``(n, nx, ny, nz)``（整个 run 唯一一次 device→host 的大搬运）。"""
@@ -1130,6 +1180,13 @@ class _Grid2Run:
                 grid2=self.space.report(),
                 **(dict(bound_readout=self.readout_reports)
                    if self.readout_reports else {})))
+        if self.detector is not None:
+            detection = (self.detected_sum / n_traj).cpu().numpy()
+            detected_sq = (self.detected_sq / n_traj).cpu().numpy()
+            variance = np.maximum(detected_sq - detection ** 2, 0.0)
+            result['detector'] = dict(
+                probability=detection,
+                stderr=(np.sqrt(variance / (n_traj - 1)) if n_traj > 1 else None))
         if recapture is not None:
             result.update(
                 recapture_probability=float(recapture.mean()),
