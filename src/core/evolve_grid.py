@@ -11,7 +11,8 @@ from scipy.constants import c, h, k
 import time as _time
 
 _DEBUG_K = bool(os.environ.get('EL_DEBUG_K'))
-_DEBUG_TIMING = bool(os.environ.get('EL_DEBUG_TIMING'))   # 临时：定位动量读出的 8 倍差
+_DEBUG_TIMING = bool(os.environ.get('EL_DEBUG_TIMING'))
+_DEBUG_PS = bool(os.environ.get('EL_DEBUG_PS'))   # 临时：定位动量读出的 8 倍差
 
 from .calibrated_readout import CalibratedReadout
 from .evolve_util import CONV, as_vector
@@ -767,6 +768,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     # the same order as the rest of the splitting).
     absorb_every = max(1, int(ext.get('absorber_every', 1) or 1))
     absorb_count = [0]
+    phase_space_debug = [] if _DEBUG_PS else None
     prof = {}
 
     def _sync():
@@ -1343,6 +1345,12 @@ def evolve_grid(states, fields, psi0, t_grid, *,
             phase_space_samples[trajectory] = phase_space.estimate(
                 density, dv, velocity_k_per_um=np.asarray(v_now),
                 kinetic_coefficient=g['kinetic_coefficient'])
+            if _DEBUG_PS:
+                phase_space_debug.append(dict(
+                    traj=int(trajectory),
+                    k=[float(v) for v in np.atleast_1d(v_now)],
+                    rr=float(phase_space_samples[trajectory]),
+                    norm=float(np.sum(density) * dv)))
         if projector is not None:
             ids_readout = physical_ids if compact else np.arange(n)
             probability, bounds, scan = projector.estimate(amp_host, ids_readout, norm)
@@ -1632,6 +1640,8 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     if hasattr(_lost, 'get'):
         _lost = _lost.get()
     trap_result.update(absorbed_fraction=float(_lost))
+    if _DEBUG_PS and phase_space_debug:
+        trap_result.update(recapture_phase_space_debug=phase_space_debug)
     if recapture_samples is not None:
         trap_result.update(recapture_probability=float(recapture_samples.mean()),
                            recapture_stderr=float(recapture_samples.std(ddof=1) / np.sqrt(n_traj))

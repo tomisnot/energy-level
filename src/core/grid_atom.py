@@ -54,6 +54,48 @@ def _occupation(freq_hz, temperature):
     return 1.0 / np.expm1(exponent) if exponent < 700.0 else 0.0
 
 
+def degenerate_channel_groups(channels, states, resolution_mhz=1e-6):
+    """Group decay channels whose emitted photon is indistinguishable.
+
+    Two channels belong to the same group when they have
+      * the same direction (emission vs absorption),
+      * the same upper/lower fine-structure configuration,
+      * the same photon polarization ``q``,
+      * the same photon frequency (to ``resolution_mhz``).
+    Such channels differ only in a spectator quantum number (nuclear spin /
+    m_I).  The environment cannot tell which one fired, so a jump must be one
+    projector onto the whole group, not a per-channel draw of a source state.
+
+    Accepts both the dicts returned by :func:`radiative_channels` and the
+    ``(source, target, rate, q, recoil)`` tuples built by the grid engine.
+    Returns ``{group_key: [channel_index, ...]}`` (singletons included).
+    """
+    groups = {}
+    for index, channel in enumerate(channels):
+        if isinstance(channel, dict):
+            source = int(channel['from'])
+            target = channel.get('to')
+            q = channel.get('q')
+        else:
+            source = int(channel[0])
+            target = channel[1]
+            q = channel[3] if len(channel) > 3 else None
+        if target is None:
+            continue
+        energy = float(states[source]['E_mhz']) - float(states[target]['E_mhz'])
+        hi, lo = (source, target) if energy > 0.0 else (target, source)
+        direction = 1 if energy > 0.0 else -1     # emission vs absorption
+        frequency = round(abs(energy) / resolution_mhz) * resolution_mhz
+
+        def configuration(state):
+            return (int(state['n']), int(state['l']), float(state['j']))
+
+        key = (configuration(states[hi]), configuration(states[lo]), direction,
+               q, round(frequency, 9))
+        groups.setdefault(key, []).append(index)
+    return groups
+
+
 def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
     """Resolve E1 branching in the basis and account for omitted bound levels."""
     if not np.isfinite(temperature) or temperature < 0.0:
@@ -68,7 +110,6 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
     result = []
     electronic = [(int(s['n']), int(s['l']), float(s['j'])) for s in states]
     totals = {}
-    spontaneous = {}
     for configuration in set(electronic):
         lifetime = cache.atom.getStateLifetime(
             *configuration, temperature=temperature if temperature > 0.1 else 0.0,
@@ -76,13 +117,7 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
         if not np.isfinite(lifetime) or lifetime <= 0.0:
             raise ValueError('ARC 寿命不可用：%r' % (configuration,))
         totals[configuration] = 1e-6 / lifetime
-        # T=0 lifetime = the purely spontaneous budget.  It is the only budget
-        # that may legitimately become LOSS when a *downward* target is absent;
-        # missing black-body *absorption* targets (e.g. 61P+ for 60S) must not
-        # be mis-booked as decay.
-        spontaneous[configuration] = 1e-6 / cache.atom.getStateLifetime(*configuration)
     accounted = np.zeros(len(states))
-    emission_bare = np.zeros(len(states))
     emitted = {}
     fine_energy = {key: float(cache.E_mhz(*key)) for key in totals}
     coefficient = (2 * np.pi * 1e6) ** 3 * (atom.E_CHARGE * atom.A0) ** 2
@@ -109,30 +144,26 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
             fine_nb = _occupation(fine_freq * 1e6, temperature)
             accounted[hi] += fine_rate * (1.0 + fine_nb)
             accounted[lo] += fine_rate * fine_nb
-            emission_bare[hi] += fine_rate
     # Branch accounting.  Every surviving channel keeps its own dipole rate:
     # rescaling them by total/resolved is exactly what used to hand a missing
     # branch's rate to the survivors (A), and it also re-folded an entirely
     # absent target configuration (4D(3/2) for 6P) into 5S/6S/4D(5/2) (B).
     #
-    #   accounted[i]      = outgoing budget at T (emission 1+n_B + absorption n_B)
-    #   emission_bare[i]  = raw spontaneous rate of the resolved emission channels
-    #   totals[i]         = 1/lifetime(T)   (emission + absorption, BBR included)
-    #   spontaneous[i]    = 1/lifetime(0)   (spontaneous only)
+    #   accounted[i] = outgoing budget at T (emission 1+n_B + absorption n_B)
+    #   totals[i]    = 1/lifetime(T), the ARC total *leaving* rate including
+    #                  black-body absorption to levels above the basis.
     #
-    # The LOSS residual is the *smaller* of the total deficit and the purely
-    # spontaneous deficit.  That keeps a closed two-level atom loss-free even
-    # when its lower level carries a finite ARC budget (absorption is a real
-    # transition, not LOSS), while a missing downward branch (4D(3/2) etc.)
-    # still becomes LOSS.  Missing BBR absorption targets produce a total
-    # deficit but no spontaneous deficit, so they are not booked as loss.
+    # The LOSS residual is the full outgoing deficit `total - accounted`.  Any
+    # target outside the basis (e.g. 62P+ for 60S, or 4D(3/2) for 6P) has no
+    # place to land, so it is booked as LOSS.  This is "missing -> LOSS", not a
+    # re-distribution: the total leaving rate stays equal to ARC, and a 60S-only
+    # basis no longer loses half of its 300 K black-body rate.  Putting the
+    # missing target groups into the basis turns that LOSS back into real
+    # transitions (see tools/bbr_60s_thermal.py).
     for i in range(len(states)):
         total = totals[electronic[i]]
-        spont = spontaneous[electronic[i]]
         resolved = accounted[i]
-        bare = emission_bare[i]
         channels = emitted.get(i, ())
-        scale = 1.0
         if channels and resolved > total > 0.0:
             # Over-resolved dipole strengths are shrunk to the calibrated
             # total; never scale anything up.
@@ -141,7 +172,7 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
                 result[k]['gamma_mhz'] *= scale
             deficit = 0.0
         else:
-            deficit = min(total - resolved, spont - bare)
-        if deficit > max(abs(total), abs(spont), 1e-12) * 1e-9:
+            deficit = total - resolved
+        if deficit > max(abs(total), 1e-12) * 1e-9:
             result.append({'from': i, 'to': None, 'gamma_mhz': deficit})
     return result, bbr_n_max

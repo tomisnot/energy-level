@@ -87,6 +87,8 @@ _ENGINE_TABLE = {
     ('hard', 'single'): ('.hard', 'evolve_hard'),
     # 外态（z 一维网格）：内态 + 质心运动，与其它单体引擎同一条 H（无 RWA）
     ('grid', 'single'): ('.evolve_grid', 'evolve_grid'),
+    # grid2：单体三维外态的 torch 批处理版（初态/读出 torch 原生）
+    ('grid2', 'single'): ('grid2.engine', 'evolve_grid2'),
     ('hard', 'pair'): ('.hard', 'evolve_hard_pair'),
     # 平衡态产品入口（manybody.eq_engine）：method 即请求量，走 eq_route 路由到
     # ed/gpu-batch/lanczos/kpm/dmrg。spec['equilibrium']=True 时由 evolve_run 旁路。
@@ -367,8 +369,9 @@ def build_fields_single(cache, method, states, waves, t_end_ns):
     返回 (fields, extra_kwargs, notes)。
     """
     ek, notes = {}, []
-    if method in ('sambe', 'grid'):
-        return build_fields_exact(cache, states, waves, spatial=method == 'grid'), ek, notes
+    if method in ('sambe', 'grid', 'grid2'):
+        return build_fields_exact(cache, states, waves,
+                                  spatial=method in ('grid', 'grid2')), ek, notes
     if method == 'mixed':
         reg, arb = _split_arb(waves)
         fields = build_fields_exact(cache, states, reg)
@@ -552,7 +555,7 @@ def build_run(cache, params, *, pump=None, vdd=True, method=None, diag=False,
     if note:
         warnings.append(note)
     external = dict(p.get('dynamic.external') or {})
-    grid = meth == 'grid' and not is_pair
+    grid = meth in ('grid', 'grid2') and not is_pair
     thermal_rr = external.get('thermal_rr')
     if thermal_rr is not None and not grid:
         raise ValueError('thermal_rr 仅支持单体 grid 引擎')
@@ -912,7 +915,7 @@ def _evolve_run_raw(run, progress_arr=None, log=None, cache=None, cancel=None):
             states, run['fields'], run['psi0'], t,
             progress_arr=progress_arr, log=log,
             decays=run.get('decays'), field_loss=run.get('field_loss'), **_ek)
-    if meth == 'grid':
+    if meth in ('grid', 'grid2'):
         ext = run.get('external') or {}
         if ext.get('thermal_rr') is not None:
             from .grid_thermal_rr import evolve_thermal_rr
@@ -1262,7 +1265,7 @@ def check_run(run):
     n_w = run.get('n_waves') or {}
     if not sum(int(v or 0) for v in n_w.values()):
         has_decay = bool(run.get('decays') or run.get('decays_A'))
-        if not has_decay and run.get('method') != 'grid':
+        if not has_decay and run.get('method') not in ('grid', 'grid2'):
             problems.append(
                 '既无波形也无耗散通道 → 空演化（先加波形，或开自发辐射/'
                 '自定义衰变通道）')
