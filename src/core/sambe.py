@@ -669,16 +669,16 @@ def _coupling_entries(g, n):
     if all(not sp.issparse(A) for A in mats):
         acc = np.zeros((n, n))
         for A in mats:
-            arr = np.abs(np.asarray(A, float))
+            arr = np.abs(np.asarray(A))
             acc = np.maximum(acc, np.maximum(arr, arr.T))   # 对称化（厄米）
         I, J = np.nonzero(np.triu(acc, 1))
         return (I.astype(int), J.astype(int), acc[I, J])
     best = {}
     for A in mats:
         coo = (A if sp.issparse(A)
-               else sp.csr_matrix(np.asarray(A, float))).tocoo()
+               else sp.csr_matrix(A)).tocoo()
         for i, j, v in zip(np.asarray(coo.row, int), np.asarray(coo.col, int),
-                           np.abs(np.asarray(coo.data, float))):
+                           np.abs(coo.data)):
             if i == j or v <= 0.0:
                 continue
             key = (int(i), int(j)) if i < j else (int(j), int(i))

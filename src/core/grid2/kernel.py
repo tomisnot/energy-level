@@ -111,18 +111,21 @@ class Grid2Space:
             else:
                 self.gauge.append((ai, None))
         self.absorb = None
+        self._damp_cache = {}
+        self._flat_damp_cache = {}
         if absorb_axes is not None:
             self.set_absorber(absorb_axes)
         self._kick_cache = {}
         self._kick_full = {}
-        self._damp_cache = {}
 
     # -- 吸收层 ------------------------------------------------------
     def set_absorber(self, absorb_axes):
         """吸收层三根一维速率（1/ns）→ 缓存 exp(-W_a dt)。``None`` = 关闭。"""
-        self.absorb = [torch.as_tensor(np.asarray(a, float), dtype=self.real,
-                                       device=self.device)
-                       for a in absorb_axes]
+        self._damp_cache.clear()
+        self._flat_damp_cache.clear()
+        self.absorb = (None if absorb_axes is None else
+                       [torch.as_tensor(np.asarray(a, float), dtype=self.real,
+                                        device=self.device) for a in absorb_axes])
 
     def has_absorber(self):
         return self.absorb is not None
@@ -140,13 +143,17 @@ class Grid2Space:
 
     def damp_flat(self, dt):
         """→ (P,) 的 exp(-W(r) dt)，供局域指数用（P = nx*ny*nz）。"""
+        if dt in self._flat_damp_cache:
+            return self._flat_damp_cache[dt]
         got = self.damp(dt)
         if got is None:
             return None
         nx, ny, nz = self.shape
         flat = (got[0].view(nx, 1, 1) * got[1].view(1, ny, 1)
                 * got[2].view(1, 1, nz))
-        return flat.reshape(-1)
+        flat = flat.reshape(-1)
+        self._flat_damp_cache = {dt: flat}
+        return flat
 
     # -- 动能半踢 ----------------------------------------------------
     def kick(self, dt):
@@ -248,8 +255,6 @@ class LocalKernel:
         self.K = int(space.K)
         ext = dict(ext or {})
         self.diag_np = np.asarray(diag, complex)
-        self.diag_t = torch.as_tensor(self.diag_np, dtype=self.dtype,
-                                      device=self.device)
         # H 的组装与对角化**必须**用双精度：基组对角可以到 1e8-1e9 MHz，
         # 而 float32 在 1e9 处的最小间隔是 ~64 MHz —— 比耦合（几十 MHz）还大，
         # 会给出错的本征矢。旧引擎的做法是 eigh 用 c128、只把幺正阵降到传播精度。
@@ -277,7 +282,7 @@ class LocalKernel:
         self.P = int(np.prod(space.shape))
         itemsize = 8 if self.dtype == torch.complex64 else 16
         self.chunk = max(1, int(float(chunk_mb) * 1024**2
-                                // max(1, itemsize * self.K * self.K * 3)))
+                                // max(1, 16 * self.K * self.K * 3)))
         self.chunk = min(self.chunk, self.P)
         char = str(ext.get('local_profile') or '').strip().lower()
         if char not in ('', 'auto', 'uniform', 'spatial'):
@@ -288,6 +293,10 @@ class LocalKernel:
         elif char == 'spatial' and self.uniform:
             self.uniform = False
         self._matrix_cache = {}
+        self._spatial_key = None
+        self._spatial_U = None
+        self._cache_spatial = (self.P * self.K**2 * itemsize
+                               <= float(ext.get('cache_mb', 128.0)) * 1024**2)
 
     def _fold_spatial_mean(self, ext):
         raise ValueError(
@@ -297,7 +306,7 @@ class LocalKernel:
 
     # -- 均匀：一个 (K,K) 指数，缓存 (envs, dt) --------------------
     def _matrix(self, envs, dt):
-        key = (tuple(round(float(e), 14) for e in envs), round(float(dt), 14))
+        key = (tuple(envs), float(dt))
         got = self._matrix_cache.get(key)
         if got is not None:
             return got
@@ -339,47 +348,56 @@ class LocalKernel:
         return out
 
     # -- 空间轮廓：逐格点对角化，轨迹维在 eigh 之外 ----------------
+    def _spatial_matrix(self, lo, hi, envs, dt):
+        c, K = hi - lo, self.K
+        H = torch.diag_embed(self.diag64.expand(c, K))
+        for env, (plus, minus, profile) in zip(envs, self.waves):
+            if not env:
+                continue
+            if profile is None:
+                # 均匀光场（标量轮廓）：与空间轮廓混在一批时也要能走这条
+                H = H + float(env) * plus.unsqueeze(0)
+                H = H + float(env) * minus.unsqueeze(0)
+            else:
+                field = float(env) * profile[lo:hi]
+                H = H + field.view(c, 1, 1) * plus.unsqueeze(0)
+                H = H + field.conj().view(c, 1, 1) * minus.unsqueeze(0)
+        energy, vectors = torch.linalg.eigh(H)          # c128
+        phase = torch.exp(-1j * (CONV * float(dt)) * energy)
+        return ((vectors * phase.unsqueeze(-2))
+                @ vectors.conj().transpose(-1, -2)).to(self.dtype)
+
     def step_spatial(self, psi, envs, dt, damp_flat=None, lost=None):
-        B = psi.shape[0]
-        P = psi.shape[1]
-        K = self.K
-        flat = psi.reshape(B, P, K)
-        diag_rep = self.diag_t.unsqueeze(0)
-        for lo in range(0, P, self.chunk):
-            hi = min(lo + self.chunk, P)
-            c = hi - lo
-            H = torch.diag_embed(self.diag64.expand(c, K).clone())
-            for env, (plus, minus, profile) in zip(envs, self.waves):
-                if not env:
-                    continue
-                if profile is None:
-                    # 均匀光场（标量轮廓）：与空间轮廓混在一批时也要能走这条
-                    H = H + float(env) * plus.unsqueeze(0)
-                    H = H + float(env) * minus.unsqueeze(0)
+        key = (tuple(envs), float(dt))
+        repeat = key == self._spatial_key
+        if not repeat:
+            self._spatial_U = None
+            self._spatial_key = key
+        # Only retain an operator after its exact key repeats. A varying
+        # envelope still needs just one tile of working memory.
+        build_cache = repeat and self._cache_spatial and self._spatial_U is None
+        cached = self._spatial_U
+        if build_cache and self.chunk < self.P:
+            self._spatial_U = psi.new_empty((self.P, self.K, self.K))
+        for lo in range(0, self.P, self.chunk):
+            hi = min(lo + self.chunk, self.P)
+            U = (cached[lo:hi] if cached is not None
+                 else self._spatial_matrix(lo, hi, envs, dt))
+            if build_cache:
+                if self.chunk == self.P:
+                    self._spatial_U = U
                 else:
-                    field = float(env) * profile[lo:hi]
-                    H = H + field.view(c, 1, 1) * plus.unsqueeze(0)
-                    H = H + field.conj().view(c, 1, 1) * minus.unsqueeze(0)
-            energy, vectors = torch.linalg.eigh(H)          # c128
-            phase = torch.exp(-1j * (CONV * float(dt)) * energy)
+                    self._spatial_U[lo:hi] = U
+            chunk = psi[:, lo:hi, :]
+            out = torch.einsum('cjk,bck->bcj', U, chunk)
             if damp_flat is not None:
-                phase = phase * damp_flat[lo:hi].unsqueeze(-1).to(phase.dtype)
-            # U = V·diag(phase)·V†（每个格点一个 K×K），再一次性降到传播精度。
-            # 这比"两次 einsum 乘本征矢"少一半的 K² 工作量，且 fp64 的代价
-            # 只落在 K×K 的小矩阵上（不是 B×P×K 的大张量）。
-            U = ((vectors * phase.unsqueeze(-2))
-                 @ vectors.conj().transpose(-1, -2)).to(self.dtype)
-            # V†psi → 相位 → V·(...)。用 einsum 写死下标，避免 matmul 把
-            # (B,c,1,K) 与 (c,K,K) 的批维按右对齐广播成 (B,c,c)。
-            if damp_flat is not None and lost is not None:
-                lost += ((flat[:, lo:hi, :].real ** 2
-                          + flat[:, lo:hi, :].imag ** 2)
-                         * (1.0 - damp_flat[lo:hi].view(-1, 1) ** 2)).sum(dim=(1, 2)) \
-                    * self.space.dv
-            chunk = flat[:, lo:hi, :]
-            flat[:, lo:hi, :] = torch.einsum('cjk,bck->bcj', U, chunk)
-            del H, energy, vectors, phase, U
-        return flat
+                damp = damp_flat[lo:hi].view(-1, 1)
+                if lost is not None:
+                    lost += ((chunk.real.square() + chunk.imag.square())
+                             * (1.0 - damp.square())).sum(dim=(1, 2)) * self.space.dv
+                out.mul_(damp)
+            chunk.copy_(out)
+        return psi
 
 
 # =====================================================================
@@ -399,8 +417,8 @@ class BatchObservables:
             for a in 'xyz']
         self.kx2, self.ky2, self.kz2 = self.kx**2, self.ky**2, self.kz**2
 
-    def observe(self, amp):
-        """amp (B,nx,ny,nz,n) → pops (B,n)、moments (B,4)，全部 host numpy。
+    def observe(self, amp, *, mean_vector=False):
+        """返回设备上的 pops (B,n)、moments (B,4)。mean_vector 附加三轴平均动量。
 
         moments = (⟨z⟩, ⟨kz⟩, Var(kz), ⟨k²⟩)，与 ``GridDiagnostics.observe`` 同义。
         """
@@ -415,9 +433,15 @@ class BatchObservables:
         total = spec.sum(dim=(1, 2, 3, 4))                         # (B,)
         rho = density.sum(dim=4)                                   # (B,x,y,z)
         z_mean = (rho * self.z).sum(dim=(1, 2, 3)) * self.dv
-        kz_mean = (kz * self.kz).sum(dim=1) / kz.sum(dim=1)
-        kz_var = (kz * (self.kz - kz_mean[:, None])**2).sum(dim=1) / kz.sum(dim=1)
+        total = torch.where(total > 0, total, 1.0)
+        kz_mean = (kz * self.kz).sum(dim=1) / total
+        kz_var = (kz * (self.kz - kz_mean[:, None])**2).sum(dim=1) / total
         k2 = ((kx * self.kx2).sum(dim=1) + (ky * self.ky2).sum(dim=1)
               + (kz * self.kz2).sum(dim=1)) / total
         moments = torch.stack([z_mean, kz_mean, kz_var, k2], dim=1)
-        return (pops.to(torch.float64), moments.to(torch.float64))
+        observed = pops.to(torch.float64), moments.to(torch.float64)
+        if mean_vector:
+            k_mean = torch.stack(((kx * self.kx).sum(dim=1) / total,
+                                  (ky * self.ky).sum(dim=1) / total, kz_mean), dim=1)
+            return *observed, k_mean.to(torch.float64)
+        return observed

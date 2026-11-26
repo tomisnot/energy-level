@@ -9,8 +9,8 @@
 
     ψ = θ(−H) · e^{−H/2kT} · ξ          ξ ~ 实高斯随机向量
 
-一条轨迹一个 ξ；``n_traj`` 条就是 ``n_traj`` 个独立实现。集合平均给出的密度矩阵
-就是截断吉布斯态（交叉项期望为零），而单条轨迹不需要再背权重。
+初始探针方向均匀抽样，E[|ξ⟩⟨ξ|] = I/N。归一化 ψ 用于传播，每条轨迹保留
+滤波前后范数平方的比值作为权重。加权密度矩阵随轨迹数增加收敛到截断吉布斯态。
 
 数值实现（与"枚举全部模"完全是同一个算符，只是不用对角化）
 ------------------------------------------------------------
@@ -79,6 +79,8 @@ class HalfBoltzmannGibbs:
         self.N = int(np.prod(self.shape))
         self.kT = float(kT)
         self.K_max = int(K_max)
+        if self.K_max < 1:
+            raise ValueError('lanczos_K must be positive')
         self.tol = float(tol)
         self.log = log or (lambda *a: None)
         self.info = {}
@@ -109,6 +111,7 @@ class HalfBoltzmannGibbs:
                 proj = Q[:j + 1] @ w
                 w = w - proj @ Q[:j + 1]
             nb = torch.linalg.norm(w)
+            beta[j] = nb
             if j + 1 < K:
                 if float(nb) <= 1e-14:
                     K = j + 1
@@ -116,7 +119,6 @@ class HalfBoltzmannGibbs:
                     alpha = alpha[:K]
                     beta = beta[:K]
                     break
-                beta[j] = nb
                 Q[j + 1] = w / nb
         return Q, alpha, beta
 
@@ -133,9 +135,12 @@ class HalfBoltzmannGibbs:
         weights = step * w
         coeff = V @ (weights * V[0, :])
         psi = (coeff @ Q[:n]).reshape(self.shape)
-        psi = psi / torch.linalg.norm(psi)
+        norm = float(torch.linalg.norm(psi))
+        psi = psi / norm if norm > 0 else None
         return psi, dict(K=int(n), E_bottom_mhz=E0, E_top_mhz=float(E[-1]),
-                         krylov_residual=float(beta[n - 1]) if n > 1 else 0.0,
+                         log_probe_weight=(2 * np.log(norm) - E0 / self.kT
+                                           if psi is not None else -np.inf),
+                         krylov_residual=float(beta[n - 1]),
                          weights_sum=float(weights.pow(2).sum()))
 
     def sample(self, xi):
@@ -144,20 +149,35 @@ class HalfBoltzmannGibbs:
         只跑**一次** Lanczos 到 ``K_max``，然后在前半/全长的子空间各评估一次做
         收敛判据（三对角矩阵的前导子阵就是较短 K 的 T，不用重跑）。
         """
-        K = self.K_max
+        limit = min(self.N, 4 * self.K_max)
+        K = min(self.K_max, limit)
         while True:
             Q, alpha, beta = self._lanczos(xi, K)
             n = Q.shape[0]
-            half = max(16, n // 2)
-            psi_half, info_half = self._filtered(Q, alpha, beta, half)
+            half = max(1, n // 2)
             psi, info = self._filtered(Q, alpha, beta, n)
-            diff = float(torch.linalg.norm(psi - psi_half))
-            if diff < self.tol or n >= self.K_max * 4:
+            invariant = n == self.N or info['krylov_residual'] <= 1e-14
+            if invariant:
+                # Krylov spans the probe's invariant subspace. Increasing K
+                # would reproduce the same basis even if K/2 was inaccurate.
+                diff, log_diff, info_half = 0., 0., info
+            else:
+                psi_half, info_half = self._filtered(Q, alpha, beta, half)
+                diff = (float(torch.linalg.norm(psi - psi_half))
+                        if psi is not None and psi_half is not None and half < n
+                        else float('inf'))
+                log_diff = (abs(info['log_probe_weight'] - info_half['log_probe_weight'])
+                            if np.isfinite(diff) else float('inf'))
+            converged = max(diff, log_diff) < self.tol
+            if invariant or converged or K == limit:
+                if psi is None:
+                    raise ValueError('Gibbs probe has zero bound-state weight at the attained Lanczos order')
                 self.info = dict(info, kT_mhz=self.kT, convergence_diff=diff,
                                  E_bottom_half_mhz=info_half['E_bottom_mhz'],
-                                 step_width='Ritz (Krylov)', converged=bool(diff < self.tol))
+                                 log_weight_diff=log_diff,
+                                 step_width='Ritz (Krylov)', converged=converged)
                 return psi
-            K = min(n * 2, self.K_max * 4)
+            K = min(K * 2, limit)
 
     def sample_many(self, xi_list):
         return [self.sample(x) for x in xi_list]

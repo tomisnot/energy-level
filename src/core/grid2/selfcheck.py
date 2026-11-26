@@ -789,6 +789,187 @@ def test_stirap(tol=1e-6, verbose=True):
 # ---------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------
+def test_drive_frame(device='cpu'):
+    """A resonant travelling wave transfers exactly one photon momentum."""
+    from scipy.constants import c
+    from src.core.evolve_util import CONV
+    # k=pi/um is exactly one Fourier bin in a 2 um box.
+    freq, omega = c / 2, 25.
+    states = [dict(E_mhz=e) for e in (0., freq)]
+    a = np.array([[0., 0.], [omega, 0.]])
+    wave = dict(omega_L_mhz=freq, A=a, A_plus=a, waveform=np.ones_like)
+    box = dict(_BOX, device=device, mass_kg=1e-12, M=1, dt_ns=7.,
+               sigma_z_um=1e5, keep_psi=True)
+    times = np.array([0., 2., 7., 14.])
+    expected = np.sin(CONV * omega * times / 2)**2
+    for channels in ([], [{'from': 1, 'to': 0, 'gamma_mhz': 1e-12}]):
+        out = _grid2(states, [wave], 0, times, external=box, decays=channels)
+        np.testing.assert_allclose(out['pops'][:, 1], expected, atol=1e-10)
+        g, e = out['psi_phys'][:, 4, 4, 4]
+        expected_ratio = -1j * np.tan(CONV * omega * times[-1] / 2) * np.exp(
+            -1j * CONV * freq * times[-1])
+        np.testing.assert_allclose(e / g, expected_ratio, atol=3e-8, rtol=0)
+        np.testing.assert_allclose(out['observables']['k_mean_per_um'], np.pi * expected,
+                                   atol=1e-9)
+        np.testing.assert_allclose(out['observables']['k2_mean_per_um2'], np.pi**2 * expected,
+                                   atol=1e-9)
+    # Optical free precession is sensitive to rounding E before exponentiation.
+    box['single_precision'] = True
+    free = _grid2(states, [], np.ones(2) / np.sqrt(2), [0., 7.], external=box)
+    g, e = free['psi_phys'][:, 4, 4, 4]
+    np.testing.assert_allclose(e / g, np.exp(-1j * CONV * freq * 7.), atol=5e-7)
+    print('Rabi phase, interior samples and one-photon recoil on', device, 'PASS')
+
+
+def test_capture_loss(device='cpu'):
+    """Static absorbing packet, including a radiative jump during absorption."""
+    from src.core.grid_geometry import grid_from_spec, absorber_layer
+    states = [dict(E_mhz=0), dict(E_mhz=100)]
+    a = np.array([[0., 0.], [25., 0.]])
+    wave = dict(omega_L_mhz=100., A=a, A_plus=a, waveform=np.ones_like)
+    box = dict(_BOX, device=device, mass_kg=1e-12, M=1, dt_ns=10., z0_um=-.95,
+               sigma_z_um=.12, absorber_frac=.3, n_traj=3, traj_batch=2,
+               keep_psi_all=True)
+    grid = grid_from_spec(box)
+    x, y, z = np.ix_(*(grid[a] for a in 'xyz'))
+    density = np.exp(-(x*x + y*y + (z+.95)**2)/(2*.12**2))
+    rates = absorber_layer(grid, box)
+    times = [0., 3., 100.]
+    exact = np.array([np.sum(density * np.exp(-2*t*rates)) / density.sum() for t in times])
+    for guard in (True, False):
+        for waves in ([], [wave]):
+            out = _grid2(states, waves, 0, times, external=dict(box, norm_guard=guard))
+            np.testing.assert_allclose(out['pops'].sum(axis=1), exact, atol=2e-12, rtol=0)
+            np.testing.assert_allclose(out['survival_probability'], exact[-1], atol=2e-12)
+            assert len(out['psi_all']) == 3
+    for target in (0, None):
+        channels = [{'from': 1, 'to': target, 'gamma_mhz': 1e5}]
+        out = _grid2(states, [], 1, times, decays=channels,
+                     external=dict(box, norm_guard=False, single_precision=True))
+        assert out['error_report']['n_jumps'] == 3
+        assert np.isfinite(out['observables']['k2_mean_per_um2']).all()
+        np.testing.assert_allclose(out['pops'][-1].sum(), exact[-1] if target == 0 else 0.,
+                                   atol=2e-6)
+    print('Position absorber, jump weights and batched snapshots on', device, 'PASS')
+
+
+def test_decay_closure():
+    """A decay opens a driven component disconnected from the initial state."""
+    states = [dict(E_mhz=e) for e in (101., 0., 100.)]
+    a = np.zeros((3, 3), complex)
+    a[2, 1] = 50j
+    wave = dict(omega_L_mhz=100., A=a, A_plus=a, waveform=np.ones_like)
+    times = [0., 1., 11.]
+    box = dict(_BOX, dt_ns=1., M=1, mass_kg=1e-12)
+    channels = [{'from': 0, 'to': 1, 'gamma_mhz': 1e5}]
+    for subspace in ('exact', 'off'):
+        out = _grid2(states, [wave], 0, times, external=dict(box, subspace=subspace),
+                     decays=channels)
+        np.testing.assert_allclose(out['pops'][-1], [0, 0, 1], atol=1e-11)
+    # A 90-degree change of the field phase must not remove a resonant ladder.
+    ladder = np.diag([1j, 1j], k=-1)
+    with np.testing.assert_raises_regex(ValueError, 'M=1'):
+        _grid2([dict(E_mhz=e) for e in (0.,100.,200.)],
+               [dict(wave, A=ladder, A_plus=ladder)], 0, times, external=box)
+    print('Decay-reachable component and complex photon-order guard PASS')
+
+
+def test_gibbs_trace():
+    """A rotated resolution of identity reproduces the two-level Gibbs trace."""
+    import torch
+    from .gibbs import HalfBoltzmannGibbs
+    from .engine import _Grid2Run
+    from src.core.grid_geometry import grid_from_spec
+
+    sampler = HalfBoltzmannGibbs(np.zeros(2), [-1.-np.log(4.), -1.], 1., K_max=8)
+    logs, pops = [], []
+    for vector in ([1., 2.], [-2., 1.]):
+        psi = sampler.sample(torch.tensor(vector, dtype=torch.float64))
+        logs.append(sampler.info['log_probe_weight'])
+        pops.append(float(psi[0]**2))
+    np.testing.assert_allclose(np.average(pops, weights=np.exp(logs)), .8, atol=1e-13)
+    assert abs(np.mean(pops) - .8) > .05
+
+    # Propagate a 3 uK cloud. Independently reconstruct kinetic energy from
+    # the returned trajectories, and vary the batch boundary with fixed seeds.
+    freq = 380e6
+    states = [dict(E_mhz=0., label='g'), dict(E_mhz=freq+2e6, label='e')]
+    trap = dict(label='trap', omega_L_mhz=freq, A=np.array([[0., 490.], [490., 0.]]),
+                waveform=np.zeros_like, space=dict(kind='gaussian', w0_um=.45))
+    prep = dict(field='trap', kind='gibbs', state_labels=['g'], temperature_K=3e-6,
+                lanczos_K=96, lanczos_tol=1e-4)
+    rec = dict(field='trap', state_labels=['g'], phase_space={})
+    box = dict(_BOX, prepare=prep, recapture=rec, dt_ns=5., subspace='exact',
+               keep_psi_all=True, n_traj=5)
+    grid = grid_from_spec(box)
+    axes = np.ix_(*(grid['k'+a] for a in 'xyz'))
+    k2 = sum(k**2 for k in axes)
+    model = _Grid2Run(states, [trap], 0, [0., 5.], box, [], None, None, None).setup()
+    depth = model.ps_depth_t.cpu().numpy()[..., 0]
+    # Diagonalize the same small grid directly and filter the identical probes.
+    from scipy.linalg import eigh
+    sampler = model.gibbs_sampler
+    eye = np.eye(sampler.N).reshape(sampler.N, *sampler.shape)
+    kinetic_matrix = np.fft.ifftn(np.fft.fftn(eye, axes=(1, 2, 3)) * grid['kin3'],
+                                  axes=(1, 2, 3)).real.reshape(sampler.N, sampler.N)
+    energies, vectors = eigh(kinetic_matrix + np.diag(sampler.U.numpy().ravel()))
+    bound = vectors[:, energies < 0]
+    factor = np.exp(-.5 * (energies[energies < 0] - energies[0]) / sampler.kT)
+    probes = np.stack([torch.randn(sampler.shape, dtype=torch.float64,
+                                   generator=torch.Generator().manual_seed(i)).numpy().ravel()
+                       for i in range(box['n_traj'])])
+    probes /= np.linalg.norm(probes, axis=1, keepdims=True)
+    exact = ((probes @ bound) * factor) @ bound.T
+    norms = np.sum(exact**2, axis=1)
+    exact_k2 = np.sum((exact @ kinetic_matrix) * exact) / (norms.sum() * grid['kinetic_coefficient'])
+    results = []
+    for batch in (1, 3):
+        out = _grid2(states, [trap], 0, [0., 5.], external=dict(box, traj_batch=batch))
+        weights = out['preparation_trajectory_weights']
+        assert out['error_report']['gibbs_convergence']['unconverged_probes'] == 0
+        np.testing.assert_allclose(weights, norms / norms.sum(), atol=1e-9)
+        np.testing.assert_allclose(out['observables']['k2_mean_per_um2'][-1], exact_k2, rtol=1e-8)
+        kinetic, recaptured = [], []
+        for psi in out['psi_all']:
+            spec = np.abs(np.fft.fftn(psi[0]))**2
+            kinetic.append(np.sum(spec * k2) / spec.sum())
+            mean_k = np.array([(k * spec).sum() / spec.sum() for k in axes])
+            captured = grid['kinetic_coefficient'] * (mean_k @ mean_k) < depth
+            recaptured.append(np.sum(np.abs(psi[0])**2 * captured) * grid['dv'])
+        np.testing.assert_allclose(weights @ kinetic, out['observables']['k2_mean_per_um2'][-1])
+        rr = weights @ recaptured
+        np.testing.assert_allclose(rr, out['recapture_probability'], atol=1e-12)
+        np.testing.assert_allclose(np.sqrt(5/4) * np.linalg.norm(weights * (recaptured - rr)),
+                                   out['recapture_stderr'], atol=1e-12)
+        results.append(out)
+    for key in ('pops', 'recapture_probability', 'recapture_stderr', 'preparation_trajectory_weights'):
+        np.testing.assert_allclose(results[0][key], results[1][key], atol=1e-12, rtol=0)
+    print('Gibbs trace, kinetic energy and weighted recapture PASS')
+
+
+def test_spatial_cache():
+    """Force several tiles and reuse an envelope before and after switching it."""
+    import torch
+    from .kernel import LocalKernel, Grid2Space
+    from src.core.grid_geometry import grid_from_spec
+
+    grid = grid_from_spec(_BOX)
+    space = Grid2Space(grid, [0, 1], np.zeros((2, 3)), _BOX, 'cpu', torch.complex128)
+    plus = np.array([[0., 0.], [25j, 0.]])
+    profile = np.linspace(.1, 1., 512).reshape(space.shape)
+    waves = [(plus, plus.conj().T.copy(), profile)]
+    states = []
+    for budget in (0, 1):
+        kernel = LocalKernel(space, [0., 1.], waves, dict(cache_mb=budget), chunk_mb=.02)
+        psi = torch.zeros((2, 512, 2), dtype=torch.complex128)
+        psi[..., 0] = 1
+        for env in (1., 1., 1., .3, .3, .3, 1.):
+            psi = kernel.step_spatial(psi, (env,), 2.)
+        states.append(psi)
+    torch.testing.assert_close(*states, atol=1e-13, rtol=0)
+    print('Tiled local propagator and changing envelopes PASS')
+
+
 def main(argv=None):
     argv = list(sys.argv[1:] if argv is None else argv)
     tests = dict(equiv=test_equivalence, npts=test_npts, expm=test_expm,
@@ -797,12 +978,13 @@ def main(argv=None):
                  sync=test_sync, devices=test_cpu_cuda,
                  norm=test_norm_guard, pops=test_pops_compact,
                  mixprof=test_mixed_profile, rabi=test_rabi,
-                 stirap=test_stirap)
+                 stirap=test_stirap, frame=test_drive_frame, capture=test_capture_loss,
+                 closure=test_decay_closure, gibbs=test_gibbs_trace, cache=test_spatial_cache)
     selected = [a[2:] for a in argv if a.startswith('--') and a[2:] in tests]
     if not selected:
         selected = ['equiv', 'npts', 'expm', 'bound', 'photon', 'mixed', 'ps',
                     'harmonic', 'sync', 'devices', 'norm', 'pops', 'mixprof',
-                    'rabi', 'stirap']
+                    'rabi', 'stirap', 'frame', 'capture', 'closure', 'gibbs', 'cache']
     for name in selected:
         print('\n=== %s ===' % name)
         tests[name]()
