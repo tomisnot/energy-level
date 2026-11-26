@@ -86,7 +86,7 @@ _ENGINE_TABLE = {
     ('sambe', 'pair'): ('.sambe', 'evolve_sambe_pair'),
     ('hard', 'single'): ('.hard', 'evolve_hard'),
     # 外态（z 一维网格）：内态 + 质心运动，与其它单体引擎同一条 H（无 RWA）
-    ('grid', 'single'): ('.evolve_grid', 'evolve_grid'),
+    ('grid', 'single'): ('src.core.grid2.engine', 'evolve_grid2'),
     # grid2：单体三维外态的 torch 批处理版（初态/读出 torch 原生）
     ('grid2', 'single'): ('src.core.grid2.engine', 'evolve_grid2'),
     ('hard', 'pair'): ('.hard', 'evolve_hard_pair'),

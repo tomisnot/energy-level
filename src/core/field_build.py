@@ -199,7 +199,7 @@ def _spatial_polarization(wave, coefficients, elliptical):
     本代码 d_q 所需的那一套。φ=0/π 或 θ∈{0,90°,180°} 时该变换只是
     全局相位 ⇒ 现有 STIRAP/DEX（θ=90°）与 840nm 阱（θ=0°）逐位不变。
     """
-    from .evolve_grid import spatial_geometry
+    from .grid_geometry import spatial_geometry
 
     space = dict(wave.space or {})
     if wave.pol == '椭圆偏':

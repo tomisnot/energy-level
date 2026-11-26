@@ -286,7 +286,7 @@ def validate_wave_list(waves, err=None):
             if space.get('kind') == 'gaussian' and not _num_gt0(space.get('w0_um')):
                 raise err('%s gaussian 场需要 space.w0_um > 0（得到 %r）'
                           % (tag, space.get('w0_um')))
-            from .evolve_grid import spatial_geometry
+            from .grid_geometry import spatial_geometry
             try:
                 spatial_geometry(space)
             except (TypeError, ValueError) as exc:

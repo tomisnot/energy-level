@@ -43,7 +43,7 @@ def _files():
             # The parallel grid2 engine is developed under src/ while the current
             # engine keeps running.  Adding files there says nothing about whether
             # THIS engine's code changed, so they must not trip the stale guard.
-            if path.name.startswith(('evolve_grid2', 'evolve_grid3')):
+            if 'archive' in path.parts or path.name.startswith(('evolve_grid3')):
                 continue
             yield path
 

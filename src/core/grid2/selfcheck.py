@@ -24,7 +24,7 @@ def _grid2(*args, **kwargs):
 
 
 def _old(*args, **kwargs):
-    from src.core.evolve_grid import evolve_grid
+    from archive.evolve_grid_legacy import evolve_grid  # 对照用，生产不导入
     return evolve_grid(*args, **kwargs)
 
 
@@ -165,7 +165,7 @@ def _dense_expm_survival(box, T_ns):
     这是与传播算法**无关**的参照：同一个离散算符，直接做矩阵指数。
     """
     import scipy.linalg
-    from src.core.evolve_grid import absorber_layer, grid_from_spec
+    from src.core.grid_geometry import absorber_layer, grid_from_spec
     from src.core.evolve_util import CONV
 
     g = grid_from_spec(box)

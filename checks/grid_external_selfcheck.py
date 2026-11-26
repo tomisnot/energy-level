@@ -22,7 +22,10 @@ if '--staged' in sys.argv:
 else:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-from src.core.evolve_grid import evolve_grid, field_profile, grid_from_spec
+# 本自检**固定**对照归档引擎（见 archive/README.md）：这些基线数字由它产生，
+# 生产引擎是 src/core/grid2（torch）；这里换引擎会让基线失去意义。
+from archive.evolve_grid_legacy import evolve_grid
+from src.core.grid_geometry import field_profile, grid_from_spec
 
 
 BOX = dict(n_xyz=[8, 8, 8], x_max_um=1., y_max_um=1.,
@@ -369,7 +372,7 @@ def test_bound_coupled_complement(subspace='off'):
 
 
 def test_bound_subspace():
-    from src.core.evolve_grid import _assemble_grid_fields
+    from archive.evolve_grid_legacy import _assemble_grid_fields
     from src.core.evolve_util import CONV
     from src.core.grid_bound import bound_modes, laboratory_modes
     from src.core.grid_bound_modes import TrapBasis
@@ -450,7 +453,7 @@ def test_bound_subspace():
 
 def test_bound_shared_component():
     from scipy.fft import dst
-    from src.core.evolve_grid import _assemble_grid_fields
+    from archive.evolve_grid_legacy import _assemble_grid_fields
     from src.core.grid_bound import _bound_partition
     from src.core.grid_subspace import ReachableBlocks
 

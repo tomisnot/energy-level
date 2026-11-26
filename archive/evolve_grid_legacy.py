@@ -14,19 +14,20 @@ _DEBUG_K = bool(os.environ.get('EL_DEBUG_K'))
 _DEBUG_TIMING = bool(os.environ.get('EL_DEBUG_TIMING'))
 _DEBUG_PS = bool(os.environ.get('EL_DEBUG_PS'))   # 临时：定位动量读出的 8 倍差
 
-from .calibrated_readout import CalibratedReadout
-from .evolve_util import CONV, as_vector
-from .grid_detector import GridDetector
-from .grid_diagnostics import GridDiagnostics
-from .grid_fluorescence import GridFluorescence
-from .grid_subspace import ReachableBlocks
-from .sambe import _m_analytic, photon_geometry
+from src.core.calibrated_readout import CalibratedReadout
+from src.core.evolve_util import CONV, as_vector
+from src.core.grid_fields import _assemble_grid_fields, _decay_channels, _recoil_direction
+from src.core.grid_modes import ENV_FLOOR, _trap_modes
+from src.core.grid_detector import GridDetector
+from src.core.grid_diagnostics import GridDiagnostics
+from src.core.grid_fluorescence import GridFluorescence
+from src.core.grid_subspace import ReachableBlocks
+from src.core.sambe import _m_analytic, photon_geometry
 
 
 # Envelope values below this fraction of the peak count as exactly zero. Without
 # it a Gaussian tail keeps every step of a long flight "driven", which forces a
 # fresh local propagator per step instead of the cached uniform one.
-ENV_FLOOR = 1e-8
 
 
 SPATIAL_AXES = (0, 1, 2)
@@ -37,7 +38,7 @@ def _cast(value, dtype):
     cast = getattr(value, 'astype', None)
     if cast is not None:
         return cast(dtype)
-    from .grid_torch import to_torch_dtype
+    from src.core.grid_torch import to_torch_dtype
     return value.to(to_torch_dtype(dtype))
 
 
@@ -196,137 +197,6 @@ def field_profile(w, g, reference_k=None):
     return (waist / width) * np.exp(-rho2 / width ** 2 + 1j * phase)
 
 
-def _assemble_grid_fields(fields, energies, ext, g, *, compact=False, psi0=None):
-    groups_by_frequency = {}
-    for field in fields:
-        groups_by_frequency.setdefault(float(field['omega_L_mhz']), []).append(field)
-    groups = [dict(omega_mhz=freq, As=[f.get('A_plus', f['A']) for f in members])
-              for freq, members in groups_by_frequency.items()]
-    order = ext.get('M')
-    auto_order = order is None
-    if auto_order:
-        order = _m_analytic(groups, 1e-6, energies)
-    elif np.isscalar(order):
-        order = [int(order)] * len(groups)
-    else:
-        order = [int(m) for m in order]
-    if any(m < 1 for m in order):
-        raise ValueError('dynamic.external.M 须至少为 1')
-    # Same guard as the sambe engine: a carrier that is absorbed twice in
-    # resonance needs two photon blocks, and truncating that is silent (the norm
-    # still conserves).  Auto order must refuse; an explicit order below the
-    # requirement must also be refused instead of producing a wrong zero.
-    from .sambe import _required_blocks
-    _n = len(energies)
-    if psi0 is None or np.size(psi0) != _n:
-        # No usable initial state here: assume every state may be reached, which
-        # is conservative (it can only add requirements, never remove them).
-        psi0 = np.ones(_n, dtype=complex) / np.sqrt(_n)
-    ks, info = _required_blocks(energies, groups, psi0=psi0, T=ext.get('t_max_ns'))
-    if len(ks) == len(order):
-        for gi, (need, have) in enumerate(zip(ks, order)):
-            if int(have) < int(need):
-                raise ValueError(
-                    'grid 载频 %s MHz：检测到需要 %d 阶光子块（连续共振），而'
-                    'dynamic.external.M=%d 会静默截断它（范数守恒但结果定性错误）。'
-                    '请显式设 M>=%d（或 per_freq_M）。证据：%s'
-                    % (groups[gi]['omega_mhz'], int(need), int(have), int(need),
-                       info[gi] if gi < len(info) else ''))
-    geo = photon_geometry(energies, groups, order)
-    n = len(energies)
-    block_shift = np.zeros((geo['P'], 3))
-    ops = []
-    for gi, members in enumerate(groups_by_frequency.values()):
-        representative = members[0]
-        direction, _, _ = spatial_geometry(representative.get('space'))
-        reference_k = wave_k(representative) * direction
-        blocks = geo['nvecs'][gi]
-        block_shift += (blocks - order[gi])[:, None] * reference_k
-        source = np.flatnonzero(blocks < 2 * order[gi])
-        target = source + geo['strides'][gi]
-        raising = sp.csr_matrix((np.ones(len(source)), (target, source)),
-                                shape=(geo['P'], geo['P']))
-        for field in members:
-            plus = sp.kron(raising, 0.5 * field.get('A_plus', field['A']), format='csr')
-            if not compact:
-                plus = plus.toarray()
-            profile = field_profile(field, g, reference_k=reference_k)
-            if np.ndim(profile) == 0:
-                plus = plus * profile
-                profile = None
-            if compact:
-                plus.eliminate_zeros()
-            ops.append((field, plus.astype(complex), profile))
-    return geo, np.repeat(block_shift, n, axis=0), ops
-
-
-def _decay_channels(decays, states, temperature, *, spontaneous_rates=None):
-    def magnetic_projection(state):
-        if state.get('mI') is not None:
-            return float(state['mj']) + float(state['mI'])
-        return float(state.get('m', 0.0))
-
-    gamma = np.zeros(len(states))
-    channels = []
-
-    def append(channel, spontaneous=0.):
-        channels.append(channel)
-        if spontaneous_rates is not None:
-            spontaneous_rates.append(spontaneous)
-
-    for d in decays:
-        if isinstance(d, dict):
-            source, target, rate = int(d['from']), d.get('to'), float(d['gamma_mhz'])
-            q = d.get('q')
-        elif hasattr(d, 'i'):
-            source, target, rate = int(d.i), d.to, float(d.gamma)
-            q = None
-        else:
-            source, target, rate = int(d[0]), d[2], float(d[1])
-            q = None
-        if not np.isfinite(rate) or rate < 0:
-            raise ValueError('grid 衰变速率须为有限非负数')
-        if not rate:
-            continue
-        if target is not None:
-            target = int(target)
-        if target is None or target == source:
-            gamma[source] += rate
-            append((source, target, rate, 0, 0.0))
-            continue
-        signed_frequency = float(states[source]['E_mhz']) - float(states[target]['E_mhz'])
-        frequency = abs(signed_frequency)
-        if q is None:
-            q = round(magnetic_projection(states[target]) - magnetic_projection(states[source]))
-        if q not in (-1, 0, 1):
-            raise ValueError('grid 电偶极衰变的 q 须为 -1、0 或 1')
-        nb = 0.0
-        if temperature > 0.0 and frequency > 0.0:
-            exponent = h * frequency * 1e6 / (k * temperature)
-            nb = 1.0 / np.expm1(exponent) if exponent < 700.0 else 0.0
-        recoil = 2.0 * np.pi * frequency / c
-        emission = rate * (1.0 + nb)
-        gamma[source] += emission
-        append((source, target, emission, q, -recoil), rate if signed_frequency > 0 else 0.)
-        if nb:
-            absorption = rate * nb
-            gamma[target] += absorption
-            append((target, source, absorption, -q, recoil))
-    return gamma, channels
-
-
-def _recoil_direction(q, rng):
-    """Dipole radiation angular distribution around the atomic z axis."""
-    while True:
-        u = rng.uniform(-1.0, 1.0)
-        density = 1.0 - u * u if q == 0 else 0.5 * (1.0 + u * u)
-        if rng.random() < density:
-            break
-    phi = rng.uniform(0.0, 2.0 * np.pi)
-    sin_theta = np.sqrt(1.0 - u * u)
-    return np.array([sin_theta * np.cos(phi), sin_theta * np.sin(phi), u])
-
-
 def _time_segments(t, fields, dt, *, merge_free=False):
     """Keep sample times and known envelope edges on step boundaries.
 
@@ -347,141 +217,6 @@ def _time_segments(t, fields, dt, *, merge_free=False):
                  else max(1, int(np.ceil((hi - lo) / dt - 1e-12))))
         intervals.append((lo, hi, steps, output.get(hi)))
     return intervals
-
-
-def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel, cache,
-                reports=None, stage=None):
-    from .grid_bound import bound_modes, laboratory_modes
-    from .grid_bound_modes import TrapBasis
-    from .grid_bound_projection import BoundSpectralProjector
-
-    if not isinstance(spec, dict):
-        raise ValueError('grid prepare / recapture 须为字典')
-    traps = [f for f in fields if f.get('label') == spec.get('field')]
-    if len(traps) != 1 or (traps[0].get('space') or {}).get('kind') != 'gaussian':
-        raise ValueError('grid prepare / recapture.field 须唯一指向一束高斯阱光')
-    labels = spec.get('state_labels')
-    if labels is None:
-        indices = list(np.flatnonzero(initial))
-        if len(indices) != 1:
-            raise ValueError('grid 叠加初态下须显式设置束缚态 state_labels')
-    else:
-        state_by_label = {s['label']: i for i, s in enumerate(states)}
-        if (not isinstance(labels, (list, tuple)) or not labels
-                or len(set(labels)) != len(labels)
-                or any(label not in state_by_label for label in labels)):
-            raise ValueError('grid state_labels 须为当前基组中的唯一态名列表')
-        indices = [state_by_label[label] for label in labels]
-    energies = np.array([float(s['E_mhz']) for s in states])
-    order = external.get('M')
-    if isinstance(order, (list, tuple)):
-        frequencies = list(dict.fromkeys(f['omega_L_mhz'] for f in fields))
-        order = order[frequencies.index(traps[0]['omega_L_mhz'])]
-    reduction = spec.get('reduction')
-    if reduction is not None and not isinstance(reduction, dict):
-        raise ValueError('grid reduction 须为字典')
-    projection = spec.get('projector')
-    if projection is not None and (stage != 'recapture' or reduction is not None):
-        raise ValueError('grid projector 需要单独配置于 recapture')
-    compact = external.get('subspace') == 'exact' or reduction is not None or projection is not None
-    geo, shift, ops = _assemble_grid_fields(
-        traps, energies - energies.min(), dict(M=order), grid, compact=compact)
-    graph = ReachableBlocks(ops, geo['dim'])
-    projector = (BoundSpectralProjector(projection, geo, grid, tv, len(states), check_cancel,
-                                        backend=external.get('projector_backend'))
-                 if projection is not None else None)
-    tolerance = float(spec.get('edge_tolerance', 0.01))
-    if not np.isfinite(tolerance) or not 0.0 < tolerance < 1.0:
-        raise ValueError('grid edge_tolerance 须在 (0,1) 内')
-    amplitude = float(spec.get('amplitude', 1.0))
-    center = geo['p_center'] * len(states)
-    eigenvalues = []
-    eigenvectors = []
-    reduction_key = None if reduction is None else (
-        float(reduction.get('tolerance', 0)), float(reduction.get('window_ns', 0)),
-        bool(reduction.get('fallback_exact', True)))
-    groups = {}
-    components = graph.labels((0,))
-    for idx in indices:
-        groups.setdefault(components[center + idx], []).append(idx)
-    if projector is not None:
-        # A bound window is anchored at the lowest target of its group. Targets in
-        # another hyperfine manifold (gigahertz apart while the trap depth is tens
-        # of megahertz) would fall outside that window and silently project to
-        # zero, and the projector cannot split them because its blocks must not
-        # share columns. Refuse instead of returning a wrong zero.
-        # Group by the quantum-number labels, not by an absolute energy bucket:
-        # rounding E/1000 shifts with the overall energy zero point, so adding a
-        # constant to every level would fake a cross-manifold error.  Fall back to
-        # the RELATIVE energy span (which is translation invariant) for inputs
-        # that carry no quantum numbers.
-        def _manifold_key(i):
-            s = states[i]
-            if all(s.get(k) is not None for k in ('n', 'l', 'j')):
-                return (int(s['n']), int(s['l']), float(s['j']), s.get('F'))
-            return None
-
-        keys = {_manifold_key(i) for i in indices}
-        if None not in keys and len(keys) > 1:
-            raise ValueError(
-                'grid recapture.projector 的 state_labels 跨越了 %d 个超精细流形'
-                '（能量相差 GHz 量级，而阱深只有几十 MHz）。投影读出只接受同一流形'
-                '（同一束缚窗）的目标；请按流形分别给 state_labels，或改用显式束缚模'
-                % len(keys))
-        if None in keys:
-            span = float(np.max(energies[indices]) - np.min(energies[indices]))
-            if span > 1000.0:
-                raise ValueError(
-                    'grid recapture.projector 的 state_labels 相对能量跨度 %.6g MHz'
-                    '（阱深只有几十 MHz），投影读出只接受同一束缚窗的目标'
-                    % span)
-    for group in groups.values():
-        targets = tuple(sorted(group))
-        idx = min(targets, key=energies.__getitem__)
-        max_modes = 64 if projector is not None else int(spec.get('max_modes', 64))
-        key = (traps[0]['label'], targets, amplitude, max_modes, tolerance, compact, reduction_key,
-               projector is not None)
-        if key not in cache:
-            report = {}
-            levels, modes = bound_modes(
-                grid, geo, shift, ops, center + np.asarray(targets), amplitude,
-                max_modes=max_modes, edge_tolerance=tolerance,
-                check_cancel=check_cancel, fft_workers=external.get('fft_workers'),
-                compact=compact, graph=graph, reduction=reduction, report=report,
-                projector=projector is not None,
-                # ``anchor`` may sit inside ``projector`` or at the ``recapture``
-                # level; both must be honoured, otherwise the bound window falls
-                # back to anchoring at the lowest target channel and the weight
-                # collapses to ~0 (silent wrong answer, not an error).
-                anchor=((projection.get('anchor') if projection is not None else None)
-                        or (spec.get('anchor') if isinstance(spec, dict) else None)),
-                inverse_mode=external.get('inverse_mode'),
-                inverse_rtol=external.get('inverse_rtol'),
-                far_split=external.get('far_split'),
-                inverse_basis=external.get('inverse_basis'),
-                inverse_backend=external.get('inverse_backend'),
-                # The readout's own backend, never inferred from the propagation
-                # backend: the bound operator is a SciPy LinearOperator, so a cupy
-                # vector handed to it dies in ``np.asarray``.
-                backend=external.get('projector_backend'))
-            cache[key] = levels, modes, report
-        levels, modes, report = cache[key]
-        if reports is not None:
-            target_labels = [states[i].get('label', str(i)) for i in targets]
-            reports.append(dict(stage=stage, field=traps[0]['label'],
-                                state=states[idx].get('label', str(idx)),
-                                state_labels=target_labels, **report))
-        if levels is not None:
-            eigenvalues.extend((energies[idx] - energies[indices[0]]) + levels)
-        eigenvectors.append(modes)
-    if projector is not None:
-        projector.install(eigenvectors)
-        modes = projector
-    elif compact:
-        modes = TrapBasis(eigenvectors, geo, shift, grid, tv, len(states))
-    else:
-        modes = laboratory_modes(np.concatenate(eigenvectors), geo, shift, grid, tv, len(states))
-    return np.asarray(eigenvalues), modes
 
 
 #: `eigh_dtype="compute"` 允许的每步相位误差上界（rad）。fp32 的尾数只有 24 位，
@@ -613,8 +348,8 @@ def evolve_grid(states, fields, psi0, t_grid, *,
                 cancel=None, **kw):
     """Evolve one atom with p²/2m, its internal Hamiltonian, and -d·E(R,t)."""
     import time
-    from .grid_bound_modes import TrapBasis
-    from .grid_bound_projection import BoundSpectralProjector
+    from src.core.grid_bound_modes import TrapBasis
+    from src.core.grid_bound_projection import BoundSpectralProjector
 
     log = log or (lambda *a: None)
     start = time.perf_counter()
@@ -686,7 +421,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
     torch_real_dtype = None
     xp = np
     if torch_backend:
-        from .grid_torch import TorchBackend, real_of
+        from src.core.grid_torch import TorchBackend, real_of
         xp = TorchBackend(ext)
         torch_real_dtype = real_of
     elif backend in ('auto', 'cupy') and (backend == 'cupy' or ext.get('gpu')):
@@ -1043,8 +778,8 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         # Harmonic analytic preparation.  The widths come from the trap curvature
         # derived from the field, so nothing is hand-set — but this IS an
         # approximation (no bound-mode solve), and EL requires it to be loud.
-        from .grid_harmonic import trap_harmonic_state
-        from .grid_phase_space import derive_depth_mhz
+        from src.core.grid_harmonic import trap_harmonic_state
+        from src.core.grid_phase_space import derive_depth_mhz
 
         traps = [f for f in fields if f.get('label') == prep_spec.get('field')]
         if len(traps) != 1 or (traps[0].get('space') or {}).get('kind') != 'gaussian':
@@ -1183,7 +918,7 @@ def evolve_grid(states, fields, psi0, t_grid, *,
         spec_rs = ext['recapture']
         if isinstance(spec_rs, dict) and spec_rs.get('phase_space') is not None:
             # Classical phase-space capture with the potential derived from H.
-            from .grid_phase_space import PhaseSpaceReadout
+            from src.core.grid_phase_space import PhaseSpaceReadout
             from scipy.constants import hbar as HBAR
 
             ps_spec = spec_rs['phase_space'] if isinstance(spec_rs['phase_space'], dict) else {}

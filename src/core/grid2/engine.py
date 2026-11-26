@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """单体三维外态的 torch 批处理引擎（``evolve_grid2``）。
 
-对外接口与 ``evolve_grid(...)`` 对齐，便于将来整体切换；内核见
+对外接口与旧引擎签名对齐，便于将来整体切换；内核见
 ``grid2_torch.py`` 的说明。与旧引擎的三处**有意**差异（其余逐项等价）：
 
 1. **吸收层是局域哈密顿量的虚对角元**，每步都在指数里（旧引擎每 8 步在一个
@@ -135,8 +135,9 @@ class _Grid2Run:
 
     # -- 一次性准备 --------------------------------------------------
     def setup(self):
-        from src.core.evolve_grid import (ENV_FLOOR, _assemble_grid_fields,
-                                  _decay_channels, absorber_layer, grid_from_spec)
+        from src.core.grid_fields import _assemble_grid_fields, _decay_channels
+        from src.core.grid_geometry import absorber_layer, grid_from_spec
+        from src.core.grid_modes import ENV_FLOOR, _trap_modes
         self.ENV_FLOOR = ENV_FLOOR
         ext = self.ext
         self._refuse_unimplemented()
@@ -291,11 +292,12 @@ class _Grid2Run:
             if ext.get(key) is not None:
                 raise NotImplementedError(
                     'grid2 未实现 %s。它属于另一套读出/账目，不能在 grid2 里'
-                    '静默近似；请先用 evolve_grid 跑该算例，或给 grid2 补一条'
+                    '静默近似；请先用归档引擎跑该算例，或给 grid2 补一条'
                     '与旧引擎逐位对拍的实现。' % what)
 
     def _readouts(self):
-        from src.core.evolve_grid import _assemble_grid_fields, _trap_modes
+        from src.core.grid_fields import _assemble_grid_fields
+        from src.core.grid_modes import _trap_modes
         ext, g = self.ext, self.g
         self.trap_cache = {}
         self.readout_reports = []
@@ -589,7 +591,7 @@ class _Grid2Run:
         H = K + U(r)，U 为目标通道的带符号光移（从局域哈密顿量的本征值插值）。
         一条轨迹一个随机向量 ξ ⇒ 一个 ψ；集合平均就是截断吉布斯态。
         """
-        from src.core.evolve_grid import _assemble_grid_fields
+        from src.core.grid_fields import _assemble_grid_fields
         from .gibbs import HalfBoltzmannGibbs, kT_mhz, dressed_potential_mhz
 
         ext, g = self.ext, self.g
@@ -709,7 +711,7 @@ class _Grid2Run:
         **相对**跳跃概率），不再把总范数补回 1 —— 否则吸收层拿走的份额会被
         悄悄还原（旧引擎的 bug 之一）。
         """
-        from src.core.evolve_grid import _recoil_direction
+        from src.core.grid_fields import _recoil_direction
         space = self.space
         psi_x, amp = self._physical(psi, now)
         pops = self._pops(amp)
