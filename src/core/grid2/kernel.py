@@ -244,10 +244,16 @@ class LocalKernel:
         self.space = space
         self.device = space.device
         self.dtype = space.dtype
+        self.real = space.real
         self.K = int(space.K)
         ext = dict(ext or {})
         self.diag_np = np.asarray(diag, complex)
         self.diag_t = torch.as_tensor(self.diag_np, dtype=self.dtype,
+                                      device=self.device)
+        # H 的组装与对角化**必须**用双精度：基组对角可以到 1e8-1e9 MHz，
+        # 而 float32 在 1e9 处的最小间隔是 ~64 MHz —— 比耦合（几十 MHz）还大，
+        # 会给出错的本征矢。旧引擎的做法是 eigh 用 c128、只把幺正阵降到传播精度。
+        self.diag64 = torch.as_tensor(self.diag_np, dtype=torch.complex128,
                                       device=self.device)
         self.waves = []
         for plus, minus, profile in waves:
@@ -295,15 +301,16 @@ class LocalKernel:
         got = self._matrix_cache.get(key)
         if got is not None:
             return got
-        H = torch.diag_embed(self.diag_t.clone())
+        H = torch.diag_embed(self.diag64.clone())
         for env, (plus, minus, _) in zip(envs, self.waves):
             if not env:
                 continue
             # minus 就是 plus.conj().T（构造时按 _assemble_grid_fields 的约定算好）
             H = H + float(env) * plus + float(env) * minus
-        energy, vectors = torch.linalg.eigh(H)
+        energy, vectors = torch.linalg.eigh(H)          # c128
         phase = torch.exp(-1j * (CONV * float(dt)) * energy)
-        W = (vectors * phase.unsqueeze(-2)) @ vectors.conj().transpose(-1, -2)
+        W = ((vectors * phase.unsqueeze(-2)) @ vectors.conj().transpose(-1, -2)
+             ).to(self.dtype)
         self._matrix_cache = {key: W}
         return W
 
@@ -341,7 +348,7 @@ class LocalKernel:
         for lo in range(0, P, self.chunk):
             hi = min(lo + self.chunk, P)
             c = hi - lo
-            H = torch.diag_embed(diag_rep.expand(c, K).clone())
+            H = torch.diag_embed(self.diag64.expand(c, K).clone())
             for env, (plus, minus, profile) in zip(envs, self.waves):
                 if not env:
                     continue
@@ -353,10 +360,15 @@ class LocalKernel:
                     field = float(env) * profile[lo:hi]
                     H = H + field.view(c, 1, 1) * plus.unsqueeze(0)
                     H = H + field.conj().view(c, 1, 1) * minus.unsqueeze(0)
-            energy, vectors = torch.linalg.eigh(H)
+            energy, vectors = torch.linalg.eigh(H)          # c128
             phase = torch.exp(-1j * (CONV * float(dt)) * energy)
             if damp_flat is not None:
-                phase = phase * damp_flat[lo:hi].unsqueeze(-1)
+                phase = phase * damp_flat[lo:hi].unsqueeze(-1).to(phase.dtype)
+            # U = V·diag(phase)·V†（每个格点一个 K×K），再一次性降到传播精度。
+            # 这比"两次 einsum 乘本征矢"少一半的 K² 工作量，且 fp64 的代价
+            # 只落在 K×K 的小矩阵上（不是 B×P×K 的大张量）。
+            U = ((vectors * phase.unsqueeze(-2))
+                 @ vectors.conj().transpose(-1, -2)).to(self.dtype)
             # V†psi → 相位 → V·(...)。用 einsum 写死下标，避免 matmul 把
             # (B,c,1,K) 与 (c,K,K) 的批维按右对齐广播成 (B,c,c)。
             if damp_flat is not None and lost is not None:
@@ -364,10 +376,9 @@ class LocalKernel:
                           + flat[:, lo:hi, :].imag ** 2)
                          * (1.0 - damp_flat[lo:hi].view(-1, 1) ** 2)).sum(dim=(1, 2)) \
                     * self.space.dv
-            coeff = torch.einsum('cjk,bcj->bck', vectors.conj(), flat[:, lo:hi, :])
-            coeff = coeff * phase
-            flat[:, lo:hi, :] = torch.einsum('cjk,bck->bcj', vectors, coeff)
-            del H, energy, vectors, phase, coeff
+            chunk = flat[:, lo:hi, :]
+            flat[:, lo:hi, :] = torch.einsum('cjk,bck->bcj', U, chunk)
+            del H, energy, vectors, phase, U
         return flat
 
 

@@ -75,11 +75,15 @@ class _Reconstructor:
             photons = self.ids // self.n
             for photon in np.unique(photons):
                 selected = np.flatnonzero(photons == photon)
+                # target 必须是 ``physical_ids`` 里的**位置**，不是物理态编号：
+                # amp 的最后一维只有 len(physical_ids) 宽（compact 时可能远小于 n）。
+                # 用 slots[selected] 当索引会在"部分物理态可达"时越界/串列。
+                positions = np.searchsorted(self.physical_ids, slots[selected])
                 self.photon_slots.append((
                     int(photon),
                     torch.as_tensor(selected, dtype=torch.long,
                                     device=space.device),
-                    torch.as_tensor(slots[selected], dtype=torch.long,
+                    torch.as_tensor(positions, dtype=torch.long,
                                     device=space.device)))
         centre = self.p_center * self.n + np.arange(self.n)
         self.center_cols = np.searchsorted(self.ids, centre)
@@ -835,12 +839,15 @@ class _Grid2Run:
         else:
             live = None
         d = self._lost_step.to(torch.float64)
-        diff = (n_now - tracked).abs()
         if live is not None:
             d = torch.where(live, d, torch.zeros_like(d))
-            diff = torch.where(live, diff, torch.zeros_like(diff))
         absorbed = absorbed + d
         tracked = 1.0 - absorbed
+        # 漂移必须拿"本步损失已经记进 tracked"的**新**值去比：先 update 再比，
+        # 否则每步都会把"这一步的物理吸收"误记成漂移（实测 4.6%！）。
+        diff = (n_now - tracked).abs()
+        if live is not None:
+            diff = torch.where(live, diff, torch.zeros_like(diff))
         drift = torch.maximum(drift, diff)
         n_prev = torch.where(live, n_now, tracked) if live is not None else n_now
         if self.norm_guard and int(step) % self.norm_every == 0:
@@ -1146,7 +1153,9 @@ class _Grid2Run:
         absorbed_t = self.absorbed_t.cpu().numpy()
         drift_t = self.drift_t.cpu().numpy()
         measured_last = self.measured_t.cpu().numpy()
-        absorbed_fraction = float(absorbed_t.mean())
+        # 与旧引擎同口径：N 条轨迹的**总和**（evolve_grid 的 absorbed_fraction 是
+        # absorbed_norm[0] 对全部样本/轨迹累加的结果），不是平均值。
+        absorbed_fraction = float(absorbed_t.sum())
         drift_max = float(drift_t.max()) if drift_t.size else 0.0
         result = dict(
             t=t, pops=pops, states=self.states, method='grid2',

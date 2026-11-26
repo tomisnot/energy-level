@@ -135,8 +135,10 @@ def test_npts(tol=1e-9, verbose=True):
         times = np.linspace(0., 2000., npts)
         for ntraj in (1, 8, 64):
             out = _grid2(states, [], 0, times, external=dict(base, n_traj=ntraj))
+            # absorbed_fraction 是 N 条轨迹的**总和**（旧引擎口径）⇒ 跨轨迹数比较时
+            # 要换成"每条轨迹的平均"，否则 n_traj=64 会天然大 64 倍。
             table[(npts, ntraj)] = (out['pops'][-1].copy(),
-                                    float(out['absorbed_fraction']),
+                                    float(out['absorbed_fraction']) / ntraj,
                                     float(out['survival_probability']))
             if verbose:
                 print('  npts=%3d ntraj=%2d  pops=%s  absorbed=%.12f'
