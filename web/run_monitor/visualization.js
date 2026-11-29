@@ -692,7 +692,10 @@ export class ResultView {
     const note=this.root.querySelector('.result-note')
     if(note)note.textContent=[ds.sampling,this.data.approximation?`近似：${this.data.approximation}`:'',this.data.notes?.[0]].filter(Boolean).join(' · ')
     const readout=this.root.querySelector('.node-readout')
-    if(readout)readout.textContent=hasPop?('当前帧：'+levels.map((l)=>`${String(l.label).split(',')[0].split(' ')[0]} ${fmt(popOf[String(l.i)],3)}`).join(' · ')):''
+    // 这里**不要**把每一帧的全部能级布居拼成一行文本：110 个能级会铺满整张
+    // 图、盖住能级/驱动图案，而且信息和「能级布居」页重复。清空即可，
+    // 点击读数仍由 431 行那条路径写这个元素。
+    if(readout)readout.textContent=''
     const play=this.root.querySelector('.play');if(play)play.textContent=this.state.playing?'Ⅱ':'▶'
     const scrubEl=this.root.querySelector('.scrub');if(scrubEl)scrubEl.value=String(Math.round(this.state.fraction*1000))
     const coord=this.root.querySelector('.coordinate')

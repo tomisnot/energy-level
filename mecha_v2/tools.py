@@ -384,6 +384,29 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                 return _run_status_view(value)
             time.sleep(0.1)
 
+    def _run_sim_entry(*, cancel_after_sec=None, device="local", **kw):
+        return _run_sim(engine, gate, cancel_after_sec=cancel_after_sec,
+                        spec=None, device=device, isolated=(device != "local"))
+
+    _add("run_sim",
+         "同步跑一次演化，返回终态布居摘要（top 态 + 平均布居）。"
+         "长任务用 submit_job；本工具不能从外部取消。",
+         {"cancel_after_sec": {"type": "number", "description": "超时自动请求取消"},
+          "device": {"type": "string", "default": "local", "description": "local 或远程设备名"}},
+         [], ["ok", "method", "n_t", "n_states", "top_states_avg_pop", "final_top_pop"],
+         _call(_run_sim_entry), side_effect=True)
+
+    def _submit_job_entry(*, cancel_after_sec=None, device="local"):
+        from mecha.surface import ExecutionContext
+        return _run_sim(engine, gate, cancel_after_sec=cancel_after_sec,
+                        spec=None, device=device, isolated=(device != "local"))
+
+    _add("submit_job",
+         "把当前配置提交为后台演化，立即返回 accepted + run_id；用 read_job 查。",
+         {"cancel_after_sec": {"type": "number", "description": "超时自动取消"},
+          "device": {"type": "string", "default": "local", "description": "local 或远程设备名"}},
+         [], ["ok", "accepted", "run_id"], _call(_submit_job_entry), side_effect=True)
+
     _add("read_job",
          "查后台运行状态：给 run_id 查单个；不给则列最近运行。"
          "wait_s>0 时等待终态或超时。",
@@ -461,6 +484,170 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
          _call(lambda actions, spec=None, spec_patch=None, pick=None:
                _run_actions(engine, surface, gate, channel, actions, spec, spec_patch, pick)),
          side_effect=True)
+
+    # ---- 只读探针 / 组 / 存档 / 写权（与运行能力同层，都是薄包装） ----
+    def _read_write_authority():
+        try:
+            mode = authority.mode()
+            view = {"mode": str(mode), "ai_can_write": "ai" in str(mode).lower()}
+        except Exception as exc:
+            view = {"mode": "unknown", "ai_can_write": None,
+                    "error": str(exc)[:120]}
+        return {"ok": True, **view}
+
+    _add("read_write_authority",
+         "读当前写权：现在哪些软件在跑、各自归谁写、怎么切到人工。"
+         "只读自省；写被拒之后先调它。",
+         {}, [], ["ok", "mode"], _call(_read_write_authority), side_effect=False)
+
+    def _remote_probe(device="local"):
+        import subprocess
+        from remote_compute.device import SshDevice
+        probe = """
+import json, os, platform, sys
+from pathlib import Path
+out = {'python': sys.version.split()[0], 'platform': platform.platform()[:120]}
+out['executable'] = sys.executable
+for mod in ('torch', 'cupy', 'numpy', 'scipy'):
+    try:
+        m = __import__(mod)
+        out[mod] = getattr(m, '__version__', '?')
+    except Exception:
+        out[mod] = None
+torch = __import__('torch') if out.get('torch') else None
+if torch is not None:
+    try:
+        out['cuda'] = bool(torch.cuda.is_available())
+        if out['cuda']:
+            out['gpu'] = torch.cuda.get_device_name(0)
+            out['gpu_mem_gb'] = round(torch.cuda.get_device_properties(0).total_memory / 1e9, 1)
+    except Exception as exc:
+        out['cuda'] = 'error: ' + str(exc)[:80]
+base = Path(os.environ.get('LOCALAPPDATA', os.path.expanduser('~'))) / 'ELCompute'
+out['deployed_versions'] = sorted(p.name for p in base.glob('*')) if base.is_dir() else []
+out['ok'] = True
+print(json.dumps(out))
+"""
+        try:
+            if str(device) == "local":
+                import sys as _sys
+                cmd = [_sys.executable, "-B", "-c", probe]
+            else:
+                cmd = SshDevice.load(device).command(["-B", "-c", probe], deployed=True)
+            proc = subprocess.run(cmd, capture_output=True, timeout=90)
+        except FileNotFoundError:
+            return {"ok": False, "device": device, "reachable": False,
+                    "error": "找不到 ssh 可执行文件"}
+        except subprocess.TimeoutExpired:
+            return {"ok": False, "device": device, "reachable": True,
+                    "error": "探针超时 90 s"}
+        if proc.returncode != 0:
+            from remote_compute.client import clean_stderr
+            return {"ok": False, "device": device, "reachable": True,
+                    "error": clean_stderr(proc.stderr.decode("utf-8", "replace"))[:300],
+                    "returncode": proc.returncode}
+        try:
+            return json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+        except Exception as exc:
+            return {"ok": False, "device": device, "reachable": True,
+                    "error": "探针输出无法解析: " + str(exc)[:120]}
+
+    _add("remote_probe",
+         "远程环境探针：可达性、python/torch/cupy 版本、GPU 型号与显存、"
+         "已部署的 EL 源码版本。device=local 也适用。",
+         {"device": {"type": "string", "default": "local",
+                     "description": "local 或 devices.json 里登记的名字"}},
+         [], ["ok", "device", "reachable"], _call(_remote_probe), side_effect=False)
+
+    def _read_group(group_id=None):
+        from mecha_v2 import groups
+        el = getattr(engine, "el_results", None)
+        if el is None:
+            raise MechaError("结果层未就绪", kind="no_results")
+        root = el.cards.root.parent
+        if not group_id:
+            import glob
+            files = sorted(glob.glob(str(root / "groups" / "*.json")),
+                           key=lambda p: -os.path.getmtime(p))
+            out = []
+            for f in files[:20]:
+                try:
+                    out.append(groups.read(root, os.path.basename(f)[:-5]))
+                except Exception:
+                    pass
+            return {"ok": True, "groups": out, "state": "list"}
+        try:
+            return {"ok": True, **groups.read(root, str(group_id))}
+        except FileNotFoundError:
+            raise MechaError("组不存在", kind="unknown_group")
+
+    _add("read_group",
+         "查一个编排组的清单与进度：不给 group_id 则列出最近的组。",
+         {"group_id": {"type": "string", "description": "submit_group 返回的 group_id"}},
+         [], ["ok", "group_id", "state", "counts"], _call(_read_group), side_effect=False)
+
+    def _cancel_group(group_id):
+        from mecha_v2 import groups
+        el = getattr(engine, "el_results", None)
+        root = el.cards.root.parent if el is not None else None
+        if not group_id:
+            raise MechaError("缺少 group_id", kind="missing_group_id")
+        try:
+            g = groups.read(root, str(group_id))
+        except Exception:
+            g = {"id": group_id}
+        # 运行中取消由 jobs 层按 run_id 逐个请求；这里把组标记 + 成员卡片同步。
+        cancelled = []
+        for point in g.get("points", []):
+            rid = point.get("run_id")
+            if rid and point.get("status") in ("queued", "running", None):
+                try:
+                    cancelled.append({"run_id": rid,
+                                      **jobs.cancel(rid)})
+                except Exception as exc:
+                    cancelled.append({"run_id": rid, "error": str(exc)[:120]})
+            elif point.get("status") == "queued":
+                point["status"] = "cancelled"
+                point["error"] = "已取消（未开始）"
+        g["state"] = "cancelled"
+        groups.save(root, g)
+        if el is not None:
+            for p in g.get("points", []):
+                if p.get("run_id"):
+                    try:
+                        el.cards.set_group(p["run_id"], g)
+                    except Exception:
+                        pass
+        return {"ok": True, "group_id": group_id, "cancel_requested": True,
+                "cancelled": cancelled, "running_point": g.get("running_point")}
+
+    _add("cancel_group",
+         "取消一个编排组：队列里还没开始的点全部标记取消，正在跑的那点请求取消，"
+         "并且不再自动推进下一格。",
+         {"group_id": {"type": "string", "description": "submit_group 返回的 group_id"}},
+         ["group_id"], ["ok", "group_id", "cancel_requested"],
+         _call(_cancel_group), side_effect=True)
+
+    def _read_spec(run_id):
+        rid = str(run_id or "").strip()
+        if not rid:
+            raise MechaError("缺少 run_id", kind="missing_run_id")
+        el = getattr(engine, "el_results", None)
+        if el is None:
+            raise MechaError("结果层未就绪", kind="no_results")
+        try:
+            spec = el.cards.read_spec(rid)
+            meta = el.cards.meta(rid)
+        except FileNotFoundError as exc:
+            raise MechaError("该卡片没有保存 spec", kind="spec_unavailable") from exc
+        return {"ok": True, "run_id": rid, "spec": spec,
+                "sha256": meta.get("spec_sha256"), "bytes": meta.get("spec_bytes")}
+
+    _add("read_spec",
+         "读回这次运行的完整 spec（当时真正落地的配置快照）。卡片上的 "
+         "input_view 只是投影；要复现光强、external、waves 必须用这里。",
+         {"run_id": {"type": "string", "description": "run_id（卡片 id）"}},
+         ["run_id"], ["ok", "run_id", "spec"], _call(_read_spec), side_effect=False)
 
     return reg
 
