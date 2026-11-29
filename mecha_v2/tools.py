@@ -543,11 +543,16 @@ print(json.dumps(out))
                     out.append(groups.read(root, os.path.basename(f)[:-5]))
                 except Exception:
                     pass
-            return {"ok": True, "groups": out, "state": "list"}
+            return {"ok": True, "group_id": None, "groups": out, "state": "list"}
         try:
-            return {"ok": True, **groups.read(root, str(group_id))}
+            g = groups.read(root, str(group_id))
         except FileNotFoundError:
             raise MechaError("组不存在", kind="unknown_group")
+        return {"ok": True, "group_id": str(group_id),
+                "state": g.get("state"), "counts": g.get("counts"),
+                "axis": g.get("axis"), "metric": g.get("metric"),
+                "label": g.get("label"), "points": g.get("points") or [],
+                "running_point": g.get("running_point")}
 
     _add("read_group",
          "查一个编排组的清单与进度：不给 group_id 则列出最近的组。",
