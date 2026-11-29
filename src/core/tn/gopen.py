@@ -74,7 +74,11 @@ class GpuOpen:
         ok = nrm > 0
         if not bool(ok.all()):
             return cores, alive
-        cores[3] = cores[3] / torch.sqrt(nrm)[:, None, None, None].to(cores[3].dtype)
+        # 不做重归一化：衰减造成的范数损失要如实留在 cores 里（loss 由
+        # sum(pops) 记账）。强行 /sqrt(nrm) 会把态拉回范数 1、**破坏 c 轴的
+        # 规范**，使依赖 expect_diag 的读出（相空间 k²）算错——decay_index=0
+        # 时 RR 塌到 0 就是这个原因。pops 用 m/nrm 只用于**跳跃概率分布**，
+        # 不改 cores。
         pops = (m / nrm[:, None]).cpu().numpy()
         # level-indexed populations (sum over photon blocks)
         P = int(getattr(self.eng, 'P', 1))
