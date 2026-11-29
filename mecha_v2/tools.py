@@ -532,10 +532,10 @@ print(json.dumps(out))
         el = getattr(engine, "el_results", None)
         if el is None:
             raise MechaError("结果层未就绪", kind="no_results")
-        root = el.cards.root.parent
+        root = el.cards.root.parent / "groups"
         if not group_id:
             import glob
-            files = sorted(glob.glob(str(root / "groups" / "*.json")),
+            files = sorted(glob.glob(str(root / "*.json")),
                            key=lambda p: -os.path.getmtime(p))
             out = []
             for f in files[:20]:
@@ -557,7 +557,7 @@ print(json.dumps(out))
     def _cancel_group(group_id):
         from mecha_v2 import groups
         el = getattr(engine, "el_results", None)
-        root = el.cards.root.parent if el is not None else None
+        root = (el.cards.root.parent / "groups") if el is not None else None
         if not group_id:
             raise MechaError("缺少 group_id", kind="missing_group_id")
         try:
