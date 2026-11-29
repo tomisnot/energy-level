@@ -230,7 +230,7 @@ class Wave:
 
     def __init__(self, name, freq_mhz, envelope, pol='π',
                  offset_ns=0.0, intensity_mwcm2=100.0, drive=None,
-                 elliptical=None, space=None):
+                 elliptical=None, space=None, a_plus=None):
         # space：外态复电场。可为平面波或给定 w0_um 的近轴高斯光束，
         # 都接受 direction（默认 +z）、origin_um 和 phase_rad。
         self.space = dict(space) if isinstance(space, dict) else space
@@ -251,6 +251,11 @@ class Wave:
         self.intensity_mwcm2 = float(intensity_mwcm2)
         # 辅助驱动对（仅用于辅助定频率/光强；不参与演化结算）
         self.drive = drive   # dict(g=spec, e=spec)
+        # 显式偶极耦合矩阵（来自标定，不走第一性原理偶极计算）。
+        # None = 由 build_fields_exact 按偏振/光强算（默认）；给了就原样用。
+        # 绿线 1013 的 6P3/2<->60S 在 F/mJ 混合基组里偶极矩阵元算不出来，
+        # 但该跃迁有实验标定（peak Rabi 52/30 MHz），只能走这条显式路径。
+        self.a_plus = a_plus
 
     # ---------- 定位 ----------
     def start(self):
@@ -449,6 +454,42 @@ def restore_waves(data):
     """serialize_waves 输出 → Wave/ArbitraryWave 列表。"""
     waves = []
     for d in (data or []):
+        if d.get('type') == 'exact':
+            # 显式 A_plus 矩阵（实验标定的耦合，不走偶极计算）。
+            # 格式：a_plus = {"re": [[...]], "im": [[...]]}（两个 n×n 实矩阵），
+            # 或 {"dense": [[[re, im], ...], ...]}。必须给 n×n。
+            ap = d.get('a_plus')
+            if ap is None:
+                raise ValueError('type=exact 波须给 a_plus={re,im} 矩阵')
+            if 'pairs' in ap:
+                # 稀疏格式（推荐）：[[i, j, re, im], ...]，只列非零元；
+                # 每对同时写 (i,j) 与共轭 (j,i)，与稠密 A_plus 同语义。
+                n = int(ap['n'])
+                A_plus = np.zeros((n, n), complex)
+                for row in ap['pairs']:
+                    i, j, re, im = int(row[0]), int(row[1]), float(row[2]), float(row[3])
+                    A_plus[i, j] = re + 1j * im
+                    A_plus[j, i] = re + 1j * im
+            elif 're' in ap and 'im' in ap:
+                Ar = np.asarray(ap['re'], float)
+                Ai = np.asarray(ap['im'], float)
+                if Ar.ndim != 2 or Ar.shape != Ai.shape:
+                    raise ValueError('a_plus 矩阵须为 n×n 的 re/im 两矩阵')
+                A_plus = Ar + 1j * Ai
+            else:
+                arr = np.asarray(ap.get('dense'), float)   # (n,n,2)
+                A_plus = arr[..., 0] + 1j * arr[..., 1]
+            env = d['env']
+            if env[0] == 'gauss':
+                env_obj = GaussianEnv(env[1], env[2], env[3])
+            else:
+                env_obj = SquareEnv(env[1], env[2], env[3], env[4])
+            waves.append(Wave(
+                d.get('name', 'exact'), d['freq_mhz'], env_obj,
+                pol=d.get('pol', 'π'), elliptical=d.get('elliptical'),
+                space=d.get('space'), offset_ns=d.get('offset_ns', 0.0),
+                intensity_mwcm2=d.get('intensity', 100.0), a_plus=A_plus))
+            continue
         if d.get('type') == 'arb':
             waves.append(ArbitraryWave(
                 d.get('name', '任意波形'), d['t_ns'], d['amp'],

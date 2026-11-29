@@ -308,6 +308,24 @@ def build_fields_exact(cache, states, waves, *, spatial=False):
     out = []
     N = len(states)
     for w in waves:
+        # 显式标定的 A_plus（实验耦合，如绿线 6P3/2<->60S）：原样用，
+        # 跳过第一性原理偶极计算。这对基组里算不出偶极元的跃迁是唯一途径。
+        _ap = getattr(w, 'a_plus', None)
+        if _ap is not None:
+            A_plus = np.asarray(_ap, complex)
+            if A_plus.shape != (N, N):
+                raise ValueError(
+                    'wave %r 的 a_plus 形状 %s 与基组 %d 态不符'
+                    % (w.name, A_plus.shape, N))
+            if not np.any(A_plus):
+                continue
+            out.append(dict(kind='exact', A=np.abs(A_plus), A_plus=A_plus,
+                            omega_L_mhz=float(w.freq_mhz), waveform=w.waveform,
+                            label=w.name, intensity_mwcm2=w.intensity_mwcm2,
+                            pol=w.pol, elliptical=getattr(w, 'elliptical', None),
+                            space=getattr(w, 'space', None),
+                            edges_ns=w.time_edges()))
+            continue
         if getattr(w, 'kind', None) == 'arb':
             raise ValueError(
                 'build_fields_exact（sambe / mixed 的 kind="exact" 场）不支持'
