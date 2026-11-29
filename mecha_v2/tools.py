@@ -384,29 +384,6 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                 return _run_status_view(value)
             time.sleep(0.1)
 
-    def _run_sim_entry(*, cancel_after_sec=None, device="local", **kw):
-        return _run_sim(engine, gate, cancel_after_sec=cancel_after_sec,
-                        spec=None, device=device, isolated=(device != "local"))
-
-    _add("run_sim",
-         "同步跑一次演化，返回终态布居摘要（top 态 + 平均布居）。"
-         "长任务用 submit_job；本工具不能从外部取消。",
-         {"cancel_after_sec": {"type": "number", "description": "超时自动请求取消"},
-          "device": {"type": "string", "default": "local", "description": "local 或远程设备名"}},
-         [], ["ok", "method", "n_t", "n_states", "top_states_avg_pop", "final_top_pop"],
-         _call(_run_sim_entry), side_effect=True)
-
-    def _submit_job_entry(*, cancel_after_sec=None, device="local"):
-        from mecha.surface import ExecutionContext
-        return _run_sim(engine, gate, cancel_after_sec=cancel_after_sec,
-                        spec=None, device=device, isolated=(device != "local"))
-
-    _add("submit_job",
-         "把当前配置提交为后台演化，立即返回 accepted + run_id；用 read_job 查。",
-         {"cancel_after_sec": {"type": "number", "description": "超时自动取消"},
-          "device": {"type": "string", "default": "local", "description": "local 或远程设备名"}},
-         [], ["ok", "accepted", "run_id"], _call(_submit_job_entry), side_effect=True)
-
     _add("read_job",
          "查后台运行状态：给 run_id 查单个；不给则列最近运行。"
          "wait_s>0 时等待终态或超时。",
@@ -486,20 +463,6 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
          side_effect=True)
 
     # ---- 只读探针 / 组 / 存档 / 写权（与运行能力同层，都是薄包装） ----
-    def _read_write_authority():
-        try:
-            mode = authority.mode()
-            view = {"mode": str(mode), "ai_can_write": "ai" in str(mode).lower()}
-        except Exception as exc:
-            view = {"mode": "unknown", "ai_can_write": None,
-                    "error": str(exc)[:120]}
-        return {"ok": True, **view}
-
-    _add("read_write_authority",
-         "读当前写权：现在哪些软件在跑、各自归谁写、怎么切到人工。"
-         "只读自省；写被拒之后先调它。",
-         {}, [], ["ok", "mode"], _call(_read_write_authority), side_effect=False)
-
     def _remote_probe(device="local"):
         import subprocess
         from remote_compute.device import SshDevice
@@ -547,10 +510,15 @@ print(json.dumps(out))
                     "error": clean_stderr(proc.stderr.decode("utf-8", "replace"))[:300],
                     "returncode": proc.returncode}
         try:
-            return json.loads(proc.stdout.decode("utf-8", "replace").strip().splitlines()[-1])
+            info = json.loads(proc.stdout.decode("utf-8", "replace").strip()
+                              .splitlines()[-1])
         except Exception as exc:
-            return {"ok": False, "device": device, "reachable": True,
+            return {"ok": False, "device": str(device), "reachable": True,
                     "error": "探针输出无法解析: " + str(exc)[:120]}
+        from remote_compute.wire import code_version, sync_gaps
+        info.update(ok=True, device=str(device), reachable=True,
+                    local_version=code_version()[:12], sync_gaps=len(sync_gaps()))
+        return info
 
     _add("remote_probe",
          "远程环境探针：可达性、python/torch/cupy 版本、GPU 型号与显存、"
