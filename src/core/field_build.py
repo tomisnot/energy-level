@@ -365,12 +365,23 @@ def build_fields_exact(cache, states, waves, *, spatial=False):
             factor = -core.rabi_mhz(1.0, E0_sq)
             for i, first in enumerate(states):
                 for j in range(i + 1, N):
-                    second = states[j]
-                    lo, hi = (i, j) if first['E_mhz'] <= second['E_mhz'] else (j, i)
-                    dipole = dipole_q(cache, states[lo], states[hi])
-                    A_plus[hi, lo] = factor * (coeffs @ dipole)
-                    reverse = dipole[::-1].conj() * np.array([-1, 1, -1])
-                    A_plus[lo, hi] = factor * (coeffs @ reverse)
+                    # 与 mixed（非 spatial）装配统一：按**索引顺序** i<j 定
+                    # lower/upper，不按能量排序。dipole_q 内部 q=mj_upper-mj_lower
+                    # 由索引先后定 q 的符号；按能量排序会让同一束 σ± 连到
+                    # 相反 mJ 的里德堡伙伴（60S 连 +1.5 而非 -1.5），与 mixed
+                    # 的 dipole_amplitude 约定冲突。
+                    # dipole_q(lower=states[i], upper=states[j]) 返回
+                    # <states[j]|d_q|states[i]>：i 是初态、j 是末态。A_plus 的
+                    # 行=末态、列=初态（与 _assemble_grid_fields 的 raising
+                    # 约定一致），故 (coeffs@dipole) 放 [j, i]。
+                    dipole = dipole_q(cache, states[i], states[j])
+                    # 与 mixed 统一：单一 q（由偏振 coeffs 给定）的耦合，
+                    # 对称填入两个方向。grid 引擎的 kron(raising,·) + mH
+                    # 只需一个方向；这里对称填保证 A=np.abs(A_plus) 与
+                    # mixed 的 A 逐位一致，不再从 reverse 生出相反 q 的耦合。
+                    val = factor * (coeffs @ dipole)
+                    A_plus[j, i] = val
+                    A_plus[i, j] = val
             if not np.any(A_plus):
                 continue
             out.append(dict(kind='exact', A=np.abs(A_plus), A_plus=A_plus,
