@@ -1,195 +1,179 @@
-"""Clean MPS/MPO primitives with machine-precision application and certified
-truncation.  No array of size N*K is ever formed.
+"""Batched four-site MPS algebra for TN.
 
-Conventions: an MPS core is (left bond, physical, right bond); an MPO core is
-(left bond, physical_out, physical_in, right bond).  ``compress`` keeps the
-state in left-orthonormal / right-orthonormal fashion and reports the discarded
-weight (tail of the squared singular-value spectrum / total).
+Cores are (trajectory, left bond, site, right bond) and the Fourier transforms
+are unitary. A position-space sample includes sqrt(dv), so contraction gives
+probabilities directly. The algebra makes no assumption about a gauge center.
 """
-import numpy as np
+import torch
+from torch.nn.functional import pad
+
+REAL = torch.float64
+COMPLEX = torch.complex128
 
 
-def svd_truncate(mat, chi_max, truncerr):
-    """SVD with EL's rule: keep = #{tail[:limit-1] > eps^2 * sum} + 1."""
-    u, s, vh = np.linalg.svd(mat, full_matrices=False)
-    w = s ** 2
-    total = float(w.sum())
-    tail = np.concatenate((np.cumsum(w[::-1])[::-1][1:], np.zeros(1)))
-    limit = min(int(chi_max), s.size)
-    if truncerr > 0 and limit > 1:
-        keep = int(np.sum(tail[:limit - 1] > truncerr ** 2 * total)) + 1
-    else:
-        keep = limit
-    keep = max(1, min(keep, limit))
-    disc = float(tail[keep - 1] / max(total, 1e-300))
-    return u[:, :keep], s[:keep], vh[:keep], keep, disc
+def fft(cores, *, inverse=False):
+    transform = torch.fft.ifft if inverse else torch.fft.fft
+    return [transform(core, dim=2, norm='ortho') for core in cores[:3]] + [cores[3]]
 
 
-def right_orthonormalize(cores):
-    """Right-to-left RQ sweep: cores[k] becomes right-orthonormal."""
-    cores = [np.asarray(c, complex) for c in cores]
-    for i in range(len(cores) - 1, 0, -1):
-        l, d, r = cores[i].shape
-        q, rr = np.linalg.qr(cores[i].reshape(l, d * r).T)   # (d*r, k), (k, l)
-        k = q.shape[1]
-        cores[i] = q.T.reshape(k, d, r)                       # rows orthonormal
-        cores[i - 1] = np.einsum('apb,bc->apc', cores[i - 1], rr.T)
-    return cores
+def scale(cores, factors):
+    return [cores[0] * factors[:, None, None, None], *cores[1:]]
 
 
-def compress(cores, chi_max=64, truncerr=1e-12):
-    """Certified MPS compression: right-orthonormalize, then SVD left-to-right.
+def apply_internal(cores, matrix):
+    core = torch.einsum('kj,bljr->blkr', matrix, cores[3])
+    return [*cores[:3], core]
 
-    Returns (new_cores, discarded_weight).
+
+def _left(env, core):
+    return torch.einsum('blm,blpi,bmpj->bij', env, core, core.conj())
+
+
+def marginal(cores, axis):
+    first = cores[0]
+    left = first.new_ones((first.shape[0], 1, 1))
+    right = left
+    for core in cores[:axis]:
+        left = _left(left, core)
+    for core in reversed(cores[axis + 1:]):
+        right = torch.einsum('bij,blpi,bmpj->blm', right, core, core.conj())
+    site = cores[axis]
+    return torch.einsum('blm,blpi,bmpj,bij->bp', left, site, site.conj(), right).real
+
+
+def norm2(cores):
+    return marginal(cores, 3).sum(dim=1).clamp_min(0)
+
+
+def normalize(cores, norm):
+    return scale(cores, torch.where(norm > 0, norm, 1.).rsqrt())
+
+
+def _svd(matrix, chi_max, tolerance):
+    """Truncate each row by its squared singular-value tail and pad its bonds.
+
+    GPU 的 cusolver Zgesvdj 在某些小/病态批矩阵上会报
+    CUSOLVER_STATUS_EXECUTION_FAILED（实测绿线初态的 c-core 就触发过）；
+    小矩阵在 CPU 上反而快且稳，失败时退回 CPU。
     """
-    cores = right_orthonormalize(cores)
-    out, disc = [], 0.0
-    r = 1
-    for k, c in enumerate(cores):
-        l, d, rr = c.shape
-        mat = c.reshape(l * d, rr)
-        u, s, vh, keep, de = svd_truncate(mat, chi_max, truncerr)
-        disc += de
-        if k < len(cores) - 1:
-            out.append(u.reshape(l, d, keep))
-            cores[k + 1] = np.einsum('ab,bpc->apc', (s[:, None] * vh), cores[k + 1])
-        else:
-            # last site: the singular values have nowhere to go -- keep them
-            out.append((u * s[None, :]).reshape(l, d, keep))
-    return out, disc
+    try:
+        u, s, vh = torch.linalg.svd(matrix, full_matrices=False)
+    except RuntimeError:
+        u, s, vh = torch.linalg.svd(matrix.cpu(), full_matrices=False)
+        u, s, vh = u.to(matrix.device), s.to(matrix.device), vh.to(matrix.device)
+    weights = s.square()
+    tail = weights.flip([-1]).cumsum(-1).flip([-1])
+    tail = torch.cat((tail[..., 1:], torch.zeros_like(tail[..., :1])), -1)
+    total = weights.sum(-1, keepdim=True)
+    keep = (tail > tolerance**2 * total).sum(-1) + 1
+    keep = keep.clamp(max=min(int(chi_max), s.shape[-1]))
+    width = int(keep.max())
+    mask = torch.arange(width, device=matrix.device) < keep[..., None]
+    # tail 长度 = s.shape[-1]，最后一项是 0（全保留 = 丢弃 0）。gather 索引
+    # 必须 < 长度，而 keep 可达 s.shape[-1] ⇒ clamp 到 len-1。此前会触发
+    # CUDA device-side assert（CPU 上是 IndexError）。
+    loss = tail.gather(-1, keep.clamp(max=s.shape[-1] - 1)[..., None]).squeeze(-1)
+    loss = loss / torch.where(total[..., 0] > 0, total[..., 0], 1.)
+    return u[..., :width], s[..., :width] * mask, vh[..., :width, :], loss
 
 
-def mpo_apply(mps, W, chi_max=64, truncerr=1e-12):
-    """Apply an MPO to an MPS: zip, then certified SVD compression."""
-    cores = []
-    for a, w in zip(mps.tensors, W):
-        m = np.einsum('bpi,upqv->buqiv', a, w, optimize=True)
-        # (leftA, leftW, d_out, rightA, rightW) -> (left, d_out, right)
-        cores.append(m.reshape(m.shape[0] * m.shape[1], m.shape[2],
-                               m.shape[3] * m.shape[4]))
-    return compress(cores, chi_max, truncerr)
+class Compression:
+    """One rank/tolerance rule for every MPS and a measured truncation diagnostic."""
+
+    def __init__(self, chi_max, tolerance, device):
+        self.chi_max = chi_max
+        self.tolerance = tolerance
+        self.max_discarded = torch.zeros((), dtype=REAL, device=device)
+
+    def __call__(self, cores):
+        # Right QR first makes the singular-value tails refer to the whole state.
+        cores = list(cores)
+        for site in range(3, 0, -1):
+            b, left, dim, right = cores[site].shape
+            matrix = cores[site].reshape(b, left, dim * right)
+            q, r = torch.linalg.qr(matrix.mH)
+            cores[site] = q.mH.reshape(b, q.shape[-1], dim, right)
+            cores[site - 1] = torch.einsum('blpi,bij->blpj', cores[site - 1], r.mH)
+        for site in range(3):
+            b, left, dim, right = cores[site].shape
+            u, s, vh, loss = _svd(cores[site].reshape(b, left * dim, right),
+                                  self.chi_max, self.tolerance)
+            rank = s.shape[-1]
+            cores[site] = u.reshape(b, left, dim, rank)
+            cores[site + 1] = torch.einsum('bij,bjpr->bipr', s[..., None] * vh,
+                                            cores[site + 1])
+            self.max_discarded = torch.maximum(self.max_discarded, loss.max())
+        return cores
 
 
-def core_bytes(cores):
-    return int(sum(np.asarray(c).nbytes for c in cores))
-
-
-# ======================================================================
-# 4-site MPS state (k-space gauge)
-# ======================================================================
-class MPS4:
-    def __init__(self, tensors, chi_max=32, truncerr=1e-6, normalize=True):
-        self.tensors = [np.asarray(t, complex) for t in tensors]
-        if len(self.tensors) != 4:
-            raise ValueError('MPS4 needs four sites (x,y,z,c)')
-        self.chi_max, self.truncerr = int(chi_max), float(truncerr)
-        self.center = 3
-        self.move_center(0)
-        if normalize:
-            nrm = np.linalg.norm(self.tensors[0])
-            if nrm <= 0:
-                raise ValueError('zero-norm MPS')
-            self.tensors[0] /= nrm
-        self.discarded_weight = 0.0
-        self.max_chi = max(t.shape[2] for t in self.tensors)
-
-    def _svd_split(self, mat, nrm2, keep_norm=True):
-        u, s, vh = np.linalg.svd(mat, full_matrices=False)
-        w = s ** 2
-        # tail[k] = sum_{j>k} w_j ; length len(s), tail[-1] = 0.
-        tail = np.concatenate((np.cumsum(w[::-1])[::-1][1:], np.zeros(1)))
-        limit = min(self.chi_max, s.size)
-        keep = limit
-        if self.truncerr > 0 and limit > 1:
-            # EL rule: keep = #{tail[:limit-1] > eps² * total} + 1
-            keep = int(np.sum(tail[:limit - 1] > self.truncerr ** 2 * w.sum())) + 1
-        self.discarded_weight += float(tail[keep - 1] / max(w.sum(), 1e-300))
-        if keep_norm:
-            return u[:, :keep], s[:keep], vh[:keep], keep
-        return u[:, :keep], s[:keep] / np.linalg.norm(s[:keep]), vh[:keep], keep
-
-    def move_center(self, target):
-        while self.center < target:
-            i = self.center
-            dl, d, dr = self.tensors[i].shape
-            q, r = np.linalg.qr(self.tensors[i].reshape(dl * d, dr), mode='reduced')
-            self.tensors[i] = q.reshape(dl, d, q.shape[1])
-            self.tensors[i + 1] = np.einsum('ab,bpc->apc', r, self.tensors[i + 1])
-            self.center += 1
-        while self.center > target:
-            i = self.center
-            dl, d, dr = self.tensors[i].shape
-            # Move orthogonality centre from i to i-1.  Site i is currently
-            # left-orthonormal; reshape (dl, d*dr) and SVD so the singular
-            # values + U are absorbed into site i-1 and Vh stays at site i
-            # (right-orthonormal).  SVD is exact and norm-preserving.
-            M = self.tensors[i].reshape(dl, d * dr)
-            U, s, Vh = np.linalg.svd(M, full_matrices=False)
-            L = U * s[None, :]                         # (dl, k)
-            self.tensors[i] = Vh.reshape(len(s), d, dr)
-            self.tensors[i - 1] = np.einsum('apb,bc->apc', self.tensors[i - 1], L)
-            self.center -= 1
-
-    def apply_one(self, site, gate):
-        self.tensors[site] = np.einsum('pq,aqb->apb', np.asarray(gate, complex),
-                                        self.tensors[site])
-
-    def apply_diag_site(self, site, factor):
-        self.tensors[site] = self.tensors[site] * np.asarray(factor, complex)[None, :, None]
-
-    def norm(self):
-        if self.center != 0:
-            self.move_center(0)
-        return float(np.linalg.norm(self.tensors[0]))
-
-    def to_dense(self):
-        psi = self.tensors[0]
-        for t in self.tensors[1:]:
-            psi = np.tensordot(psi, t, axes=(psi.ndim - 1, 0))
-        return psi[0, ..., 0].reshape([t.shape[1] for t in self.tensors])
-
-    @classmethod
-    def from_dense(cls, psi, chi_max=32, truncerr=1e-6):
-        psi = np.asarray(psi, complex)
-        nrm2 = float(np.sum(np.abs(psi) ** 2))
-        sh = psi.shape
-        obj = cls.__new__(cls)
-        obj.chi_max, obj.truncerr = int(chi_max), float(truncerr)
-        obj.discarded_weight, obj.max_chi = 0.0, 1
-        cores, rest, r = [], psi.reshape(sh[0], -1), 1
-        for i in range(len(sh) - 1):
-            rest = rest.reshape(r * sh[i], -1)
-            u, s, vh, keep = obj._svd_split(rest, nrm2)
-            cores.append(u.reshape(r, sh[i], keep))
-            rest = s[:, None] * vh
-            r = keep
-        cores.append(rest.reshape(r, sh[-1], 1))
-        obj.tensors = cores
-        obj.center = 3
-        obj.move_center(0)
-        return obj
-
-    def copy(self):
-        c = MPS4.__new__(MPS4)
-        c.tensors = [t.copy() for t in self.tensors]
-        c.chi_max, c.truncerr, c.center = self.chi_max, self.truncerr, self.center
-        c.discarded_weight, c.max_chi = self.discarded_weight, self.max_chi
-        return c
-
-
-def profile_tt(profile, eps=1e-10):
-    """TT-SVD of a complex 3-D profile -> cores [(rL,d,rR)] (length 3)."""
-    sh = profile.shape
-    rest = np.asarray(profile, complex).reshape(sh[0], -1)
-    r, cores = 1, []
-    for a in range(2):
-        rest = rest.reshape(r * sh[a], -1)
-        U, s, Vh = np.linalg.svd(rest, full_matrices=False)
-        s2 = s ** 2
-        tail = np.concatenate((np.cumsum(s2[::-1])[::-1][1:], np.zeros(1)))
-        keep = int(np.sum(tail > eps ** 2 * s2.sum())) + 1 if s2.sum() > 0 else 1
-        cores.append(U[:, :keep].reshape(r, sh[a], keep))
-        rest = s[:keep, None] * Vh[:keep]
-        r = keep
-    cores.append(rest.reshape(r, sh[2], 1))
+def add(a, b):
+    """Exact sum via direct sums of the interior bonds."""
+    cores = [torch.cat((a[0], b[0]), dim=-1)]
+    for left, right in zip(a[1:3], b[1:3]):
+        cores.append(torch.cat((pad(left, (0, right.shape[-1])),
+                                pad(right, (left.shape[-1], 0))), dim=1))
+    cores.append(torch.cat((a[3], b[3]), dim=1))
     return cores
+
+
+def diagonal(cores, factors, compress):
+    """Apply a diagonal operator in TT form. None denotes a one-site identity."""
+    zipped = []
+    needs_compression = False
+    for core, factor in zip(cores, factors):
+        if factor is None:
+            zipped.append(core)
+            continue
+        op_left, dim, op_right = factor.shape
+        if op_left == op_right == 1:
+            zipped.append(core * factor[None])
+            continue
+        batch, left, _, right = core.shape
+        value = torch.einsum('blpr,upv->bluprv', core, factor)
+        zipped.append(value.reshape(batch, left * op_left, dim, right * op_right))
+        needs_compression = True
+    return compress(zipped) if needs_compression else zipped
+
+
+def axis_column_factors(table, slots, axis, shape, tolerance):
+    """TT of f(k_axis, c) from the SVD of the distinct recoil values."""
+    if table.shape[-1] == 1:
+        return tuple(table.reshape(1, -1, 1) if a == axis else None
+                     for a in range(4)), table.real.new_zeros(())
+    u, s, vh, discarded = _svd(table, min(table.shape), tolerance)
+    rank = len(s)
+    identity = torch.eye(rank, dtype=table.dtype, device=table.device)
+    factors = [None] * axis + [(u * s).unsqueeze(0)]
+    factors.extend(identity[:, None, :].expand(rank, d, rank) for d in shape[axis + 1:])
+    factors.append(vh[:, slots, None])
+    return tuple(factors), discarded
+
+
+def profile_factors(array, tolerance, chi_max):
+    """TT-SVD of a static three-dimensional diagonal profile."""
+    dims = array.shape
+    rest = array
+    rank = 1
+    factors = []
+    discarded = array.real.new_zeros(())
+    for dim in dims[:-1]:
+        u, s, vh, loss = _svd(rest.reshape(rank * dim, -1), chi_max, tolerance)
+        factors.append(u.reshape(rank, dim, len(s)))
+        rank = len(s)
+        rest = s[:, None] * vh
+        discarded = torch.maximum(discarded, loss)
+    factors.append(rest.reshape(rank, dims[-1], 1))
+    return tuple(factors), discarded
+
+
+def replace_rows(cores, rows, updated):
+    """Replace selected trajectories, padding only the bonds that grew."""
+    merged = []
+    for old, new in zip(cores, updated):
+        left = max(old.shape[1], new.shape[1])
+        right = max(old.shape[-1], new.shape[-1])
+        full = pad(old, (0, right - old.shape[-1], 0, 0, 0, left - old.shape[1]))
+        new = pad(new, (0, right - new.shape[-1], 0, 0, 0, left - new.shape[1]))
+        full.index_copy_(0, rows, new)
+        merged.append(full)
+    return merged
