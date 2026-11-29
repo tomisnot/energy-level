@@ -95,6 +95,13 @@ class GpuOpen:
             ch = int(rngs[b].choice(self.jump.n_chan,
                                     p=w / max(total, 1e-300)))
             spec = self.jump.channels[ch]
+            if spec[1] is None:
+                # loss 通道（跃迁到基组外/连续态）：原子丢失，轨迹终止。
+                # apply_jump 需要一个落点列，None 会崩在 center_column(int(None))。
+                alive[b] = False
+                if njumps is not None:
+                    njumps[0] += 1
+                continue
             direction = None
             if spec[4]:
                 direction = _recoil_direction(spec[3], rngs[b])
