@@ -52,23 +52,63 @@ def metric_value(summary, metric):
         vals = [_num(v) for v in node.values()]
         vals = [v for v in vals if v is not None]
         return max(vals) if vals else None
-    if isinstance(node, (list, tuple)):
-        return _num(node[-1]) if node else None
+    # 序列取末值：时间曲线（如 recapture_probability）是 numpy 数组，
+    # 不是 list/tuple——漏掉 ndarray 会让 float(数组) 抛 TypeError，
+    # 于是 group 清单里每点的 y 都是 null（曲线在卡片上出不来）。
+    if isinstance(node, (list, tuple)) or (hasattr(node, "__len__")
+                                           and hasattr(node, "__getitem__")
+                                           and not isinstance(node, (str, bytes, dict))):
+        try:
+            return _num(node[-1]) if len(node) else None
+        except (TypeError, ValueError, IndexError):
+            return None
     return _num(node)
 
 
-def manifest(name, axis, metric, points, *, plan=None, group_id=None, note=None):
-    """组清单：成员点 + 计数。points 每项 {x,label,run_id,status,y,yerr,error}。"""
-    counts = {"done": 0, "failed": 0, "running": 0}
+def manifest(name, axis, metric, points, *, plan=None, group_id=None, note=None,
+             state="running"):
+    """组清单：成员点 + 计数。points 每项 {x,label,run_id,status,y,yerr,error}。
+
+    status 取值：queued / running / completed / failed / cancelled。
+    ``queued`` 单独计数——"还没开始"和"正在跑"混在一起时，取消后很难看出
+    到底停在哪一格。
+    """
+    counts = {"done": 0, "failed": 0, "running": 0, "queued": 0}
     for p in points:
-        status = str(p.get("status") or "running")
+        status = str(p.get("status") or "queued")
         if status == "completed":
             counts["done"] += 1
         elif status in ("failed", "cancelled"):
             counts["failed"] += 1
+        elif status == "queued":
+            counts["queued"] += 1
         else:
             counts["running"] += 1
     return {"id": group_id or new_id(), "label": name, "plan": plan,
             "axis": dict(axis or {}), "metric": dict(metric or {}),
             "points": list(points), "counts": counts, "note": note,
-            "created": int(time.time())}
+            "state": state, "created": int(time.time())}
+
+
+def save(root, group):
+    """组清单落盘（``<data>/groups/<id>.json``）：进程重启后仍能读。"""
+    import json
+    from mecha.persistence import atomic_json
+    path = _path(root, group["id"])
+    path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_json(path, group)
+    return path
+
+
+def read(root, gid):
+    import json
+    from mecha.persistence import read_json
+    return read_json(_path(root, gid))
+
+
+def _path(root, gid):
+    from pathlib import Path
+    ident = str(gid)
+    if not ident or "/" in ident or "\\" in ident or ".." in ident:
+        raise ValueError("非法组 id")
+    return Path(root) / (ident + ".json")
