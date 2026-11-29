@@ -104,7 +104,21 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
     chi_max = int(ext.get('chi_max') or 64)
     truncerr = float(ext.get('truncerr') or 1e-10)
     seed = int(ext.get('seed') or 0)
-    use_gpu = bool(ext.get('gpu'))
+    # gpu 缺省即推导：不写时按"torch+CUDA 可用 且 场可均匀处理"决定，
+    # 并把决定写进报告（卡片能解释为什么跑在 CPU 上）。
+    # 显式给了就**以它为准**（覆盖是知情决定，不静默改写）。
+    _gpu_opt = ext.get('gpu')
+    if _gpu_opt is None:
+        try:
+            import torch as _t
+            use_gpu = bool(_t.cuda.is_available())
+            _gpu_src = 'auto(缺省推导)'
+        except Exception:
+            use_gpu = False
+            _gpu_src = 'auto(无 torch)'
+    else:
+        use_gpu = bool(_gpu_opt)
+        _gpu_src = 'explicit'
     spectrum = str(ext.get('subspace') or 'exact')
     if spectrum not in ('off', 'exact'):
         raise ValueError("[tn] external.subspace 只接受 'off' 或 'exact'，得到 %r"
@@ -386,6 +400,22 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
                    _need2[0], _need2[1], _need2[2]))
 
     dt_used = float(np.max(np.diff(t))) if len(t) > 1 else 0.0
+
+    # 进度：按**子步**而非输出点报。4 槽协议 [阶段内进度, 取消, 阶段号, 阶段名]；
+    # 监视层每 0.5 s 采样，只有在子步里写 arr[0] 才能给出真实进度与 ETA。
+    _n_sub_total = max(1, len(t) - 1)
+    for _cap in (float(ext.get('dt_ns') or 0.0),):
+        if _cap > 0.0 and len(t) > 1:
+            _n_sub_total = sum(max(1, int(np.ceil(
+                float(t[i] - t[i - 1]) / _cap)))
+                for i in range(1, len(t)))
+    _sub_done = [0]
+
+    def _report(frac, stage):
+        if progress_arr is not None:
+            progress_arr[0] = min(1.0, max(0.0, float(frac)))
+            if len(progress_arr) > 3:
+                progress_arr[3] = str(stage)
     pops_t = []
     rec_t = []
     rec_se = []
@@ -451,6 +481,10 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
                     envs = _envs_at(eng, _tv)
                     fast.step_fast(mps, eng, envs, dt_sub, chi_max=chi_max,
                                    truncerr=truncerr)
+                    if b == 0:
+                        _sub_done[0] += 1
+                        _report(_sub_done[0] / _n_sub_total,
+                                "演化 %d/%d 步" % (_sub_done[0], _n_sub_total))
                 if jumps_mod is not None:
                     mps, _alive, _lo, ch = jumps_mod.step(
                         mps, eng, dt, True, rngs[b], float(t[i - 1]))
@@ -514,6 +548,9 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
                 envs = _envs_at(eng, _tv)
                 cores, alive = go.step(cores, envs, dt_sub, alive, rngs,
                                        njumps=njm)
+                _sub_done[0] += 1
+                _report(_sub_done[0] / _n_sub_total,
+                        "演化 %d/%d 步" % (_sub_done[0], _n_sub_total))
             pops, rec = _measure_gpu(i)
             pops_t.append(weights @ pops)
             loss.append(0.0)
@@ -553,6 +590,7 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
             dt_out_ns=float(np.max(np.diff(t))) if len(t) > 1 else 0.0,
             n_steps=len(pops_arr) - 1, n_traj=int(n_traj), n_jumps=int(jumps),
             gpu=backend.endswith('gpu'),
+            gpu_choice=_gpu_src,
             momentum_gauge=True,
             absorber='imaginary_diagonal',
             chi_max=int(chi_max), truncerr=float(truncerr),

@@ -42,7 +42,12 @@ def dipole_q(cache, lower, upper):
     for mj1, mi1, a1 in initial:
         for mj2, mi2, a2 in final:
             q = round(mj2 - mj1)
-            if mi1 == mi2 and abs(q) <= 1 and a1 and a2:
+            # mJ-only 态的 mi=0 是**未指定**占位符（kind='mJ' 的里德堡态没
+            # 展开核自旋），物理上它应当与另一态的真实 mI 匹配；否则
+            # 6P(F 基组, mI=1.5) ↔ 60S(mJ 基组, mI=0) 的偶极元被错算成 0，
+            # 逼得绿线只能手搭 A_plus 矩阵。只有两边都指定了 mI 才强制相等。
+            mi_ok = (mi1 == mi2) or (mi1 == 0.0) or (mi2 == 0.0)
+            if mi_ok and abs(q) <= 1 and a1 and a2:
                 result[q + 1] += np.conj(a2) * a1 * cache.dme(*a, mj1, *b, mj2, q)
     return result
 
