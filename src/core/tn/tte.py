@@ -104,6 +104,13 @@ class TTEngine:
             sh = shift_of.get(id(field), np.zeros(self.n))
             self.ac_ops.append((profile_sq(profile, self.shape),
                                 ac_diag_blocks(sh, self.P)))
+        # 裁零后 ac_ops 的 dvec 必须同步裁到子空间，否则 tgpu.local_matrix
+        # 里 diag(dvec) 与裁零后的 H 维度不符（创建必须在 _reduce 之后）。
+        if getattr(self, 'ids', None) is not None:
+            self.ac_ops = [
+                (prof, np.asarray(dvec, complex)[self.ids])
+                for prof, dvec in self.ac_ops
+            ]
         # self-certification block (design principle 6): every truncation with
         # its value, so the numbers cannot silently change meaning.
         self.cert = {
