@@ -133,14 +133,18 @@ class GpuOpen:
                     ww = ww / max(ww.sum(), 1e-300)
                     ci = idxs[int(rngs[b].choice(len(idxs), p=ww))]
                     cspec = self.jump.channels[ci]
+                    if cspec[1] is None:
+                        # 级联中的 loss 通道：原子丢失，轨迹终止。
+                        alive[b] = False
+                        if njumps is not None:
+                            njumps[0] += 1
+                        break
                     cdir = (_recoil_direction(cspec[3], rngs[b])
                             if cspec[4] else None)
                     cores, alive[b], _ = tgpu.apply_jump(
                         cores, b, self.eng, cspec, cdir, self.n)
                     if njumps is not None:
                         njumps[0] += 1
-                    if cspec[1] is None:
-                        break
                     cur = int(cspec[1])
         return cores, alive
 
