@@ -28,6 +28,7 @@ import time
 from collections.abc import Mapping
 
 import numpy as np
+import torch
 
 from . import fast
 from . import lr
@@ -326,6 +327,14 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
     _sig_default = np.asarray([float(ext.get('sigma_%s_um' % a) or 0.25)
                                for a in 'xyz'], float)
 
+    def _cpu_pops_abs(mps, eng_):
+        """单条 MPS4 的绝对内态布居（含裁零子空间映射）。"""
+        import torch as _torch
+        from . import tgpu as _tg
+        cores = [_torch.as_tensor(np.asarray(t, complex))[None]
+                 for t in mps.tensors]
+        return np.asarray(_tg.pops(cores, eng_)[0], float)
+
     def _init_mps(spec):
         if spec is None:
             return (mps_list[0] if mps_list is not None
@@ -413,7 +422,7 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
         rngs = [np.random.default_rng(seed * 100000 + b) for b in range(n_traj)]
         n0 = [float(np.sum(lr.marginal(m, 3))) for m in mps_list]
         pops_t.append(weights @ np.asarray(
-            [lr.pops_abs_lr(mps_list[bb], eng, n0[bb]) for bb in range(n_traj)]))
+            [_cpu_pops_abs(mps_list[bb], eng) for bb in range(n_traj)]))
         loss.append(0.0)
         if rd is not None:
             vals = np.asarray([readout_mod.estimate(rd, m, eng, float(t[0]), dv)
@@ -426,7 +435,6 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
                 warnings.append('用户取消：在 t=%.3f ns 停止' % t[i - 1])
                 break
             dt = float(t[i] - t[i - 1])
-            envs = _envs_at(eng, t[i - 1])
             pops_i = []
             lost_i = []
             dt_cap = float(ext.get('dt_ns') or dt)
@@ -435,14 +443,19 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
             dt_used = min(dt_used, dt_sub)
             for b in range(n_traj):
                 mps = mps_list[b]
-                for _ in range(n_sub):
+                for _isub in range(n_sub):
+                    # 包络在**每个子步的时刻**取值，不是整段用 t[i-1]：
+                    # 蓝线飞行窗全关、STIRAP 在窗内有峰，用 t[i-1] 会让整段
+                    # 都取到窗外的 0 ⇒ 演化完全不发生。
+                    _tv = float(t[i - 1] + (_isub + 0.5) * dt_sub)
+                    envs = _envs_at(eng, _tv)
                     fast.step_fast(mps, eng, envs, dt_sub, chi_max=chi_max,
                                    truncerr=truncerr)
                 if jumps_mod is not None:
                     mps, _alive, _lo, ch = jumps_mod.step(
                         mps, eng, dt, True, rngs[b], float(t[i - 1]))
                     jumps += (ch is not None)
-                pops_i.append(lr.pops_abs_lr(mps, eng, n0[b]))
+                pops_i.append(_cpu_pops_abs(mps, eng))
                 lost_i.append(0.0)   # 由 sum(pops) 直接给出，见下
             pops_t.append(weights @ np.asarray(pops_i))
             loss.append(float(weights @ np.asarray(lost_i)))
@@ -496,8 +509,9 @@ def evolve_tn(states, fields, psi0, t_grid, *, external=None, decays=None,
             n_sub = max(1, int(np.ceil(dt / max(dt_cap, 1e-12))))
             dt_sub = dt / n_sub
             dt_used = min(dt_used, dt_sub)
-            envs = _envs_at(eng, t[i - 1])
-            for _ in range(n_sub):
+            for _isub in range(n_sub):
+                _tv = float(t[i - 1] + (_isub + 0.5) * dt_sub)
+                envs = _envs_at(eng, _tv)
                 cores, alive = go.step(cores, envs, dt_sub, alive, rngs,
                                        njumps=njm)
             pops, rec = _measure_gpu(i)

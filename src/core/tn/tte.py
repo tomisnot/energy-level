@@ -218,14 +218,15 @@ class TTEngine:
             cores.append(ax)
         vc = np.zeros(self.K, complex)
         present = np.flatnonzero(v)
-        # 裁零后列号要映射到子空间；初态列必然在闭包里（_reduce 以它为起点）
-        c0 = self.column_index(present[0])
+        # 裁零后列号要映射到子空间槽位：初态写在中心块的 `present[0]` 态，
+        # 对应原列 `p_center*n + state`，必须经 column_index 换算成子空间槽位。
+        # （P0 时代这里直接写原列号，裁零加入后初态会落到错误的槽位——
+        #  表现为 t=0 布居跑到别的态。）
+        c0 = self.column_index(int(present[0]))
         if c0 is None:
             raise ValueError(
                 '[tn] 初态态号 %d 不在可达子空间里（_reduce 应以它为起点）'
                 % int(present[0]))
-        # gauge phase in k-space: for a plane wave e^{ikx}, multiplying x-space
-        # by exp(-i x r_c) shifts k -> k + r_c; core is already at k grid.
         vc[c0] = v[present[0]]
         cores.append(vc)
         return MPS4([c.reshape(1, -1, 1) for c in cores],

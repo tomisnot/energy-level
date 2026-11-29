@@ -29,7 +29,9 @@ def local_matrix(eng, envs):
     for env, (field, plus, profile) in zip(envs, eng.ops):
         if float(env) == 0.0:
             continue
-        P = np.asarray(plus, complex)
+        # 裁零(subspace=exact)后 plus 可能是 scipy sparse；稠密化后再用。
+        P = np.asarray(plus.toarray() if hasattr(plus, "toarray")
+                       else plus, complex)
         H += float(env) * (P + P.conj().T)
     for env, (prof2, dvec) in zip(envs, getattr(eng, 'ac_ops', [])):
         if float(env) == 0.0 or not np.any(dvec):
