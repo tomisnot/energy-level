@@ -79,6 +79,9 @@ $info.FileName = {executable}
 $info.Arguments = {arguments}
 $info.WorkingDirectory = $wd
 $info.UseShellExecute = $false
+# 远端 python 的输出编码必须固定：GBK 控制台会把中文 traceback 变乱码
+$info.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
+$info.EnvironmentVariables['PYTHONUTF8'] = '1'
 {checkpoint_env}
 $process = [System.Diagnostics.Process]::Start($info)
 $process.WaitForExit()

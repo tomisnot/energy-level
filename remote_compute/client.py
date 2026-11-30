@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pickle
+import re
 import subprocess
 import sys
 import threading
@@ -42,7 +43,7 @@ class RemoteClient:
     def __init__(self, device=None):
         self.device = device
 
-    def run(self, params, *, atom, progress, cancel, on_prepared):
+    def run(self, params, *, atom, progress, cancel, on_prepared, on_attached=None):
         job_id = uuid4().hex
         local = self.device is None
         request = {"atom": atom, "params": params}
@@ -82,18 +83,32 @@ class RemoteClient:
 
             delay = 1
 
-            def attached():
+            pid_holder = {}
+
+            def _attached(pid=None):
                 nonlocal delay
                 delay = 1
+                if pid:
+                    pid_holder["worker_pid"] = int(pid)
                 if len(progress) > 3 and not local:
                     progress[3] = "已连接远程计算"
+                # 上层回调（引擎要拿它记 pid）：以前被同名的局部函数**遮蔽**，
+                # 传进来的 on_attached 从来没被调用过。
+                if on_attached is not None:
+                    try:
+                        on_attached(pid)
+                    except Exception:                          # noqa: BLE001
+                        pass
 
             while True:
                 try:
                     result = exchange(argv, body, folder, job_id, progress, cancel,
-                                      accept_input, attached, local=local)
+                                      accept_input, _attached, local=local)
                     if not local:
                         result["summary"]["remote_job_id"] = job_id
+                    if pid_holder.get("worker_pid"):
+                        # 取消是协作式的：万一 worker 不响应，调用方至少能按 pid 硬杀
+                        result["summary"]["worker_pid"] = pid_holder["worker_pid"]
                     return prepared, result
                 except ConnectionLost:
                     if len(progress) > 3:
@@ -105,6 +120,23 @@ class RemoteClient:
                     else:
                         time.sleep(delay)
                     delay = min(30, delay * 2)
+
+
+_CLIXML = re.compile(r"#< CLIXML.*", re.S)
+_XML_NOISE = re.compile(r"<\\(_x000D__x000A_\\)?>|<Objs.*?</Objs>|<S[^>]*>|</S>", re.S)
+
+
+def clean_stderr(text):
+    """去掉 PowerShell 的 CLIXML 包装，留下真正的那几行 traceback。
+
+    远端报错以前是这样的：`#< CLIXML <Objs…><S S="error">…`，真正的异常藏在 XML 里，
+    人读不出来。这里把包装层剥掉，并压掉 `_x000D__x000A_` 这类转义。
+    """
+    text = str(text or "")
+    text = _CLIXML.sub("", text)
+    text = text.replace("_x000D__x000A_", "\n").replace("_x000D_", "").replace("_x000A_", "\n")
+    text = _XML_NOISE.sub("", text)
+    return text.strip()
 
 
 def exchange(argv, body, folder, job_id, progress, cancel, on_prepared, on_attached, *, local):
@@ -131,7 +163,7 @@ def exchange(argv, body, folder, job_id, progress, cancel, on_prepared, on_attac
             while frame := read_frame(process.stdout):
                 kind = frame["kind"]
                 if kind == "started":
-                    on_attached()
+                    on_attached(process.pid)
                     if cancel is not None:
                         watcher = threading.Thread(target=watch_cancel, daemon=True)
                         watcher.start()
@@ -141,9 +173,26 @@ def exchange(argv, body, folder, job_id, progress, cancel, on_prepared, on_attac
                     if len(progress) > 3:
                         progress[3] = label
                 elif kind in ("input", "result"):
+                    total = int(frame["size"] or 0)
+                    label = "上传输入" if kind == "input" else "回传结果"
+
+                    def chunk(done, total, _label=label):
+                        # 阶段名带**真实字节数**：传输时间以前完全不可见。
+                        # 输入上传属准备（保持当前阶段号），回传结果才切到收尾。
+                        if kind == "result":
+                            progress[2] = 2
+                        progress[0] = 0.0
+                        if len(progress) > 3:
+                            progress[3] = "%s %.1f / %.1f MB" % (
+                                _label, done / 1048576.0, total / 1048576.0)
+
+                    if total:
+                        chunk(0, total)
                     data = receive_archive(process.stdout, folder / (kind + ".zip"),
-                                           frame["size"], local=local)
+                                           frame["size"], local=local, on_chunk=chunk)
                     if kind == "result":
+                        if len(progress) > 3:
+                            progress[3] = "结果已接收 %.1f MB" % (total / 1048576.0)
                         return data
                     on_prepared(data)
                 elif kind == "error":
@@ -159,7 +208,7 @@ def exchange(argv, body, folder, job_id, progress, cancel, on_prepared, on_attac
                 pass
             stderr.seek(0, 2)
             stderr.seek(max(0, stderr.tell() - 8192))
-            detail = stderr.read().decode("utf-8", errors="replace").strip()
+            detail = clean_stderr(stderr.read().decode("utf-8", errors="replace"))
             if (not local and process.returncode in (None, 0, 255)
                     and not any(error in detail.lower() for error in PERMANENT_SSH_ERRORS)):
                 raise ConnectionLost from exc

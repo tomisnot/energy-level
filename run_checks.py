@@ -20,8 +20,9 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 # 支撑模块（不是判据，不单独跑）
 SUPPORT = {'checklib.py', 'pair_evolve.py', 'mb_benchlib.py'}
 RELEASE = set()          # 个人路径扫描已删（值不值得一条判据，见 docs/判据裁剪-2026-11-21.md）
-#: 物理锚（默认档之上一档）：解析解、跨引擎对拍、论文复现。**只放物理**。
-#  代码形状/接线/网页/GUI 不在任何档里——改了哪块用 --changed 或 --only 跑。
+#: 内循环档（默认档之上一档）：解析解、跨引擎对拍、论文复现，以及新增引擎能力的
+#  契约/结构不变式（例：高斯混合初态的外部表接口、权重归一与解析矩自检）。
+#  纯代码形状/接线/网页/GUI 判据不进这里——改了哪块用 --changed 或 --only 跑。
 CORE = {
     'engine_contract_selfcheck.py',
     'equibench_basics_selfcheck.py',
@@ -47,6 +48,7 @@ CORE = {
     'mixed_arb_mw_selfcheck.py',
     'field_loss_selfcheck.py',
     'field_loss_engine_selfcheck.py',
+    'check_grid2_gaussian_mixture.py',
     'hard_dedup_selfcheck.py',
     'hard_vdd_pack_selfcheck.py',
     'mw_pair_keep_selfcheck.py',

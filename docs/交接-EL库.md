@@ -116,9 +116,19 @@ phase_space 对旧引擎 **2.2e-9**、harmonic **4e-14**、cpu/cuda **4.3e-6**�
 2. **每次提交远程前回读 `dynamic.t_max` 与阱时窗**（曾忘改 `t_max`，把 70 µs 当 40 µs 读）。
 3. **先插桩再动手**。两次"修好了"都是猜的；真因分别是 cupy 算子类型、结果 payload。
 4. **远程顺序**：`python -m remote_compute sync slm` →（失败重试一次）→ `close_software(EL)` → `open_software(EL)`。
-5. **不用 `el_submit_group`**（超时 + 留队列，杀一个它启动下一个）。一次一个 `el_submit_job`。
-6. **杀远程作业**：`el_cancel_job` 常报 `job_not_cancellable`；用 ssh 找新建的 python 再
-   `taskkill /PID /F /T`。根治要先 `close_software(EL)`。
+5. ~~不用 `el_submit_group`~~ **已于 2026-11-26 修好**：现在**先回 `group_id` 再异步跑**，
+   失败/取消即停（不再杀一格推进下一格）；用 `read_group` 查、`cancel_group` 停整组。
+   固定网格优先用它，并给 `max_wall_s` 兜底。
+6. ~~`el_cancel_job` 常报 `job_not_cancellable`~~ **已修**：根因是命令声明面漏了 `cancel_supported`。
+   现在回 `cancel_requested` 并真的停到 `cancelled`；`read_job` 带 `worker_pid` + `kill_hint`。
+   硬杀只在协作式不生效时用（会留下不完整卡片）。
+
+**2026-11-26 新增的两条纪律**：
+
+9. **进度看 `stage` 不看百分比**：阶段名含传输字节数（`回传结果 12.3 / 54.0 MB`）。
+   百分比卡在收尾段、而真实进展在传文件——这是"引擎慢"与"传文件慢"唯一的区分手段。
+10. **复现用 `read_spec(run_id)`**：卡片上的输入面板只是投影；完整快照（`groups.list`/
+   `waves_*`/`dynamic.external`）另存在 `<run_id>.spec.json`。
 7. **结果键**必须在 `result_schema.py` 白名单里才进卡片，且**不能是 ndarray**（要 `[float(v) for v in ...]`）。
 8. **cupy/numpy 混用**：`xp.exp(cupy)(numpy_array)` 报 `Unsupported type <class 'numpy.ndarray'>`；
    必须先 `xp.asarray`。`float(cupy 0-d)` 不可用，要 `.get()`。

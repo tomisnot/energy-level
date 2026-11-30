@@ -126,3 +126,7 @@ details[data-group]>summary{font-size:11.5px;color:var(--muted);padding:3px 0;le
 .group-table tr.grp-row:hover td{background:#f1f5f9}
 .back-group{font-size:11px;padding:1px 8px;margin-right:8px}
 @media(max-width:980px){.group-content{grid-template-columns:1fr}}
+
+.card-stage{font-size:11px;color:var(--muted);padding:2px 12px 0;letter-spacing:.2px}
+.card-payload{font-size:11px;padding:2px 12px 4px;color:#475569}
+.card-payload.warn{color:#b45309}

@@ -89,6 +89,8 @@ _ENGINE_TABLE = {
     ('grid', 'single'): ('src.core.grid2.engine', 'evolve_grid2'),
     # grid2：单体三维外态的 torch 批处理版（初态/读出 torch 原生）
     ('grid2', 'single'): ('src.core.grid2.engine', 'evolve_grid2'),
+    # tn：单体三维外态的张量网络（MPS 低秩 + GPU 批量）版
+    ('tn', 'single'): ('src.core.tn.engine', 'evolve_tn'),
     ('hard', 'pair'): ('.hard', 'evolve_hard_pair'),
     # 平衡态产品入口（manybody.eq_engine）：method 即请求量，走 eq_route 路由到
     # ed/gpu-batch/lanczos/kpm/dmrg。spec['equilibrium']=True 时由 evolve_run 旁路。
@@ -369,9 +371,9 @@ def build_fields_single(cache, method, states, waves, t_end_ns):
     返回 (fields, extra_kwargs, notes)。
     """
     ek, notes = {}, []
-    if method in ('sambe', 'grid', 'grid2'):
+    if method in ('sambe', 'grid', 'grid2', 'tn'):
         return build_fields_exact(cache, states, waves,
-                                  spatial=method in ('grid', 'grid2')), ek, notes
+                                  spatial=method in ('grid', 'grid2', 'tn')), ek, notes
     if method == 'mixed':
         reg, arb = _split_arb(waves)
         fields = build_fields_exact(cache, states, reg)
@@ -915,7 +917,7 @@ def _evolve_run_raw(run, progress_arr=None, log=None, cache=None, cancel=None):
             states, run['fields'], run['psi0'], t,
             progress_arr=progress_arr, log=log,
             decays=run.get('decays'), field_loss=run.get('field_loss'), **_ek)
-    if meth in ('grid', 'grid2'):
+    if meth in ('grid', 'grid2', 'tn'):
         ext = run.get('external') or {}
         if ext.get('thermal_rr') is not None:
             from .grid_thermal_rr import evolve_thermal_rr
@@ -1265,7 +1267,7 @@ def check_run(run):
     n_w = run.get('n_waves') or {}
     if not sum(int(v or 0) for v in n_w.values()):
         has_decay = bool(run.get('decays') or run.get('decays_A'))
-        if not has_decay and run.get('method') not in ('grid', 'grid2'):
+        if not has_decay and run.get('method') not in ('grid', 'grid2', 'tn'):
             problems.append(
                 '既无波形也无耗散通道 → 空演化（先加波形，或开自发辐射/'
                 '自定义衰变通道）')
@@ -1279,6 +1281,15 @@ def check_run(run):
             '——它只在「单体 mixed」生效；请改用 mixed 单体，或清空 '
             'dynamic.field_loss（不静默忽略）'
             % (run.get('method'), ' 两体' if run.get('two_body') else ''))
+    ext = run.get('external') or {}
+    prep = ext.get('prepare')
+    if isinstance(prep, dict) and prep.get('kind') == 'gaussian_mixture':
+        from .grid2 import gaussian_mixture as GM
+        try:
+            GM.validate_spec(prep, ext, run.get('states') or [],
+                             run.get('psi0'), method=run.get('method'))
+        except Exception as exc:
+            problems.append('external.prepare.kind=gaussian_mixture 配置无效：%s' % exc)
     return problems
 
 

@@ -45,6 +45,18 @@ LABELS = {
 }
 
 
+#: 诊断量的中文名与单位：只登记**有物理含义**的那几个，其余按原名显示。
+DIAG_LABELS = {
+    'dim': '内部维数', 'P': '光子块数', 'n_steps': '步数', 'n_traj': '轨迹数',
+    'n_jumps': '跳跃次数', 'max_norm_dev': '最大范数漂移',
+    'norm_drift_max': '最大范数漂移', 'nfev': '求值次数',
+    'n_acc': '接受步', 'n_rej': '拒绝步', 'dt_min_hit': '触到最小步长',
+    'n_waves': '波数', 'profile_bins': '分箱数', 'gpu': 'GPU',
+    'result_bytes': '结果载荷', 'blocked': '被拦截',
+}
+DIAG_UNITS = {'result_bytes': 'B', 'max_norm_dev': '1', 'norm_drift_max': '1'}
+
+
 def at(data, path):
     for key in path.split('.'):
         if not isinstance(data, dict):
@@ -816,6 +828,20 @@ def project_result(run, result):
             datasets.append(dict(id='ext.' + key, kind='curve', unit=unit, label=lab,
                                  shape=[len(ids)], axis='time', axis_unit=None,
                                  x=numbers(tt[ids]), values=numbers(v[ids])))
+    # 诊断量（误差报告里的数值）也做成标量：以前只塞进折叠的 details，
+    # "结果可不可信"的关键量（norm_drift、n_jumps、吸收份额…）根本看不见。
+    try:
+        diag = compact_diagnostics(result) or {}
+        for key, value in diag.items():
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                continue
+            if key in {s.get('id') for s in scalars}:
+                continue
+            scalars.append(dict(id='diag.' + str(key),
+                                label=DIAG_LABELS.get(str(key), str(key)),
+                                value=numbers(value), unit=DIAG_UNITS.get(str(key), '1')))
+    except (TypeError, ValueError):
+        pass
     diagnostics=compact_diagnostics(result)
     # 模型本身（哈密顿量）随结果一起下发：卡片要能**看见**它在算什么，
     # 而不只是"N 原子 · P 对"。只给渲染用得到的三个数组，不做展示加工。

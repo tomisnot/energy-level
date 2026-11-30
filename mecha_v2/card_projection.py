@@ -169,6 +169,21 @@ def input_view(run, config):
     view['field'] = (None if _run_model.is_many_kind(kind) else
                      {'B_gauss': config.get('field.B_gauss', 0),
                       'E_vpcm': config.get('field.E_vpcm', 0)})
+    # 白名单投影会**静默**丢字段（实测 absorbed_fraction / mean_k 根本不进卡片）。
+    # 不猜它们该怎么画，但至少要说出来：缺键好过假值，说出来好过假装没有。
+    projected = set(keys) | {'kind', 'model_summary', 'atoms', 'config', 'psi0',
+                             'field', 'want_label', 'psi0_role', 'psi0_label',
+                             'drive', 'observables', 'drives_preview', 'algorithm'}
+    dropped = sorted(str(k) for k in run
+                     if k not in projected and not str(k).startswith('_'))
+    if dropped:
+        view['dropped_fields'] = dropped[:24]
+        note = '卡片未展示这些字段（完整值在 spec/artifact 里）：' + ', '.join(dropped[:8])
+        existing = view.get('notes')
+        if isinstance(existing, list):
+            view['notes'] = existing + [note]
+        else:
+            view['notes'] = [note]
     role = _psi0_role(run)
     view['want_label'] = _want_label(run)
     # 不用初态的请求（基态/热力学/态密度/ramp）不该在卡片上摆一行“初态”。

@@ -224,6 +224,8 @@ class _Grid2Run:
             from src.core.grid_bound_modes import TrapBasis
             if self.gibbs is not None:
                 prepared = [self.gibbs_target]
+            elif self.mixture is not None:
+                prepared = [self.mixture_target]
             elif isinstance(self.preparation, TrapBasis):
                 prepared = list(self.preparation.by_state)
             elif self.preparation is not None:
@@ -256,6 +258,7 @@ class _Grid2Run:
             waves.append((plus, plus.conj().T.copy(), profile))
         self.kernel = LocalKernel(self.space, geo['diag'][self.ids], waves, ext)
         self._internal_cache = {}
+        self._diag_cache = {}
         _flag = (ext or {}).get('timing')
         self._timing = bool(_flag)
         self._t_acc = {}
@@ -316,6 +319,8 @@ class _Grid2Run:
         self.prep_probability = None
         self.prep_sigma = None
         self.gibbs = None
+        self.mixture = None
+        self.mixture_target = None
         self.prep_energies = None
         self.projector = None
         self.recapture_basis = None
@@ -371,9 +376,13 @@ class _Grid2Run:
         if (isinstance(prep_spec, dict)
                 and str(prep_spec.get('kind', '')) == 'gibbs'):
             self._setup_gibbs(prep_spec)
+        elif (isinstance(prep_spec, dict)
+              and str(prep_spec.get('kind', '')) == 'gaussian_mixture'):
+            self._setup_gaussian_mixture(prep_spec)
         elif prep_spec is not None and not (
                 isinstance(prep_spec, dict)
-                and str(prep_spec.get('kind', '')) == 'harmonic'):
+                and str(prep_spec.get('kind', '')) in ('harmonic',
+                                                       'gaussian_mixture')):
             self.prep_energies, self.preparation = _trap_modes(
                 prep_spec, self.states, self.fields, ext, g, 0.0,
                 self.internal_initial, self._check_cancel, self.trap_cache,
@@ -533,6 +542,37 @@ class _Grid2Run:
                     overlap_norm=float(norms.mean()), method='lanczos_half_boltzmann',
                     states=[self.states[self.gibbs_target]['label']], **info))
             return out
+        if self.mixture is not None:
+            # 经典非相干混合：每个轨迹是一个**纯高斯**，振幅不跨轨迹相加；
+            # 轨迹权重走 probe_logs → _weight_batch → pops 加权平均。
+            rows = self.mixture['rows']
+            x, y, z = space.coords_t
+            centre = [0.5 * (float(a[0]) + float(a[-1])) for a in space.axes]
+            col = int(np.searchsorted(
+                self.ids, self.center_start + self.mixture_target))
+            col_t = torch.as_tensor([col], dtype=torch.long, device=dev)
+            out = torch.zeros((B, nx, ny, nz, space.K), dtype=dtype, device=dev)
+            for b in batch:
+                i = int(b)
+                row = rows[i]
+                c = row[0:3]          # centre, measured from box centre (um)
+                s = row[3:6]          # density widths (um)
+                k = row[6:9]          # mean momentum (rad/um)
+                nrm = (2.0 * np.pi * s ** 2) ** -0.25
+                xr, yr, zr = x - centre[0], y - centre[1], z - centre[2]
+                ax = (float(nrm[0]) * torch.exp(-((xr - c[0]) ** 2)
+                                                / (4.0 * s[0] ** 2))
+                      * torch.exp(1j * float(k[0]) * xr))
+                ay = (float(nrm[1]) * torch.exp(-((yr - c[1]) ** 2)
+                                                / (4.0 * s[1] ** 2))
+                      * torch.exp(1j * float(k[1]) * yr))
+                az = (float(nrm[2]) * torch.exp(-((zr - c[2]) ** 2)
+                                                / (4.0 * s[2] ** 2))
+                      * torch.exp(1j * float(k[2]) * zr))
+                out[b][..., col_t] = (ax[:, None, None] * ay[None, :, None]
+                                      * az[None, None, :]).unsqueeze(-1)
+                self.probe_logs[i] = float(np.log(row[9]))
+            return out
         x, y, z = space.coords_t
         sig = torch.as_tensor(self._sigma_um(), dtype=real, device=dev)
         if not bool(torch.all(torch.isfinite(sig))) or bool(torch.any(sig <= 0)):
@@ -651,6 +691,36 @@ class _Grid2Run:
                   '不枚举束缚模。kT/h=%.4g MHz、阱底 %.3f MHz、目标态 %s'
                   % (sampler.kT, float(np.min(U)),
                      self.states[targets[0]]['label']))
+
+    def _setup_gaussian_mixture(self, prep_spec):
+        """通用高斯混合初态：外部表 → 经典非相干轨迹系综。
+
+        引擎不内置任何实验分量值；表由 ``prepare.table_file`` 指定。
+        """
+        from . import gaussian_mixture as GM
+
+        table, target, rows = GM.validate_spec(
+            prep_spec, self.ext, self.states, self.internal_initial,
+            method='grid2')
+        mom = GM.moments(rows)
+        self.mixture = dict(table=table, rows=rows, moments=mom,
+                            spec=dict(prep_spec))
+        self.mixture_target = int(target)
+        # 一条表行 = 一条轨迹；mirror_kz 时表行已展开为 ±kz 两条。
+        self.ext['n_traj'] = int(len(rows))
+        self.warn('[grid2] prepare.kind=gaussian_mixture：外部表 %d 行 → %d 轨迹，'
+                  '经典非相干混合（按权重对概率贡献，不做振幅叠加）'
+                  % (len(table['rows']), len(rows)))
+        self.readout_reports.append(dict(
+            stage='prepare', kind='gaussian_mixture',
+            n_comp=int(len(table['rows'])),
+            n_traj=int(len(rows)),
+            table_file=str(prep_spec.get('table_file')),
+            mirror_kz=bool(prep_spec.get('mirror_kz', False)),
+            weight_sum=float(mom['weight_sum']),
+            position_variance_um2=mom['position_variance'].tolist(),
+            momentum_variance_per_um2=mom['momentum_variance'].tolist(),
+            states=[self.states[target]['label']]))
 
     def _mode(self, index, space, dev, dtype):
         """取一条束缚模并**缓存已上传的 torch 副本**（同一个模只搬一次）。"""
@@ -783,6 +853,34 @@ class _Grid2Run:
         return psi
 
     # -- 单步 --------------------------------------------------------
+    def _diag_factors(self, dt_key):
+        """无驱动段的两个对角因子，按 dt 缓存：``damp⊗internal`` 与 ``1-damp²``。
+
+        纯代数：吸收层的 ``damp`` 在位置空间对角、内态相位 ``internal`` 在列空间
+        对角，二者对易，所以乘积可以**预先算一次**，每步用一次整块乘法代替两次
+        （少一整遍状态读写）。``1-damp²`` 同样只与 dt 有关，不必每步重算。
+        ``damp⊗internal`` 是 (nx,ny,nz,K) 的整块，显存超预算时退回分两次乘，
+        结果不变、只是少省一遍。
+        """
+        got = self._diag_cache.get(dt_key)
+        if got is not None:
+            return got
+        damp = self.space.damp_flat(dt_key) if self.space.has_absorber() else None
+        if damp is None:
+            got = (None, None, None)
+        else:
+            one_minus = 1.0 - damp ** 2
+            need = self.P * self.space.K * (8 if self.dtype == torch.complex64
+                                           else 16)
+            combined = None
+            if need <= 256 * 1024 ** 2:
+                combined = (damp.view(*self.shape, 1)
+                            * self._internal_phase(dt_key).view(
+                                1, 1, 1, self.space.K))
+            got = (damp, one_minus, combined)
+        self._diag_cache = {dt_key: got}
+        return got
+
     def _internal_phase(self, dt_key):
         """exp(-i·c·dt·E_internal)，按 dt 缓存（内态对角与时间无关）。"""
         got = self._internal_cache.get(dt_key)
@@ -838,12 +936,15 @@ class _Grid2Run:
             internal = self._internal_phase(key_dt)
             if space.has_absorber():
                 psi_x = torch.fft.ifftn(psi, dim=(1, 2, 3))
-                damp = space.damp_flat(key_dt).view(1, *self.shape, 1)
+                damp, one_minus, combined = self._diag_factors(key_dt)
                 self._lost_step += ((psi_x.real ** 2 + psi_x.imag ** 2)
-                                    * (1.0 - damp ** 2)).sum(dim=(1, 2, 3, 4)) \
-                    * space.dv
-                psi_x.mul_(damp)
-                psi_x.mul_(internal.view(1, 1, 1, 1, space.K))
+                                    * one_minus.view(1, *self.shape, 1)
+                                    ).sum(dim=(1, 2, 3, 4)) * space.dv
+                if combined is not None:
+                    psi_x.mul_(combined.view(1, *self.shape, space.K))
+                else:
+                    psi_x.mul_(damp.view(1, *self.shape, 1))
+                    psi_x.mul_(internal.view(1, 1, 1, 1, space.K))
                 psi = torch.fft.fftn(psi_x, dim=(1, 2, 3))
                 del psi_x
                 if _tm is not None:
@@ -946,7 +1047,7 @@ class _Grid2Run:
         self.probe_logs = np.zeros(n_traj)
         self.weight_origin = 0.
         self.batch_weights = None
-        if self.gibbs is not None:
+        if self.gibbs is not None or self.mixture is not None:
             self.weight_origin = -np.inf
             self.unconverged_probes = 0
             self.max_probe_diff = 0.
@@ -965,7 +1066,7 @@ class _Grid2Run:
             rng_b = [rngs[i] for i in local]
             psi = torch.as_tensor(self.build_initial(local, rng_b),
                                   dtype=self.dtype, device=self.device)
-            if self.gibbs is not None:
+            if self.gibbs is not None or self.mixture is not None:
                 self.batch_weights = self._weight_batch(local)
             psi = self.space.from_physical(psi)
             psi = torch.fft.fftn(psi, dim=(1, 2, 3))
@@ -973,7 +1074,10 @@ class _Grid2Run:
             lost_at = np.full(B, np.inf)
             absorbed_b = torch.zeros(B, dtype=torch.float64, device=self.device)
             drift_b = torch.zeros(B, dtype=torch.float64, device=self.device)
-            tracked_b = torch.ones(B, dtype=torch.float64, device=self.device)
+            # 高斯混合分量在有限盒内可能有解析尾丢失：保留真实初范数，
+            # 不让 norm_guard 把丢掉的尾巴重新标回 1。
+            tracked_b = (self._norm_k(psi) if self.mixture is not None
+                         else torch.ones(B, dtype=torch.float64, device=self.device))
             step_global = 0
             self._lost_step = torch.zeros(B, dtype=torch.float64,
                                           device=self.device)
@@ -1270,6 +1374,16 @@ class _Grid2Run:
             if self.unconverged_probes:
                 self.warn('[grid2] %d/%d 条 Gibbs 初态探针达到阶数上限，尚未满足 Lanczos 精度要求'
                           % (self.unconverged_probes, n_traj))
+        if self.mixture is not None:
+            result['preparation_trajectory_weights'] = weights
+            result['error_report']['effective_trajectories'] = float(
+                1.0 / np.dot(weights, weights))
+            result['error_report']['gaussian_mixture'] = dict(
+                n_comp=int(len(self.mixture['table']['rows'])),
+                n_traj=int(len(self.mixture['rows'])),
+                table_file=str(self.mixture['spec'].get('table_file')),
+                mirror_kz=bool(self.mixture['spec'].get('mirror_kz', False)),
+                moments=self.mixture['moments'])
         if self.prep_energies is not None:
             result.update(preparation_energies_mhz=self.prep_energies,
                           preparation_probabilities=self.prep_probability)

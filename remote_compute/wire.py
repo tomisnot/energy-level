@@ -25,6 +25,42 @@ def source_paths():
     return sorted(paths, key=lambda item: item.relative_to(ROOT).as_posix())
 
 
+def sync_gaps():
+    """引擎分派表里**不在同步集**的模块（method, module, path）。
+
+    远端报 `No module named 'x'` 无从下手正是因为这个清单缺条目——
+    宁可在本地 `sync` 时明确失败，也不要等到跑起来才发现。
+    """
+    try:
+        from src.core import runspec
+    except Exception:                                          # noqa: BLE001
+        return []
+    covered = {path.resolve() for path in source_paths()}
+    gaps = []
+    for (method, _nbody), (mod, _fn) in runspec._ENGINE_TABLE.items():
+        try:
+            path = Path(importlib_module_file(mod)).resolve()
+        except Exception:                                      # noqa: BLE001
+            continue
+        if path not in covered:
+            gaps.append((method, mod, str(path)))
+    return gaps
+
+
+def importlib_module_file(modspec):
+    """模块名 → 文件路径（不 import，只按 spec 求 origin）。"""
+    from importlib.util import find_spec
+    prefix = ROOT
+    name = str(modspec)
+    if name.startswith('src.'):
+        spec = find_spec(name, [str(prefix)])
+    else:
+        spec = find_spec('src.core' + name) if name.startswith('.') else find_spec(name)
+    if spec is None or not spec.origin:
+        raise ImportError(name)
+    return spec.origin
+
+
 @lru_cache(maxsize=1)
 def code_version():
     digest = hashlib.sha256()
@@ -158,9 +194,15 @@ def write_frame(stream, value):
     stream.flush()
 
 
-def receive_archive(stream, path, size, *, local=False):
+def receive_archive(stream, path, size, *, local=False, on_chunk=None):
+    """收一份存档。``on_chunk(done, total)`` 供调用方报**传输字节数**——
+
+    回传 54 MB 结果曾整段时间在卡上完全不可见（实测一次 119 s 的运行里 117 s
+    在传文件）。把块进度交出去，才能把"引擎慢"和"传文件慢"分开。
+    """
     if type(size) is not int or size < 0:
         raise ValueError("远程存档长度无效")
+    total, done = size, 0
     with path.open("wb") as target:
         while size:
             block = stream.read(min(size, 1024 * 1024))
@@ -168,6 +210,12 @@ def receive_archive(stream, path, size, *, local=False):
                 raise EOFError("SSH 连接在存档接收完成前关闭")
             target.write(block)
             size -= len(block)
+            done += len(block)
+            if on_chunk is not None:
+                try:
+                    on_chunk(done, total)
+                except Exception:                              # noqa: BLE001
+                    on_chunk = None
     if local:
         import pickle
         with path.open("rb") as source:

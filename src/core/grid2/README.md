@@ -108,3 +108,40 @@ uniform + 无衰变，5× 在带宽上不可能，需要换口径（例如把"�
 3. 补 `detector` / `phase_space` 读出（都要与旧引擎逐位对拍）。
 4. 确认"内态继承 mix"：用 0D（空间均匀、无动能）算例对拍 `evolve_mixed`
    （`r_crit=1` 关掉 AC 化时两者应是同一个精确模型）。
+
+## 七、通用高斯混合初态 `prepare.kind="gaussian_mixture"`
+
+这是**引擎能力**，不是某个实验的配置：EL 源码与 data 目录**不内置**任何
+分量数、宽度、动量、权重或温度值。分量表由配置层外部传入：
+
+```python
+dynamic.external = dict(
+    prepare=dict(kind='gaussian_mixture',
+                 table_file='<外部 JSON>',
+                 state_labels=['5S...'],   # 或让 psi_single 唯一选中一个内态
+                 mirror_kz=False,          # True: 每行展开为 ±kz 对称对，各半权重
+                 weight_tol=1e-8),
+    ...)
+```
+
+外部 JSON 结构：
+
+```json
+{"columns": ["x_um","y_um","z_um","sx_um","sy_um","sz_um",
+             "kx_per_um","ky_per_um","kz_per_um","weight"],
+ "rows": [[...], ...],
+ "units": {"length":"um", "momentum":"rad/um"},
+ "meta": {"provenance":"..."}}
+```
+
+- 每分量是**纯高斯** `prod_a (2πs_a²)^-1/4 exp(-(r_a-c_a)²/(4s_a²)) exp(ik_a r_a)`；
+  `s` 是密度标准差，`k` 单位 rad/µm，`c` 相对网格各轴中心（中点）测量。
+- 混合是**经典非相干**的：`rho = Σ_i w_i |ψ_i><ψ_i|`。不同分量的振幅**绝不**
+  相加；每条轨迹带权 `w_i` 走 grid2 现有 `probe_logs` 加权账本，
+  `n_traj =` 表行数（`mirror_kz=True` 时为展开后行数）。
+- 校验只查结构：列完整、宽度为正、权重有限且归一化、单位正确、
+  唯一内态、不与 `thermal_K` / `k0_xyz_per_um` / `sigma_*_um` 重复计动量/宽度。
+  不检查分量数，也不假定任何具体宽度值。
+- 与 `harmonic` / `gibbs` / 显式束缚模并存；只支持 `method=grid2`。
+- 自检：`python checks/check_grid2_gaussian_mixture.py`（合成 3 分量表，
+  不跑三色线演化）。

@@ -38,7 +38,7 @@ whenToUse: 需要操作 Energy Level（改参数、加能级组、建驱动、�
 - 写被拒（`wrong_side` / `locked`）时**读仍可用**；等人切回 AI，不要杀进程/重启软件。
 - 改 `.py` 源码后必须由人重启 EL（Python 不热加载）；不要自己 `app_entry.py`。
 
-## 2. 工具清单（15 个领域工具 + 1 个只读元工具）
+## 2. 工具清单（20 个领域工具 + 1 个只读元工具）
 
 | 工具 | 作用 | 参数 | 成功回执关键字段 |
 |---|---|---|---|
@@ -52,10 +52,15 @@ whenToUse: 需要操作 Energy Level（改参数、加能级组、建驱动、�
 | `set_drive` | 在跃迁上建波 | `src,tgt`；`rabi_mhz` 或 `intensity_mwcm2`；`pulse` 或 `duration_ns`；`pol,detuning_mhz,mode,atom,name,reason` | `key,wave,n_waves,pulse_end_ns,t_max_note?` |
 | `estimate_run` | 干跑成本 | — | `est_sec` 及规模字段 |
 | `preview_run` | 干跑预览 | — | `basis_enough`, 驱动/模型摘要；多体含 `n_segments,segment_t0,max_Omega_mhz,max_delta_mhz,pauli_count` |
-| `run_sim` | 同步跑一次 | `cancel_after_sec?` | `ok,method,n_t,n_states,top_states_avg_pop,final_top_pop,summary,pauli_strings?,pauli_strings_total?,monitor_id,artifact_id?,warnings?` |
+| `run_sim` | 同步跑一次 | `cancel_after_sec?` | `ok,method,n_t,n_states,top_states_avg_pop,final_top_pop,summary,result_bytes,result_largest,pauli_strings?,pauli_strings_total?,monitor_id,artifact_id?,warnings?` |
 | `submit_job` | 后台任务 | `cancel_after_sec?` | `ok,accepted,run_id,state` |
-| `read_job` | 查运行/长轮询 | `run_id?`、`wait_s?`（省略=立即返回） | `state`、`progress_percent`、`eta_s`；done 带 `result`，failed 带 `error` |
-| `cancel_job` | 请求取消 | `run_id` | `state`（协作式，终态以 `read_job` 为准） |
+| `read_job` | 查运行/长轮询 | `run_id?`、`wait_s?`（省略=立即返回） | `state`、`progress_percent`、`stage`、`eta_s`、`created_at_iso`、`worker_pid?`、`kill_hint?`；done 带 `result`，failed 带 `error` |
+| `cancel_job` | 请求取消 | `run_id` | `status=cancel_requested`（协作式，终态以 `read_job` 为准） |
+| `submit_group` | 参数扫描**异步**提交 | `points[{label,x,spec_patch}]`；`name,axis,metric,plan,group_id,note,max_wall_s,device` | `accepted,group_id,state=queued,counts,note`（**立刻返回**） |
+| `read_group` | 组清单与进度 | `group_id?`（省略=列最近的组） | `state,counts{done,failed,running,queued},points[{x,label,run_id,status,y,error}],running_point` |
+| `cancel_group` | 取消整组 | `group_id` | `cancel_requested,running_point,result`：队列里的点全部取消，**不再自动推进** |
+| `read_spec` | 读回完整 spec | `run_id` | `spec`（归一化 JSON）、`sha256`、`bytes` |
+| `remote_probe` | 远程环境探针 | `device?`（`local` 或登记名） | `reachable,python,torch,cupy,cuda,gpu,deployed_versions,our_processes,sync_gaps` |
 | `run_actions` | 多步编排 | `actions,spec?,spec_patch?,pick?` | `steps[{index,op,ok,detail,output}],stopped_at` |
 | `read_write_authority` | 只读自省 | — | 当前 mode/谁能写 |
 
@@ -254,7 +259,34 @@ set_config("manybody.pauli_strings",
 - MPS 用局域算符之积（σˣ=P+M、σʸ=iP−iM、σᶻ=SZ）；实哈密顿量本征态的奇数 σʸ 串期望恒 0（时间反演），
   要非零手性用复模型或非本征态。近简并基态上单态期望不唯一，先看 `gap`。
 
-## 10. `run_actions`：扫描与多步
+## 10. 扫描：`submit_group`（固定网格）与 `run_actions`（多步）
+
+### 10.1 固定网格 → `submit_group`（异步，推荐）
+
+```jsonc
+submit_group({
+  "name": "RR 曲线", "plan": "rr_curve",      // plan 可省：rr_curve / stirab 有默认 axis+metric
+  "axis": {"name": "hold_us", "unit": "µs"},
+  "points": [{"label":"hold=0","x":0,"spec_patch":{"dynamic.t_max":2300}},
+             {"label":"hold=2","x":2,"spec_patch":{"dynamic.t_max":4300}}],
+  "metric": {"path":"final_top_pop","key":"5S…","label":"存活概率"},
+  "max_wall_s": 3600
+})
+// → {accepted:true, group_id:"g-…", state:"queued", counts{queued:2}}
+read_group(group_id)   // 轮询：counts/points/running_point
+cancel_group(group_id) // 队列里的点全部取消，且**不再自动推进**
+```
+
+要点：
+
+- **立即返回 `group_id`**，计算在后台顺序进行；不要用同步 run_sim 跑一整组（会超时且超时后没有 id 可取消）。
+- `spec_patch` 覆盖当前快照的键；不写=当前配置。
+- **失败或取消后不自动推进**下一格：看见 `state=failed/cancelled` 就先去读 `points[].error`，修好再重提。
+- `max_wall_s` 是受时限扫描：到点走同一套取消（不硬杀），未开始的点标记 `cancelled`。
+- 需要按中间结果补点：在自己的沙箱里循环，用同一个 `group_id` 追加。
+- Web 会把同一组的成员卡片折叠成一张组卡片（扫描曲线 + 成员表 + 失败原因）。
+
+### 10.2 多步 / 自适应 → `run_actions`
 
 ```jsonc
 run_actions({
@@ -271,6 +303,7 @@ run_actions({
 - `estimate_run`/`run_sim` 可当 op 别名。
 - `spec` 整表替换；`spec_patch` 只改列出的键；都不给=当前快照。
 - **`run_actions` 不能 `set_config`**；批量改配置要多次 `set_config`，只有跑/估/读能进编排。
+- 固定网格别用 `run_actions`：它同步、无 group_id、失败即停但不落组清单——用 `submit_group`（§10.1）。
 - `pick` 是键路径列表（整键优先，再点分层）；缺失键进 `_missing`，不静默 null。
 - 每步 `output` 自带；`stopped_at=-1` 全成。
 
@@ -279,8 +312,23 @@ run_actions({
 ```jsonc
 submit_job()                    // 固定提交时快照
 read_job(run_id, wait_s=300)    // 长轮询：阻塞到终态或超时；done 带 result + eta_s
-cancel_job(run_id)              // 协作式；以 read_job 终态为准
+cancel_job(run_id)              // 协作式：回 status=cancel_requested，终态以 read_job 为准
 ```
+
+读进度时**看 `stage`，不要只看百分比**：
+
+- `stage` 是阶段名，含传输字节数，例如 `回传结果 12.3 / 54.0 MB`、
+  `装配 RunSpec / 建场`、`序列化结果`。
+- 传输占大头时百分比会停在收尾段、进展体现在字节数上——把"引擎慢"和"传文件慢"分开看。
+- `worker_pid` + `kill_hint`：协作式取消不生效时可按 pid 硬杀（只在确实卡死时用）。
+- **`read_job(wait_s=…)` 的阻塞上限由 MCP 客户端决定**（实测约十分钟就返回）；
+  长任务请**轮询**（每次 `wait_s` 给 60–120 s），不要指望一次等到终态。
+
+**结果载荷**：`result_bytes` / `result_largest` 在摘要里；超过 1 MB 会写 warning 并列最大的三个字段。
+大数组（`psi_phys` 等）默认不进结果；要原始数组走 artifact。
+
+**可复现**：`read_spec(run_id)` 读回这次运行**真正落地的完整 spec**（含 `groups.list`、`waves_*`、`dynamic.external`）。
+卡片上的 `input_view` 只是投影，重建光强/阱深必须用 `read_spec`。
 
 - `run_sim` 只回摘要，不搬大数组；摘要由 `data_schema.summary` 策略派生（标量/前几条终值），完整 `pops/t/observables` 在 artifact。
 - 摘要回显 `mps_order`（不是恒等就按它读，别猜）；含时 `want_observables=True` 时还回
@@ -300,6 +348,8 @@ cancel_job(run_id)              // 协作式；以 read_job 终态为准
 - 运行卡片是只读投影，不能创建/重跑/删除运行；页面和 API 在 `.monitor-port`，由 mecha cockpit 承载，EL 不再单独启动 `.run-monitor-port`。
 - 取消是协作式的：引擎在每个**两站点步**检查（N=42/χ=256 约秒级），取消时尽力落一次
   checkpoint；`read_job` 回 `cancel_requested`，终态与部分结果以回执为准，不要假设立即停。
+  同步 `run_sim` 没有内部任务句柄，**从外部取消不了**——要可取消就用 `submit_job`。
+- 编排组用 `cancel_group`：它同时取消**队列里还没开始的点**，并且失败/取消后不再推进。
 
 ## 12. 单位与身份键
 
@@ -336,8 +386,10 @@ cancel_job(run_id)              // 协作式；以 read_job 终态为准
 | 想要 | 现状 | 正确做法 |
 |---|---|---|
 | 静态谱/AC-Stark 扫描 | 无专用 MCP 工具；`query_levels` 只给能级 | 用 GUI 静态页，或进程内 Python `src.core.protocol.static_*` |
-| 并行扫描提交 | 无 `submit_sweep` | `run_actions` 串行多步，或循环 `submit_job`；独立 runner 属脚本/GUI |
-| 运行诊断 `get_diag` | MCP 无 | 看 `run_sim` 的 `warnings`、`preview_run`；完整数据在 artifact |
+| 参数扫描 | 有 `submit_group`（异步 + 组卡片） | 固定网格用它；按中间结果自适应再在沙箱里循环 |
+| 并行提交 | 无并行调度 | `submit_group` 是**顺序**执行（共享引擎线程） |
+| 运行诊断 `get_diag` | 无独立工具 | 摘要已带 `diagnostics` 标量 + `warnings` + `result_bytes`；远程环境用 `remote_probe` |
+| 复现一次运行 | 无 `replay` | `read_spec(run_id)` 拿完整快照 → `set_config` 回放 → 重跑 |
 | 任意 Python / `run_python` | 无 | 宿主 code-runtime，不是库工具 |
 | 截图/undo/存档面 | 无 | GUI；journal 即存档；撤销=反向写新事件 |
 | 具名 `set_groups`/`set_superposition` | 无 | `set_config("groups.list"/"dynamic.psi_*")` |
@@ -361,6 +413,9 @@ CPU MPS（`tebd`/`tdvp`/`tdvp-single`/`tdvp-adaptive`/`tdvp-mpo`/`tdvp-dense`）
 ## 16. 深入文档
 
 - 契约与全部多体键/结果字段：`docs/多体接口与维护约定.md`
+- 单原子三维外态（`method=grid`）：`docs/grid-external.md`
+- 运行卡片/组卡片/视图映射：`docs/运行统一-数据结构调查与提案-2026-11-21.md`
+- 踩坑与标准配置：`docs/EL标准配置与踩坑清单.md`、`docs/grid-标准配置与踩坑清单.md`
 - 引擎适用边界与后端选择：`docs/引擎能力边界.md`
 - 配置/运行/排障：`docs/用户手册.md`
 - 代码地图与模块职责：`docs/代码总览.md`

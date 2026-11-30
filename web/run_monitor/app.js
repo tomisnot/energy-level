@@ -253,10 +253,13 @@ function paintInput(run){
 // ---- 编排组：一组参数扫描的成员卡片折叠成一张组卡片 -------------------------
 const groupOf=r=>(r&&r.group&&r.group.id&&Array.isArray(r.group.points))?r.group:null
 const groupAnchor=g=>(g.points||[]).map(p=>p.run_id).find(Boolean)||null
-const statusCn={completed:'完成', failed:'失败', cancelled:'取消', running:'计算中'}
+const statusCn={completed:'完成', failed:'失败', cancelled:'取消', running:'计算中',
+                 queued:'排队中'}   // queued 必须单列：取消后"还没开始"与"正在跑"不能混
 function groupBadge(g){const c=g.counts||{};const parts=[]
-  if(c.done)parts.push(`${c.done} 完成`);if(c.running)parts.push(`${c.running} 计算中`);if(c.failed)parts.push(`${c.failed} 失败`)
-  return parts.join(' · ')||'—'}
+  if(c.done)parts.push(`${c.done} 完成`);if(c.running)parts.push(`${c.running} 计算中`)
+  if(c.queued)parts.push(`${c.queued} 排队`);if(c.failed)parts.push(`${c.failed} 放弃`)
+  const st=g.state&&g.state!=='running'?`（${g.state==='done'?'已结束':g.state==='cancelled'?'已取消':'有失败'}）`:''
+  return (parts.join(' · ')||'—')+st}
 function groupPlot(canvas,g){
   if(!canvas)return
   const box=canvasContext(canvas);if(!box)return
@@ -314,6 +317,18 @@ function renderGroup(g){
         <div class="small-note">点一行 → 打开该点的完整卡片</div>
       </div></div></article>`
 }
+function payloadHint(record){
+  // 结果载荷预算：以前 54 MB 静默进 zip，回传 117 s 卡上完全看不出来
+  const r=(record&&record.result)||{}
+  const bytes=Number(r.result_bytes)
+  if(!(bytes>0))return ''
+  const mb=(bytes/1048576).toFixed(1)
+  const big=Array.isArray(r.result_largest)?r.result_largest:[]
+  const cls=bytes>1048576?'warn':'ok'
+  const detail=big.length?big.map(([n,b])=>`${escape(n)} ${(Number(b)/1048576).toFixed(1)} MB`).join(' · '):''
+  return `<div class="card-payload ${cls}">结果 ${mb} MB${detail?'（最大：'+detail+'）':''}</div>`
+}
+
 function saveInput(){const panel=$('.input-panel');if(panel&&renderedId)inputState.set(renderedId,{scroll:panel.scrollTop,groups:new Map([...panel.querySelectorAll('[data-group]')].map(d=>[d.dataset.group,d.open]))})}
 function restoreInput(){const panel=$('.input-panel'),old=inputState.get(selected);if(!panel||!old)return;panel.scrollTop=old.scroll;panel.querySelectorAll('[data-group]').forEach(d=>{if(old.groups.has(d.dataset.group))d.open=old.groups.get(d.dataset.group)})}
 function updateNavigation(list){
@@ -357,7 +372,7 @@ async function render(){
   if(signature===key){const progress=$('.progress-track i');if(progress)progress.style.width=Math.max(0,Math.min(100,record.progress||0))+'%';if($('.progress-text'))$('.progress-text').textContent=fmt(record.progress||0,1)+'% · '+(record.elapsed||'—');if($('.stage-text')&&record.status==='running')$('.stage-text').textContent=record.stage;return}
   saveInput();dispose();signature=key;renderedId=record.id;const token=++renderToken
   currentModel=null;atomMode='delta';pairMode='J';geoThreshold=0;geoZoom=1;geoPanX=0;geoPanY=0
-  $('#card-host').innerHTML=`<article class="run-card"><header class="card-head">${grp?`<button class="back-group" type="button">← 组卡片</button>`:''}<span class="id">${escape(record.id)}</span><span>${escape(record.createdAt)}</span><span class="reason">${escape(GENERIC_REASON.has((record.reason||"").trim())?bodyName(record.run):(record.reason||bodyName(record.run)))}</span>${record.operation_id?`<a class="facts" href="/api/operations/${encodeURIComponent(record.operation_id)}" target="_blank" rel="noopener" title="该次操作的执行事实与结果引用">操作事实</a>`:''}<span class="status ${escape(record.status)}">${escape(statusNames[record.status]||record.status)} · ${escape(record.elapsed||'—')}</span></header><div class="card-content"><aside class="input-panel">${inputMarkup(record.run,record)}</aside><section class="result-panel"><div class="result-header"><span class="section-label">输出 / ENGINE RESULT</span><span class="source">${escape(record.run.method||'')} · 真实运行</span></div>${record.error?`<div class="error">${escape(record.error)}</div>`:''}<div class="result-mount">${pending(record)}</div></section></div></article>`
+  $('#card-host').innerHTML=`<article class="run-card"><header class="card-head">${grp?`<button class="back-group" type="button">← 组卡片</button>`:''}<span class="id">${escape(record.id)}</span><span>${escape(record.createdAt)}</span><span class="reason">${escape(GENERIC_REASON.has((record.reason||"").trim())?bodyName(record.run):(record.reason||bodyName(record.run)))}</span>${record.operation_id?`<a class="facts" href="/api/operations/${encodeURIComponent(record.operation_id)}" target="_blank" rel="noopener" title="该次操作的执行事实与结果引用">操作事实</a>`:''}<span class="status ${escape(record.status)}">${escape(statusNames[record.status]||record.status)} · ${escape(record.elapsed||'—')}</span></header>${record.stage?`<div class="card-stage">${escape(record.stage)}</div>`:''}${payloadHint(record)}<div class="card-content"><aside class="input-panel">${inputMarkup(record.run,record)}</aside><section class="result-panel"><div class="result-header"><span class="section-label">输出 / ENGINE RESULT</span><span class="source">${escape(record.run.method||'')} · 真实运行</span></div>${record.error?`<div class="error">${escape(record.error)}</div>`:''}<div class="result-mount">${pending(record)}</div></section></div></article>`
   const backBtn=$('.back-group')
   if(backBtn)backBtn.onclick=()=>{drilled.delete(record.id);signature='';choose(record.id)}
   restoreInput();requestAnimationFrame(()=>{if(token!==renderToken)return;paintInput(record.run);if(!currentModel)paintModel(null,record.status==='running')})

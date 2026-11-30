@@ -117,7 +117,7 @@ def evolve_hard_fast(states, fields_meta, psi0, t_grid, rtol=1e-9, atol=1e-11,
 
     if driver == 'numba':
         prog = (np.zeros(3) if progress_arr is None
-                else np.asarray(progress_arr, float))
+                else np.asarray(progress_arr[:3], float))
         stat = np.zeros(4)
         stage_progress(prog, 0, 0.9)
         y_out = dop853_driver_hard(psi0_2d, t, T, float(rtol),
@@ -527,7 +527,7 @@ def evolve_hard_pair(states, fields_meta_A, fields_meta_B, psi0_A, psi0_B,
 
     if driver == 'numba':
         prog = (np.zeros(3) if progress_arr is None
-                else np.asarray(progress_arr, float))
+                else np.asarray(progress_arr[:3], float))
         stat = np.zeros(4)
         # 阶段 1（积分）由驱动在首个接受步置位（同 evolve_hard_fast）
         # 复用 dop853 核心层（first-class RHS 参数化，t11 验证逐位一致）

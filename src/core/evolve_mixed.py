@@ -540,7 +540,7 @@ def evolve_mixed(states, fields, psi0, t_grid, tol=None,
 
     X0 = embed(psi0v, setup.setup)
     prog = (np.zeros(3) if progress_arr is None
-            else np.asarray(progress_arr, float))
+            else np.asarray(progress_arr[:3], float))
     stat = np.zeros(6) if diag else np.zeros(4)
     dt_hist = (np.zeros((100000, 2)) if diag else None)
     stage_progress(prog, 0, 0.9)             # 装配完成（JIT 装载在驱动首调）

@@ -179,6 +179,7 @@ class ElEngine:
     def _run_fixed(self, spec, *, context, **opts):
         snap = deepcopy(dict(spec))
         group = opts.get('group')
+        on_run_id = opts.get('on_run_id')
         # EL 的 progress_arr 三槽约定在**这里**适配（约定不外泄给框架）：
         # [0]=进度 [1]=取消标志 [2]=阶段。取消监视线程独立于引擎线程翻标志位。
         # stop 事件让 watcher 在 run 正常结束时也能退出（外部深研 P0：
@@ -187,8 +188,9 @@ class ElEngine:
         # Remote progress is a mirror, so it can also display connection status.
         import numpy as np
         device = opts.get("device", "local")
-        progress_arr = ([0.0, 0, 0.0, ""] if snap.get("dynamic.mode") == 2 or device != "local"
-                        else np.zeros(3, dtype=float))
+        # 一律 4 槽：第 4 槽是**阶段名**（含传输字节数）。以前只有多体/远程才给 4 槽，
+        # 于是本地作业的阶段名全被丢掉，卡上只剩一个不动的百分比。
+        progress_arr = [0.0, 0, 0.0, ""]
         stop = threading.Event()
         watcher = threading.Thread(
             target=self._watch_cancel, args=(context, progress_arr, stop),
@@ -198,7 +200,8 @@ class ElEngine:
         try:
             operation = current_operation()
             reason = str(opts.get("reason") or (operation.reason if operation else "运行演化"))
-            args = (snap, progress_arr, reason, context.cancel_event, context, device, isolated, group)
+            args = (snap, progress_arr, reason, context.cancel_event, context, device,
+                    isolated, group, on_run_id)
             result = (self._run_on_engine(*args) if isolated
                       else self._on_engine(self._run_on_engine, *args))
             if result.get("ok"):
@@ -260,7 +263,7 @@ class ElEngine:
 
     def _run_on_engine(self, snap: dict, progress_arr: list, reason='AI 运行',
                        cancel=None, context=None, device="local", isolated=False,
-                       group=None) -> Mapping[str, object]:
+                       group=None, on_run_id=None) -> Mapping[str, object]:
         """Record one task; isolated jobs keep solver and allocator state in their worker."""
         p = self._protocol
         el = getattr(self, "el_results", None)
@@ -276,6 +279,11 @@ class ElEngine:
             if el is not None:
                 el.start(runs, run_id, snap, actor=op.actor if op else "ai", reason=reason,
                          group=group)
+            if run_id and on_run_id is not None:
+                try:
+                    on_run_id(run_id)
+                except Exception:                              # noqa: BLE001
+                    pass
             if run_id:
                 runs.update(run_id, status="running", stage="running")
             if context is not None:
@@ -300,6 +308,9 @@ class ElEngine:
                 if el is not None:
                     el.cards.input(run_id, data)
 
+            # 两个分支都要有：本地内联也走下面同一段回执收尾
+            pid_box = {}
+
             if device == "local" and not isolated:
                 run, data = execute_run(
                     p, self._cache, snap, progress=progress_arr, cancel=cancel,
@@ -311,11 +322,28 @@ class ElEngine:
 
                 worker = RemoteClient(None if device == "local" else SshDevice.load(device, self._el_root))
 
+                def attached(pid=None):
+                    if pid:
+                        pid_box["worker_pid"] = int(pid)
+                        if runs is not None and run_id:
+                            try:
+                                meta = dict(runs.public(run_id).get("metadata") or {})
+                                meta["worker_pid"] = int(pid)
+                                runs.update(run_id, metadata=meta)
+                            except Exception as exc:           # noqa: BLE001
+                                # 不让"记 pid 失败"变成"作业失败"；把原因带进摘要
+                                pid_box["error"] = type(exc).__name__ + ': ' + str(exc)[:120]
+
                 run, data = worker.run(snap, atom=self._atom, progress=progress_arr,
-                                       cancel=cancel, on_prepared=publish_input)
+                                       cancel=cancel, on_prepared=publish_input,
+                                       on_attached=attached)
             res, summ, problems = data["result"], data["summary"], data["problems"]
             summ['method'] = str(run.get('method',''))
             summ['device'] = device
+            if pid_box.get("worker_pid"):
+                summ.setdefault('worker_pid', pid_box["worker_pid"])
+            if pid_box.get("error"):
+                summ.setdefault('pid_record_error', pid_box["error"])
             if "checkpoints" in summ:
                 summ["checkpoints"]["device"] = device
             if run_id:

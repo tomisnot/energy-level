@@ -104,7 +104,16 @@
 ```
 
 **规矩**：每次起任务前 `Get-Process python`；结束后同时核对 `Get-Process` 与 `nvidia-smi`。
-**MCP 的 `cancel_job` 对大部分作业返回"不可取消"**，要停就 `close_software` + 远程 `taskkill`。
+
+**取消（2026-11-26 已修）**：`cancel_job` 以前恒回 `job_not_cancellable`——根因是命令声明面
+`cancel_supported` 默认 False（与引擎能力无关）。现在返回 `status=cancel_requested` 并真的停到
+`cancelled`；`read_job` 还回 `worker_pid` + `kill_hint`，协作式不生效时可 `taskkill /PID <pid> /T /F`。
+
+**排查残留**：`remote_probe(device)` 一次给出 python/torch/cupy 版本、GPU 型号与显存、
+**我们自己的残留进程**（pid/内存/存活秒数）——不用再 ssh 自己拼。
+
+**别再靠杀进程停扫描**：`submit_group` 的队列在杀掉一格后会**推进下一格**是旧行为，
+现在失败/取消即停；要停整组用 `cancel_group(group_id)`。
 
 ### 3.4 显存预算公式（必须先算再提交）
 

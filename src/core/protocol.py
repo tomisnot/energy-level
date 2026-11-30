@@ -78,7 +78,7 @@ CONFIG_SCHEMA = {
     'dynamic.mode': dict(type='int', enum=[0, 1, 2],
                          desc='0=单体 / 1=两体 / 2=多体（N 原子阵列，走 manybody.*）'),
     'dynamic.method': dict(type='str',
-                           enum=['mixed', 'sambe', 'hard', 'grid', 'grid2'],
+                           enum=['mixed', 'sambe', 'hard', 'grid', 'grid2', 'tn'],
                            desc='引擎；sambe 遇耗散转 reference、遇任意波形改道 hard'),
     'dynamic.t_max': dict(type='float', unit='ns', required=True, lo=0.0,
                           exclusive_lo=True, desc='演化总时长（必须 > 0）'),
@@ -108,12 +108,26 @@ CONFIG_SCHEMA = {
                                   'torch_eigh_policy/torch_eigh_single_max/torch_eigh_batch_gpu_min/'
                                   'torch_eigh_autotune/torch_eigh_single_autotune 调 eigh 分派）。'
                                   'subspace=off（默认稠密）或 exact（严格可达块）。'
-                                  'prepare/recapture 可指定光镊波形 field 和探测态 state_labels。'
-                                  'recapture.projector 可直接求多通道束缚谱投影权重。'
+                                   'prepare/recapture 的读出部分用 field 指定光镊波形、state_labels 指定探测态。'
+                                   'prepare.kind=gaussian_mixture 保留为专家口：table_file 给出每分量'
+                                   'x/y/z 中心、三轴宽度、kx/ky/kz 与权重（仅 grid/grid2，经典非相干混合，'
+                                   '按权重对概率贡献；mirror_kz 可展开 ±kz 对称对；引擎不内置任何实验分量值）。'
+                                   'recapture.projector 可直接求多通道束缚谱投影权重。'
                                   'prepare/recapture.reduction 可指定静态 Schur 约化的残差预算。'
                                   'detector 可指定有限时间探测区域和内态。'
                                   'calibrated_readout 把 recapture 或 detector 概率转换为标定后的判亮率。'
                                   'fluorescence 按辐射跳跃计算指定时间窗的荧光亮态判定。'
+                                  'method=tn 使用四站点 MPS，CPU/CUDA 共用 Torch。'
+                                  'gpu=true/false 选择设备，缺省按 CUDA 可用性决定。'
+                                  'traj_batch 默认 16，subspace=exact（默认，静态可达闭包）或 off。'
+                                  'chi_max 默认 64，truncerr 默认 1e-10，SVD 对比其平方和相对丢弃权重。'
+                                  'use_ac 默认 true（远失谐模型约化），ac_eps 默认 0.3。'
+                                  'TN prepare 支持原生高斯热制备，输入 depth_uk 或 depth_mhz、'
+                                  'waist_um、wavelength_nm、temperature_K 和拟合容差 tol。'
+                                  '三轴分别解一维束缚热密度，再从张量积高斯混合抽样。'
+                                  '热制备默认 n_traj=800，网格缺省按 nyquist_sigma·sigma_k 推导。'
+                                  'TN dt_ns 为传播子步上限，包络边沿和输出点都切步。'
+                                  'TN recapture 用 phase_space，criterion 支持 sharp 和 acceptance。'
                                   'method=grid：三维外态（光子块 + 分裂传播）；'
                                   '已验证 Rabi 对拍、反冲 ±ħk、自由飞行、Gaussian 空间因子、'
                                   '远失谐光场（光镊）的精确缀饰位移、自发辐射反冲（偶极图样）'),

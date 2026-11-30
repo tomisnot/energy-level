@@ -1,9 +1,14 @@
 """Publish EL domain views and resolve them for mecha's runs and results."""
+import hashlib
 import json
 import pickle
 import re
 import time
+from datetime import datetime
 from pathlib import Path
+
+#: 结果载荷告警阈值（超过就警告并列出最大的几个字段）。
+RESULT_WARN_BYTES = 1024**2
 
 from mecha.errors import MechaError
 from mecha.persistence import atomic_bytes, atomic_json, file_access, read_json
@@ -13,6 +18,14 @@ from .card_projection import input_view, jsonable
 from .visualization import model_view, project_result
 
 _CARD_ID = re.compile(r'run-[0-9a-f]{16}')
+
+
+def _iso(epoch):
+    """epoch 秒 → 本地 ISO-8601（带时区偏移）。"""
+    try:
+        return datetime.fromtimestamp(float(epoch)).astimezone().isoformat(timespec='seconds')
+    except (TypeError, ValueError, OSError):
+        return None
 
 
 class CardStore:
@@ -35,8 +48,26 @@ class CardStore:
         return value
 
     def begin(self, run_id, config):
+        # **完整 spec 随卡片一起存**：只投影出 input_view 是不够的——重建光强/
+        # external 全在那里，缺了它卡片就不是"可复现"的定义。
+        spec_sha = None
+        try:
+            payload = json.dumps(jsonable(config or {}), ensure_ascii=False,
+                                 allow_nan=False, sort_keys=True).encode('utf8')
+            spec_sha = hashlib.sha256(payload).hexdigest()[:16]
+            atomic_bytes(self.path(run_id, 'spec'), payload)
+        except (TypeError, ValueError) as exc:
+            spec_sha = None
+            spec_error = str(exc)[:200]
+        else:
+            spec_error = None
         atomic_json(self.path(run_id, 'meta'), dict(id=run_id, run=input_view({}, config),
+                    spec_sha256=spec_sha, spec_bytes=len(payload) if spec_sha else None,
+                    spec_error=spec_error,
                     input_version=0, result_version=0, preview={'status': 'pending'}))
+
+    def read_spec(self, run_id):
+        return read_json(self.path(run_id, 'spec'))
 
     def input(self, run_id, prepared):
         value = self.meta(run_id)
@@ -145,6 +176,22 @@ class ElResults:
     def publish(self, run_id, run, summary, raw, *, land_artifact=True):
         ref = self.registry.reference('el_card', run_id)
         refs = [ref]
+        # 载荷预算：以前 54 MB 的 psi 静默进 zip，一次 2 µs 的运行要多花 117 s
+        # 传文件，卡上却完全看不出来。这里把字节数、最大的几个字段都报出来。
+        if raw is not None:
+            try:
+                summary['result_bytes'] = len(pickle.dumps((run.get('labels'), raw),
+                                                           protocol=4))
+            except (pickle.PickleError, TypeError, ValueError):
+                summary['result_bytes'] = None
+            summary['result_largest'] = self._largest_fields(raw)
+            size = summary.get('result_bytes') or 0
+            if size > RESULT_WARN_BYTES:
+                summary.setdefault('warnings', []).append(
+                    '结果载荷 %.1f MB（告警阈值 %.1f MB）；最大的字段：%s'
+                    % (size / 1048576.0, RESULT_WARN_BYTES / 1048576.0,
+                       '、'.join('%s %.1f MB' % (n, b / 1048576.0)
+                                 for n, b in summary['result_largest'][:3]) or '—'))
         if raw is not None and land_artifact:
             try:
                 aid = self.store_artifact(run, raw, input_ref=ref)
@@ -161,6 +208,25 @@ class ElResults:
             if saved:
                 refs.append(self.registry.reference('el_visualization', run_id, input_ref=ref))
         return {'namespace': self.registry.namespace, 'kind': 'collection', 'items': refs}
+
+    @staticmethod
+    def _largest_fields(raw, limit=3):
+        """结果里占空间最大的几个字段（名字 + 字节数），供告警直接点名。"""
+        import numpy as np
+        if not isinstance(raw, dict):
+            return []
+        sizes = []
+        for key, value in raw.items():
+            try:
+                nbytes = int(getattr(value, 'nbytes', 0))
+                if not nbytes and isinstance(value, (list, tuple)):
+                    nbytes = int(np.asarray(value).nbytes)
+            except (TypeError, ValueError):
+                continue
+            if nbytes:
+                sizes.append((str(key), nbytes))
+        sizes.sort(key=lambda item: -item[1])
+        return sizes[:int(limit)]
 
     def store_artifact(self, run, raw, *, input_ref=None):
         data = pickle.dumps((run.get('labels'), raw), protocol=4)
@@ -180,11 +246,26 @@ def bind_results(software):
         run_id = ref['id']
         meta = cards.meta(run_id)
         return dict(id=run_id, metadata={k: meta[k] for k in (
-            'run', 'input_version', 'result_version', 'preview', 'group') if k in meta})
+            'run', 'input_version', 'result_version', 'preview', 'group',
+            'spec_sha256', 'spec_bytes') if k in meta})
 
     def describe_preview(ref):
         path = cards.path(ref['id'], 'viz')
         return dict(id=ref['id'], visualization_size=path.stat().st_size)
+
+    def spec_tool(run_id):
+        """读回这次运行的**完整 spec**（重建光强/external 的唯一依据）。"""
+        run_id = str(run_id or '').strip()
+        if not run_id:
+            raise MechaError('缺少 run_id', kind='missing_run_id')
+        try:
+            spec = cards.read_spec(run_id)
+        except FileNotFoundError as exc:
+            raise MechaError('该卡片没有保存 spec（早于 spec 存档的旧运行）',
+                             kind='spec_unavailable', hint='重新跑一次即可') from exc
+        meta = cards.meta(run_id)
+        return {'ok': True, 'run_id': run_id, 'spec': spec,
+                'sha256': meta.get('spec_sha256'), 'bytes': meta.get('spec_bytes')}
 
     results.register('el_artifact', describe=artifacts.describe,
                      read=lambda ref: pickle.loads(artifacts.read(ref)), verify=artifacts.verify)
@@ -207,11 +288,22 @@ def bind_results(software):
             status = record['status']
             created = float(record['created_at'])
             end = float(record['finished_at'] or time.time())
-            fraction = (record['progress'] or {}).get('fraction') or 0.
+            prog = record['progress'] or {}
+            fraction = prog.get('fraction') or 0.
+            # 阶段名（含传输字节数）与结果载荷预算：卡上以前完全看不到这两件事。
+            stage = str(prog.get('stage') or '').strip()
+            payload_src = (cards.meta(record['run_id']).get('result') or {})
+            payload = {k: payload_src[k] for k in ('result_bytes', 'result_largest', 'warnings')
+                       if k in payload_src}
             return dict(view, id=record['run_id'],
                         status={'accepted':'running', 'succeeded':'completed'}.get(status, status),
                         progress=100. if status == 'succeeded' else round(100.*fraction, 1),
+                        stage=stage or None,
+                        result=payload,
                         createdAt=time.strftime('%H:%M:%S', time.localtime(created)),
+                        # epoch 与本地时间对不上是长期痛点：同一份回执给 ISO-8601 带时区
+                        createdAtISO=_iso(created),
+                        finishedAtISO=(_iso(end) if record.get('finished_at') else None),
                         elapsed=f'{max(0., end-created):.1f}s',
                         reason=record['metadata'].get('reason', ''))
 
