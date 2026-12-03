@@ -228,23 +228,11 @@ TN 相空间读出的阱哈密顿量使用演化所选的完整原子基组。�
 
 ## 性能设置
 
-`dynamic.external.gpu = true` 启用 CUDA 传播。`single_precision = false` 可用于 CPU 与 GPU 的双精度对拍。`fft_workers` 控制 CPU 上的 FFT 与束缚谱求解使用的正弦变换线程数。小网格通常从单线程起测。束缚谱本征求解仍在 CPU 上。
+Grid2 的传播使用 PyTorch，`grid` 与 `grid2` 进入同一实现。`dynamic.external.device` 可指定 `cpu`、`cuda` 或指定编号的 CUDA 设备。未指定设备时按 `gpu` 和本机 CUDA 可用性选择。默认使用复双精度，Grid2 的 `single_precision = true` 切到复单精度。
 
-重复的恒定空间光场会在内存预算内复用传播矩阵，全时段无场且无辐射通道时只在输出时刻推进自由传播。束缚谱计算遇到互不耦合的补空间通道时，在正弦基直接求逆。以上路径使用相同的离散哈密顿量。
+Grid2 的 `traj_batch` 控制每批轨迹的大小，`cache_mb` 限制局域传播矩阵的缓存。`subspace = "exact"` 可按可达通道降低传播维数。估算显存时同时考虑网格点数、实际通道、批量和临时工作区，束缚谱读出另有求解工作区。 [Grid2 源码与自检](../src/core/grid2/README.md)
 
-### PyTorch 后端
-
-`dynamic.external.backend = "torch"` 把传播与束缚谱读出切到 torch 张量。**不设置该键时仍是历史的 numpy/cupy 分派，逐位不变**（同一配置下缺省与显式 `backend = "numpy"` 的 `pops`/`psi`/`detector` 逐位相同，`error_report` 里也不会出现 `torch` 段）。设备由 `torch_device` 指定；省略时按 `gpu` 决定（`gpu` 也未设置则按 CUDA 可用性自动选）。GPU 传播默认 `complex64`，CPU 传播与束缚谱读出用 `complex128`；`single_precision` 仍按原规则覆盖。
-
-三维正弦变换用 FFT 加奇延拓实现（`torch.fft` 没有 `dstn`）。长度 n 的 DST-I 等于把数据奇延拓到 2(n+1) 后做 FFT，`norm='ortho'` 的归一化因子是 `i/sqrt(2(n+1))`；与 `scipy.fft.dstn(type=1, norm='ortho')` 在 CPU/`complex128` 上相对差 ≤1e-12（`complex64` ≤1e-6），且 DST-I 自逆。束缚谱读出的重活（`spectral_apply`/`q_solve`/`inverse` 与谱投影的 Lanczos 递推）复用同一实现；scipy 的 ARPACK/BiCGSTAB 外壳不动，torch 没有 `LinearOperator` 的对应物，用 `grid_torch.HostOperator` 这个可调用包装在边界转制。
-
-局部哈密顿量的批量 `eigh` 按规模分派，参数都在 `dynamic.external` 里：`batch == 1 且 n <= torch_eigh_single_max`（默认 `512`）走 CPU 的 `scipy.linalg.eigh`；`batch >= torch_eigh_batch_gpu_min`（默认 `8`）走 GPU 的 `torch.linalg.eigh`；其余规模实测择优（每个 `(batch, n)` 只测一次并缓存）。`torch_eigh_policy` 可强制 `scipy` / `torch_cpu` / `torch_gpu`，`torch_eigh_autotune = false` 关掉实测择优，`torch_eigh_single_autotune = true` 让单矩阵分支也实测。
-
-阈值是实测校准的：本机（RTX 4050，`complex128` 密集随机厄米矩阵）单矩阵交叉点在 n≈96——n≤64 时 scipy 0.7–2.0 ms、torch/GPU 1.2–3.9 ms；n≥96 时 torch/GPU 5.8 ms、scipy 17.5 ms。单矩阵很大时把 `torch_eigh_single_max` 压到 96 左右即有收益。批量侧的分岔更明显：`(64,200)` 时 torch/GPU 619 ms 对 cupy/GPU 4079 ms（×6.6），`(32,440)` 时 993 ms 对 12190 ms（×12.3）；小阶数（`(256,18)`、`(4096,6)`）两者持平。注意 cuSOLVER 的批量 Jacobi 是数据相关的：网格里的 H 近对角，实际每次 eigh 比密集随机矩阵便宜数倍，实测择优用随机矩阵量的是最坏情形。
-
-`error_report.torch` 给出设备、分派策略、`eigh_hits`（各档命中次数）、`autotuned`（实测缓存）与 FFT 次数。跨后端一致性（同一配置只换后端）：`complex128` 的 `pops`/`detector`/`recapture` 相对差 ≤1e-15，`complex64` ≤1e-6——差异只来自浮点运算顺序与 cuSOLVER/cuFFT 的实现选择，不是离散格式不同。
-
-16³ 同一段驱动传播（`dim=18`、每步 16 个 `(256,18,18)` 批量 eigh、共 320 次、传播子缓存关闭）实测：cupy/GPU 2435 ms、torch/GPU 2265 ms（×1.07），torch/CPU 7444 ms 对 numpy/CPU 10539 ms（×1.42）；eigh 占各自墙钟的 71–85%。也就是说这个规模下 GPU 上两者基本持平（同一个 cuSOLVER 批量路径撑着），torch 的优势主要在 CPU、以及矩阵阶数大的场合。基准脚本：[scripts/bench_grid_torch.py](../scripts/bench_grid_torch.py)（`--crosscheck` 出三量对拍表，`--eigh` 出批量 eigh 表）。
+TN 的设备、精度与截断见上面的配置表。暗段调度、固定空间轮廓和张量布局的计算量见 [TN 通用传播原理](TN通用传播原理与优化工作流.md)。
 
 ### 束缚读出
 
@@ -279,47 +267,22 @@ TN 相空间读出的阱哈密顿量使用演化所选的完整原子基组。�
 
 这条 CPU 路径只求投影权重。结果中的模态能量列表为空，逐模盒边权重与 `max_modes` 适用于显式束缚模路径。`prepare` 使用显式模式，可以与直接读出配合。`projector` 与 `reduction` 分别用于两种 `recapture` 求解方式。直接投影和显式模式使用相同的连通块与束缚阈值。当前要求目标谱窗可认证隔离。临近阈值、较大空间盒和很多轨迹都可能增加计算量。
 
-#### 远失谐通道的解析约化（`inverse_mode = "schur_far"`）
+#### 远失谐通道的解析约化
 
-投影读出把 `(H − σ)⁻¹` 交给 Lanczos，缺省把**全部连通通道**留在 Krylov 系统里。真实光镊里绝大多数通道其实离能窗极远（840 nm 阱下 5P 内态离目标 20–27 THz、光子 −1 阶再远 357 THz），而耦合只有 GHz 量级。`inverse_mode = "schur_far"` 把这些远通道解析地 Schur 掉：
+Grid2 的直接谱投影可以在 `dynamic.external` 中设置 `inverse_mode = "schur_far"`。`far_split` 以失谐相对于耦合和最大动能的比值筛选远通道。远通道的移位逆采用对角近似。用相同输入与缺省 `schur` 对照，并检查 `error_report.bound_readout` 的 `far_neglected_ratio`。`inverse_basis` 和 `inverse_backend` 分别选择逆算子的基底与运行后端。 [离散算子实现](../src/core/grid_bound.py)
 
-```json
-{"dynamic": {"external": {
-  "inverse_mode": "schur_far",
-  "inverse_basis": "sine",
-  "inverse_backend": "numpy",
-  "far_split": 32,
-  "inverse_rtol": 1e-9,
-  "projector_backend": "cpu"
-}}}
-```
-
-判据是 `|diagonal − σ| ≥ far_split × max(耦合尺度, 动能上限)`。**动能上限必须进判据**：只看耦合尺度会把「失谐只有几十倍耦合、动能与失谐同量级」的通道误判成远通道。远块的 `D_f`（内态能量 + 光子阶 − σ）与位置无关，丢掉 `T_f` 与 `V_ff`（相对失谐 `1/far_split` 量级）后它的格林函数是常量对角 `1/D_f`，于是 Schur 补逐格点解析：
-
-```
-V_eff(r) = −[ |p(r)|² (B2 + B1†) + p(r)² B1 + conj(p(r))² B1† ]
-B1 = Σ_f A[near,f] A[f,near] / D_f        B2 = Σ_f A[near,f] conj(A[near,f]) / D_f
-```
-
-`p(r)` 是阱的复空间包络。注意本引擎的耦合矩阵只存“上行”半边（`A[high,low] ≠ 0`、`A[low,high] = 0`），两个方向都必须进 `V_nf = p·A[near,far] + conj(p)·conj(A[far,near])ᵀ`，否则光移会整段丢掉。
-
-`inverse_basis = "sine"`（缺省）把 Krylov 迭代放在正弦基里：动能/对角项变成纯乘法，预条件子是精确的块对角逆，每次 matvec 只花一对三维正弦变换。`inverse_basis = "lab"` 保留实验室系的旧写法。`inverse_backend = "cupy"` 把 DST-I（`cupyx.scipy.fft` 没有 DST-I，用奇延拓 + FFT 实现）和 Hermitian CG 都放到显存，配合 `projector_backend = "cupy"` 让 Lanczos 递推也留在 GPU。`error_report.bound_readout` 里新增 `near_channels`/`far_channels`/`far_neglected_ratio`/`inverse_basis`/`inverse_solver`/`inverse_backend`。
-
-实测（真实 840 nm 夹具：ARC 真实 Rabi、5S1/2 F=1,2 + 5P1/2 F=1,2 + 5P3/2 F=0..3 全 mF、椭圆线偏、M=2 → 连通 72 通道）：
-
-| 规模 | 缺省 `schur` | `krylov` | `krylov` rtol=1e-5 | `schur_far` sine | `schur_far` sine + cupy |
-| --- | --- | --- | --- | --- | --- |
-| 16³（3375 点）单次应用 | 10.855 s | 5.32 s（10.7 次） | 3.94 s（7.7 次） | **0.140 s（6 次）** | 0.162 s（11 次） |
-| 64³（250047 点）单次应用 | 外推 ≈665 s | — | — | 10.867 s（5 次） | **0.626 s（10 次）** |
-
-同规模对照：16³ 上 `schur_far` 比缺省快 **×77**；64³ 上 cupy 比同路径的 CPU 快 **×17.3**。单看一次三维正弦正反变换（cupy 对 scipy CPU）：31³×8 为 ×2.8、31³×72 为 ×12.0、63³×8 为 ×11.4、63³×72 为 ×10.4——小规模下 kernel launch 会把收益吃掉。
-
-精度：10×10×12 玩具、补空间全部放在载频 +27.23 THz（near=2/far=2，与真实夹具同型）上，`schur_far` 与缺省相对差 `4.4e-11`，与稠密对角化的显式束缚模真值差 `4.6e-11`（`checks/grid_external_selfcheck.py::test_bound_far_schur`）。缺省路径与未设置任何新键时逐位不变。
+历史上有一例 5S 布居接近 1 而 Grid2 投影接近 0 的配置，当前实现中的对应情况仍待复核。遇到类似表现时，可在同一读出阱、谱窗和盒下用显式束缚模对照。 [历史复现记录](EL束缚谱投影读出异常-记录.md)
 
 ### 严格可达块
 
 设置 `dynamic.external.subspace = "exact"` 启用紧凑传播，`"off"` 为默认稠密路径。每步按该步实际开启的场，从当前轨迹已有的通道出发求耦合图连通块。关闭场后保留已有通道的复振幅。辐射跳跃后从落点重新扩张。该选项使用相同的原子基组、Sambe 阶、网格、时间步和跳跃规则。加速大小取决于轨迹实际访问的块，非零高斯尾部或遍及基组的弱耦合可能把许多通道连在一起。
 
-`error_report.dim` 仍给出全局 Sambe 维数。`max_active_channels` 和 `max_block_dim` 分别给出紧凑传播的峰值通道数和最大局域块维数，`layout_builds` 统计轨迹安装或换用通道布局的次数。 [实现与验收设计](grid-自适应子空间实现设计-2026-11-23.md)
+`error_report.dim` 仍给出全局 Sambe 维数。`max_active_channels` 和 `max_block_dim` 分别给出紧凑传播的峰值通道数和最大局域块维数，`layout_builds` 统计轨迹安装或换用通道布局的次数。 [Grid2 回归验证](../src/core/grid2/README.md#自检)
 
 采样时，布居、空间矩、动量谱和外态视图在传播设备上计算。布居使用双精度累加，减少单精度波函数在大网格上的求和误差。严格可达块路径只计算当前活跃的物理内态，再把布居补齐到原标签顺序。请求完整末态波函数时，结果包含全部物理内态；重捕获投影使用对应的活跃分量。关闭 `external_view` 会省去绘图数据，通用 `observables` 中的动量矩仍会计算。
+
+## 配置与排查
+
+- 观测点填在 `dynamic.time_ns`，传播分辨率用 `solve.DT_NS` 控制。检查短脉冲时分别收紧步长和加密观测时刻。
+- 对多载频驱动增加 `solve.PER_FREQ_M` 核对收敛。含近简并里德堡通道的 STIRAP 算例曾因过低的光子阶偏离预期。裁剪可达列之后，仍需收敛原子基组与光子阶。
+- 辐射到截断基组外的损失、空间边界的吸收量和实验定义的重捕获率分别读取。解释重捕获差异时，也核对读出阱、温度与轨迹抽样误差。

@@ -601,7 +601,7 @@ def _m_analytic(groups, tol, E_mhz=None):
 #     近共振对的 Ω/ω（r=5e-6 ⇒ (r/4)²=1.6e-12 ≤ tol ⇒ M=1），且 r<1e-5 时
 #     连 M vs M+1 探针都跳过（见 `evolve_sambe` 的 `if r_g < 1e-5: continue`）
 #     ⇒ 静默给出定性错误。
-#  ② 里德堡红线 STIRAP（docs/EL红线段STIRAP异常-最小复现.md 的 22 态最小例）：
+#  ② 里德堡红线 STIRAP（22 态最小算例）：
 #     60S 被 6P→60S（δ=0.045 MHz、Ω=30 MHz）共振送达**块 +1**，而 60S 与 60P
 #     近简并（Δ≈17.2 GHz ≪ ω=295.7 THz）且被同一载频强耦合（Ω≈5.5 THz）。
 #     块 +1 上的 60S 只在 n=0 侧有 60P 的伙伴，n=+2 侧伙伴被 M=1 截掉 ⇒ 单边

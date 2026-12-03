@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """运行的**模型槽**（model）：与多体 calib 同槽位、同操作，内部 schema 按 kind 多态。
 
-口径见 docs/运行统一-数据结构调查与提案-2026-11-21.md：
+口径见 docs/运行模型.md：
 
     kind in {'single','pair','many-time','many-eq'}      # 唯一的判别子
     model = "这次运行在模拟什么"，一个 dict，按 kind 有不同字段：

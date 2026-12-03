@@ -52,9 +52,6 @@ def main():
     if not torch.cuda.is_available():
         C.skip('CUDA hardware unavailable')
         return 0 if C.summary() else 1
-    from scripts.tdvp_fast import torch_tdvp as legacy_kernel
-    from src.core.manybody import tdvp_cuda_kernel
-    C.check('prototype and product share the same kernel',legacy_kernel.sweep is tdvp_cuda_kernel.sweep)
     with threadpool_limits(limits=2):
         budgeted=dict(p,**{'manybody.device':'cuda','manybody.memory_budget_fraction':0.5})
         budgeted_run=protocol.build_run(None,budgeted)

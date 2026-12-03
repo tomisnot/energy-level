@@ -126,7 +126,7 @@ def as_pair_vector(states, spec):
     A2 那次"猜能量键静默落到别的能级"的教训）。
 
     为什么需要它：`|60P_A,60S_B⟩ ↔ |60S_A,60P_B⟩` 的交换结果是**纠缠态**，
-    逐原子直积 |ψ_A⟩⊗|ψ_B⟩ 表达不出来（见 docs/叠加态初态-接口设计.md §2.2）。
+    逐原子直积 |ψ_A⟩⊗|ψ_B⟩ 表达不出来。
     """
     if not (isinstance(spec, (tuple, list)) and spec and spec[0] == 'pair_sup'):
         raise ValueError("两体叠加初态写法：['pair_sup', [[nA,lA,jA,mA,"

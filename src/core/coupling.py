@@ -8,7 +8,7 @@
 - `mw_cap_mhz(T)` / `mw_candidate_mask(...)`：微波候选窗（成本 + 精度）。
 - `mw_pair_keep(Ω, Δ, T)`：单个微波对的精度判据。
 
-判据推导与历史动因见 `docs/参数与判据决策史.md`。"""
+求解器近似与截断的背景见 `docs/物理引擎原理-三引擎严格推导.md`。"""
 import numpy as np
 
 from .evolve_util import CONV

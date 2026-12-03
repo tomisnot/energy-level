@@ -34,6 +34,8 @@ python -m remote_compute setup slm atomicqpu@100.74.217.103
 python -m remote_compute sync slm
 ```
 
+用 `python -m remote_compute sync slm --dry-run` 查看将同步的源码范围。MCP 的 `remote_probe` 可查看登记设备的 Python、PyTorch、GPU 和工作区状态。 [MCP 操作手册](../skills/energy-level/SKILL.md)
+
 ## 在 SLM 跑一份脚本
 
 ```powershell

@@ -12,8 +12,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)
 sys.path.insert(0, ROOT)
 
 from scripts.tdvp_fast.exp_mpo import fit_exponentials_grid, build_exp_mpo
-from scripts.tdvp_fast.dense_tdvp import build_mpo, evolve_dense
 from src.core.manybody.dmrg import terms_from_calib
+from src.core.manybody.tdvp_dense import build_mpo, evolve_dense
 
 
 def make_calib(n, power=3.0):

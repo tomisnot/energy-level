@@ -40,9 +40,9 @@ def run_custom(calib, n, Om, de, ga, args):
               chi_max=args.chi, truncerr=0.0 if args.truncerr0 else 1e-10,
               max_step_ns=args.dt)
     if args.device == 'cpu':
-        from scripts.tdvp_fast.dense_tdvp import evolve_dense
+        from src.core.manybody.tdvp_dense import evolve_dense
         return evolve_dense(calib, method=args.method, **kw)
-    from scripts.tdvp_fast.torch_tdvp import evolve_torch
+    from src.core.manybody.tdvp_cuda_kernel import evolve_torch
     return evolve_torch(calib, device='cuda', dtype=args.dtype,
                         taylor_tol=args.taylor_tol,
                         taylor_order=args.taylor_order,

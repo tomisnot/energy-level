@@ -4,7 +4,7 @@
 
 ## 来源
 
-CPU SVD 分支原已存在于 `scripts/tdvp_fast/torch_tdvp.py`。产品化将该数值内核移到 `src/core/manybody/tdvp_cuda_kernel.py`，研究脚本的旧导入路径通过兼容入口引用同一份实现。标准入口位于 `src/core/manybody/tdvp_cuda.py`。
+CUDA 内核和 CPU SVD 分支实现在 `src/core/manybody/tdvp_cuda_kernel.py`，由 `src/core/manybody/tdvp_cuda.py` 接入求解器。 [性能基准](../scripts/tdvp_fast/README.md)
 
 新增工作包括后端注册、schema/RunSpec 接线、分段场与中点规则、原生状态续算、公共局域观测、Pauli 串、取消响应和数值元数据。两体 MPO 固定；时间依赖的**单体项**（δ、Ω）每步作为 2×2 局域矩阵加进有效 H，因此控制点再密也不重建 MPO/环境。
 

@@ -111,7 +111,7 @@ AI 服务启动时会尝试打开本机只读运行卡片；页面和 API 由 me
 `EL_OPEN_RUN_MONITOR=0` 可关闭自动打开。AI 的 `ElEngine.run`、GUI 的
 `ElOps.prepare/execute` 与后台任务共用 RunRegistry；每次调用保留真实配置、进度、结果及失败原因，卡片视图通过 RunViewProvider 映射。
 卡片根据结果展示能级布居、波形、阵列占据、自旋与关联、外态分布或扫描曲线。
-组卡片汇总每点进度与成员结果，曲线保留真实物理坐标。 [运行卡片说明](web/run_monitor/README.md) · [mecha 运行模型架构](docs/架构整合-mecha运行模型-2026-11-15.md)
+组卡片汇总每点进度与成员结果，曲线保留真实物理坐标。 [运行卡片说明](web/run_monitor/README.md) · [运行模型](docs/运行模型.md)
 
 ![运行卡片中的 STIRAP 扫描曲线与成员任务](docs/figs/group-folder-done.png)
 
@@ -130,7 +130,7 @@ python scripts/preview_run_monitor.py
 
 AI 服务与监控使用动态端口，通过项目根的发现文件供客户端读取。写权与进程存活独立：切换人/AI 写权不需要重启软件，也不需要删除运行记录。
 
-整站 AI 界面需要 dsh 可执行命令和本仓的 `dsh/` 插件资产。插件通过本地 `file:` 引用共享面板；换目录布局时，请先将 `dsh/package.json` 的 `@mecha/dsh-panel` 指向所用 mecha 仓的 `mecha/host/dsh_adapter/assets/`，再在 `dsh/` 执行 `npm install` 和 `npm run bundle`。
+整站 AI 界面需要 dsh 可执行命令和本仓的 `dsh/` 插件资产。构建与启动见 [dsh 插件说明](dsh/README.md)。
 
 ## AI 与远程计算
 
@@ -158,7 +158,7 @@ python run_checks.py --all           # 常规全量
 python run_checks.py --only sambe    # 单项
 ```
 
-默认只跑主干：一坏就必坏全局的契约与最小物理锚。`--cascade` 用“少量实验判断有没有问题，有问题再展开”；`--changed` 把改动路径映射到判据。`--all` 运行常规全量，`--slow` 加入慢物理基准，`--release` 单独进行发布扫描。可用 `--list` 查看范围，详见 [验证说明](checks/README.md)。
+默认检查主干契约与最小物理基准。`--cascade` 在主干失败后展开核心检查，`--changed` 按改动路径选择。 `--all` 运行常规全量，`--slow` 加入慢物理基准。可用 `--list` 查看范围。 [验证说明](checks/README.md)
 
 验证保护数值结果、引擎契约和实际接线。按改动范围选择测试，不要求每次开发执行慢基准，也不以文档措辞、历史文件名或额外红证作为开发门禁。
 
@@ -193,20 +193,17 @@ docs/               物理、使用与设计文档
 - [多体接口与维护约定](docs/多体接口与维护约定.md)
 - [多体周期几何、无限态续算与批量诊断](docs/多体周期几何与续算.md)
 - [多体开发纲领](docs/多体开发纲领.md)
-- [多体观测量与共享内核施工规划](docs/施工规划-多体观测量与共享内核.md)
 - [有限 MPS 分析与资源契约](docs/有限MPS分析与资源契约.md)
 - [扇区扫描与精确基线](docs/扇区扫描与精确基线.md)
 - [代码总览](docs/代码总览.md)
-- [远程计算接口现状与移交](docs/远程计算接口现状与移交.md)
-- [远程计算接口 bug 清单](docs/远程计算接口bug清单.md)
+- [远程计算与断点续跑](remote_compute/README.md)
 - [文档索引](docs/README.md)
-- [历史文档](docs/history/)
 
 ## 当前边界
 
 数值方法的近似条件与成本各不相同，大基组和多原子体系需要先评估规模。后台运行由 mecha RunRegistry 记录；进程重启后的追踪与恢复应以 `run_id` 和持久运行事实为准。本地 GUI、真实协议与数值标杆分别验证，具体覆盖和环境依赖见验证说明。
 
-GUI 处于维护态：主工作流是 AI/MCP；静态/动态页保持，多体页暂不大改。多体页旧键接线尚未迁移，多体/检视器/扫描栏的深测已归档，默认只保留静态/动态页与最小装配判据。
+主工作流是 AI/MCP。GUI 的日常回归覆盖静态页、动态页和运行接线，多体计算使用本页所列的 MCP 与 Python 入口。
 
 ## 有限 MPS 静态计算与诊断
 

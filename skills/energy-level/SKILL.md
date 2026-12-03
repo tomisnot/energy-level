@@ -440,8 +440,8 @@ CPU MPS（`tebd`/`tdvp`/`tdvp-single`/`tdvp-adaptive`/`tdvp-mpo`/`tdvp-dense`）
 
 - 契约与全部多体键/结果字段：`docs/多体接口与维护约定.md`
 - 单原子三维外态、TN 制备与重捕获示例：`docs/grid-external.md`
-- 运行卡片/组卡片/视图映射：`docs/运行统一-数据结构调查与提案-2026-11-21.md`
-- 踩坑与标准配置：`docs/EL标准配置与踩坑清单.md`、`docs/grid-标准配置与踩坑清单.md`
+- 运行装配、作业和扫描组见 [运行模型](../../docs/运行模型.md)。
+- 单原子配置与排查见 [三维外态配置](../../docs/grid-external.md)。
 - 引擎适用边界与后端选择：`docs/引擎能力边界.md`
 - 配置/运行/排障：`docs/用户手册.md`
 - 代码地图与模块职责：`docs/代码总览.md`

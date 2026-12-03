@@ -1,8 +1,7 @@
 # -*- coding: utf-8 -*-
 """Shared CUDA two-site TDVP kernel, including the CPU SVD branch.
 
-Promoted from scripts/tdvp_fast/torch_tdvp.py after N24 benchmarks. The
-prototype compatibility entry and the product backend use this same kernel.
+The standard backend and the finite TDVP benchmark use this implementation.
 """
 import math
 import numpy as np

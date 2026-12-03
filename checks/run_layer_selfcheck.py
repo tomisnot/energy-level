@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """运行层统一契约判据：kind / model / payload / basis / data_schema。
 
-守什么（docs/运行统一-数据结构调查与提案-2026-11-21.md）：
+检查 docs/运行模型.md 中的装配与结果契约：
 
 A. **一个判别子**：run_kind 由快照唯一产出；nbody 是它的派生；旧 RunSpec（无 kind）可推断。
 B. **一个模型槽**：四种 kind 都有 model；同一模型换初态/换时长 → 指纹不变；

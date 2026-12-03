@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """结果层：**basis 语义与 data_schema 的唯一出口**。
 
-口径（docs/运行统一-数据结构调查与提案-2026-11-21.md §3.4）：
+口径见 docs/运行模型.md：
 
     result = {
       run_kind,                       # 与 run.kind 同口径
