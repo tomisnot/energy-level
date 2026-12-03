@@ -136,12 +136,17 @@ def _initial_sigma_z(run):
 
 def input_view(run, config):
     config = config or {}
-    keys = ('version','nbody','two_body','method','method_in','t_max','npts',
+    keys = ('version','nbody','two_body','method','method_in',
             'n_atoms','dim','full_dim','equilibrium','want','betas','states',
             'labels','n_waves','pair','engine_kwargs','warnings','psi0_A',
             'psi0_B','psi0_pair','terms','plan_summary','decays','decays_A','decays_B',
-            'quench', 'template', 'calib_summary', 'build', 'build_receipt', 'label', 'notes')
+            'quench', 'template', 'calib_summary', 'build', 'build_receipt', 'label', 'notes',
+            'n_eig', 'twist', 'twist_grid', 'cylinder', 'cylinder_receipt', 'chi_sweep', 'density_scan',
+            'dmrg_diag_method')
     view = {key:jsonable(run[key]) for key in keys if key in run}
+    times = run.get('t')
+    if times is not None and len(times):
+        view.update(t_max=float(times[-1]), npts=len(times))
     # 运行层统一：kind 是唯一判别子；模型槽对**每种**运行都给一句摘要
     # （多体 = calib 摘要；单/两体 = 能级数/波数/几何 + 同一套指纹算法）。
     kind = _run_model.kind_of_run(run)
@@ -178,12 +183,6 @@ def input_view(run, config):
                      if k not in projected and not str(k).startswith('_'))
     if dropped:
         view['dropped_fields'] = dropped[:24]
-        note = '卡片未展示这些字段（完整值在 spec/artifact 里）：' + ', '.join(dropped[:8])
-        existing = view.get('notes')
-        if isinstance(existing, list):
-            view['notes'] = existing + [note]
-        else:
-            view['notes'] = [note]
     role = _psi0_role(run)
     view['want_label'] = _want_label(run)
     # 不用初态的请求（基态/热力学/态密度/ramp）不该在卡片上摆一行“初态”。
@@ -201,6 +200,6 @@ def input_view(run, config):
 
 def capture_input(run, config):
     return dict(view=input_view(run, config), calib=run.get("calib"),
-                model=run.get("model"),
+                model=run.get("model"), idmrg=run.get('idmrg'),
                 initial_sigma_z=_initial_sigma_z(run), labels=run.get("labels"),
                 method=str(run.get("method", "")))

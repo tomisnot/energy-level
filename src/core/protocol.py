@@ -24,6 +24,7 @@ from .manybody import schema_mb as _mb_schema   # 多体配置契约（schema_mb
 # 二者只被静态通路消费（`static_atom._ac_precision`），动态侧 `runspec.py` 零命中。
 from .static_atom import AC_N_PHOTON, AC_SOS_N_WINDOW
 from . import static_atom as SA          # 静态查询（P1-6）要 build_level_rows_direct 等
+from .time_axis import parse_time_axis
 
 __all__ = ['CONFIG_SCHEMA', 'SOLVE_META', 'config_schema', 'solve_schema',
            'solve_map', 'engine_params', 'engine_param_names', 'settable_keys',
@@ -80,10 +81,9 @@ CONFIG_SCHEMA = {
     'dynamic.method': dict(type='str',
                            enum=['mixed', 'sambe', 'hard', 'grid', 'grid2', 'tn'],
                            desc='引擎；sambe 遇耗散转 reference、遇任意波形改道 hard'),
-    'dynamic.t_max': dict(type='float', unit='ns', required=True, lo=0.0,
-                          exclusive_lo=True, desc='演化总时长（必须 > 0）'),
-    'dynamic.npts': dict(type='int', required=True, lo=2,
-                         desc='时间网格点数（必须 >= 2）'),
+    'dynamic.time_ns': dict(type='time_axis', unit='ns', required=True,
+                            desc='时间轴。{end, samples} 为从 0 到 end 均匀取样，samples 默认 2。'
+                                 '也可给从 0 开始严格递增的数组，末项是演化结束时刻。'),
     'dynamic.psi_single': dict(type='identity_key',
                                desc='单体初态身份键（atomic_levels.state_key；绝不静默回落）'),
     'dynamic.psi_A': dict(type='identity_key', desc='两体 A 初态身份键'),
@@ -98,53 +98,41 @@ CONFIG_SCHEMA = {
     'dynamic.waves_single': dict(type='wave_list', desc='单体波形（serialize_waves 同构；建场层构造）'),
     'dynamic.waves_A': dict(type='wave_list', desc='两体 A 波形'),
     'dynamic.waves_B': dict(type='wave_list', desc='两体 B 波形'),
-    # 三维外态：method='grid' 时消费。
     'dynamic.external': dict(type='dict',
-                             desc='外态网格参数：n_xyz/z_min_um/z_max_um/x_max_um/y_max_um/'
-                                  'sigma_z_um/dt_ns/n_traj/seed/thermal_K/gpu/single_precision/'
-                                  'force_slow/M/bbr_temperature_K/bbr_n_max/initial_mI/cache_mb。'
-                                  'backend=torch 把传播与束缚谱读出切到 torch（缺省不设置='
-                                  '历史 numpy/cupy 分派，逐位不变；配套 torch_device/'
-                                  'torch_eigh_policy/torch_eigh_single_max/torch_eigh_batch_gpu_min/'
-                                  'torch_eigh_autotune/torch_eigh_single_autotune 调 eigh 分派）。'
-                                  'subspace=off（默认稠密）或 exact（严格可达块）。'
-                                   'prepare/recapture 的读出部分用 field 指定光镊波形、state_labels 指定探测态。'
-                                   'prepare.kind=gaussian_mixture 保留为专家口：table_file 给出每分量'
-                                   'x/y/z 中心、三轴宽度、kx/ky/kz 与权重（仅 grid/grid2，经典非相干混合，'
-                                   '按权重对概率贡献；mirror_kz 可展开 ±kz 对称对；引擎不内置任何实验分量值）。'
-                                   'recapture.projector 可直接求多通道束缚谱投影权重。'
-                                  'prepare/recapture.reduction 可指定静态 Schur 约化的残差预算。'
-                                  'detector 可指定有限时间探测区域和内态。'
-                                  'calibrated_readout 把 recapture 或 detector 概率转换为标定后的判亮率。'
-                                  'fluorescence 按辐射跳跃计算指定时间窗的荧光亮态判定。'
-                                  'method=tn 使用四站点 MPS，CPU/CUDA 共用 Torch。'
-                                  'gpu=true/false 选择设备，缺省按 CUDA 可用性决定。'
-                                  'traj_batch 默认 16，subspace=exact（默认，静态可达闭包）或 off。'
-                                  'chi_max 默认 64，truncerr 默认 1e-10，SVD 对比其平方和相对丢弃权重。'
-                                  'use_ac 默认 true（远失谐模型约化），ac_eps 默认 0.3。'
-                                  'TN prepare 支持原生高斯热制备，输入 depth_uk 或 depth_mhz、'
-                                  'waist_um、wavelength_nm、temperature_K 和拟合容差 tol。'
-                                  '三轴分别解一维束缚热密度，再从张量积高斯混合抽样。'
-                                  '热制备默认 n_traj=800，网格缺省按 nyquist_sigma·sigma_k 推导。'
-                                  'TN dt_ns 为传播子步上限，包络边沿和输出点都切步。'
-                                  'TN recapture 用 phase_space，criterion 支持 sharp 和 acceptance。'
-                                  'method=grid：三维外态（光子块 + 分裂传播）；'
-                                  '已验证 Rabi 对拍、反冲 ±ħk、自由飞行、Gaussian 空间因子、'
-                                  '远失谐光场（光镊）的精确缀饰位移、自发辐射反冲（偶极图样）'),
+                             desc='原子环境与边界（mass_kg、bbr_temperature_K、initial_mI、'
+                                  'prepare、thermal_K、recapture）。grid/grid2 共用 Torch 网格传播，'
+                                  '另支持 gaussian_mixture 制备、束缚谱投影及探测器读出。'
+                                  'TN 用 MPS，支持可分离热制备和 MPO 相空间、束缚模读出。'
+                                  '重力用 gravity_m_s2=[gx, gy, gz]（实验室坐标加速度）。'
+                                  '仅读出用的阱光配置在 recapture.trap。'
+                                  '盒边界用 box_um，吸收层用 absorber；自由波包用 sigma_um、'
+                                  'center_um、k0_xyz_per_um。设备用 gpu，轨迹用 n_traj/seed/traj_batch。'
+                                  '传播阶数、网格点数、步长和压缩见 solve.*。'),
     'dynamic.field_loss': dict(type='dict',
                                desc='场致加热与损失配置（opt-in；缺省 None=关，逐位不变）'),
 }
 
 # `solve.*` 元数据（键**从 runspec.SOLVE_KWARG 派生**，此处只附单位/值域/说明）
 SOLVE_META = {
+    'RTOL': dict(type='float', lo=0.0, exclusive_lo=True, desc='内态传播相对容差'),
     'MAX_STEP': dict(type='float', unit='ns', lo=0.0,
                      desc='DOP853 起步最大步长（只管起步）'),
     'MAX_STEP_HARD': dict(type='float', unit='ns', lo=0.0,
                           desc='每步复核的硬步长上限（真压步长；只对 mixed/hard 生效）'),
-    'PER_FREQ_M': dict(type='int_or_list', desc='sambe 每频率光子数 M（int 或 [int,...]）'),
+    'PER_FREQ_M': dict(type='int_or_list', desc='每个载频的 Sambe 光子阶 M'),
     'FROZEN_H_NS': dict(type='float', unit='ns', desc='sambe 冻结段长'),
+    'BW_OPT': dict(type='float', unit='MHz', lo=0.0, desc='mixed 光场耦合筛选带宽'),
+    'R_CRIT': dict(type='float', lo=0.0, hi=1.0, exclusive_hi=True,
+                   desc='单体 mixed/TN 远失谐混合幅度上限。0 关闭，TN 默认 0'),
     'COST_BUDGET': dict(type='float', unit='rad', lo=0.0,
                         desc='微波候选窗相预算（对应 coupling.PHASE_BUDGET）'),
+    'DT_NS': dict(type='float', unit='ns', lo=0.0, exclusive_lo=True, desc='统一空间传播步长上限'),
+    'N_XYZ': dict(type='int_or_list', desc='空间网格点数，一个数或 [nx,ny,nz]，每维为至少 8 的偶数'),
+    'CHI_MAX': dict(type='int', lo=1, desc='TN 可选键维资源上限；留空由压缩容差选秩'),
+    'TRUNCERR': dict(type='float', lo=0.0, hi=1.0, exclusive_hi=True,
+                     desc='TN 单次状态压缩的相对范数误差目标（缺省 1e-10）'),
+    'BBR_N_MAX': dict(type='int', desc='黑体跃迁求和的主量子数上限'),
+    'FULL_COUPLINGS': dict(type='bool', desc='mixed 使用完整驱动耦合'),
 }
 
 _ENGINE_CACHE = None
@@ -273,7 +261,7 @@ def _check_series(t, a, tag, err):
 
 def validate_wave_list(waves, err=None):
     """逐波校验（在 session.set 当场，I6/D5）；非法 → 抛 `err`（默认 ValueError）。"""
-    from .waveforms import POLS
+    from .waveforms import POLS, validate_elliptical
     if err is None:
         err = ValueError
     if not isinstance(waves, (list, tuple)):
@@ -286,12 +274,10 @@ def validate_wave_list(waves, err=None):
         pol = w.get('pol', 'π')
         if pol not in POLS:
             raise err('%s pol=%r 非法（合法 %s）' % (tag, pol, list(POLS)))
-        if pol == '椭圆偏':
-            ell = w.get('elliptical')
-            if not (isinstance(ell, dict)
-                    and {'alpha_deg', 'theta_deg', 'eps_deg'} <= set(ell)):
-                raise err("%s pol='椭圆偏' 必须带 elliptical={alpha_deg,theta_deg,eps_deg}"
-                          % tag)
+        try:
+            validate_elliptical(w.get('elliptical'))
+        except (TypeError, ValueError) as exc:
+            raise err('%s %s' % (tag, exc)) from exc
         space = w.get('space')
         if space is not None:
             if not isinstance(space, dict) or space.get('kind', 'uniform') not in ('uniform', 'gaussian'):
@@ -305,9 +291,11 @@ def validate_wave_list(waves, err=None):
                 spatial_geometry(space)
             except (TypeError, ValueError) as exc:
                 raise err('%s %s' % (tag, exc)) from exc
-        inten = w.get('intensity', w.get('intensity_mwcm2'))
+        if 'intensity' in w:
+            raise err('%s 波形光强统一用 intensity_mwcm2' % tag)
+        inten = w.get('intensity_mwcm2')
         if inten is not None and not _num_gt0(inten):
-            raise err('%s intensity 须 > 0（得到 %r）' % (tag, inten))
+            raise err('%s intensity_mwcm2 须 > 0（得到 %r）' % (tag, inten))
         if w.get('type') == 'arb':
             _check_series(w.get('t_ns'), w.get('amp'), tag, err)
             continue
@@ -347,6 +335,8 @@ def validate_wave_list(waves, err=None):
 # 3. 运行（复用 runspec 唯一分派）+ cache 工厂 + 波形计数
 # =====================================================================
 build_run = _runspec.build_run
+run_params = _runspec.run_params
+split_run_params = _runspec.split_run_params
 check_run = _runspec.check_run
 evolve_run = _runspec.evolve_run
 result_summary = _runspec.result_summary
@@ -385,6 +375,7 @@ def wave_acfg(w, field_B=None):
     ell = getattr(w, 'elliptical', None)
     if getattr(w, 'pol', None) == '椭圆偏' and ell:
         acfg['elliptical'] = ell
+        acfg['space'] = w.space
     else:
         acfg['polarization'] = getattr(w, 'pol', None)
     return acfg
@@ -402,7 +393,7 @@ def address_cfg_from_snapshot(snap, atom=None):
     n_arb = 0
     for a in atoms:
         for w in _runspec.waves_for(snap, a):
-            if getattr(w, 'freq_mhz', None) is None:
+            if getattr(w, 'kind', None) == 'arb':
                 n_arb += 1
                 continue
             return wave_acfg(w), None
@@ -422,159 +413,17 @@ def _is_many(snap):
     return _run_model.is_many_kind(_run_model.run_kind(snap))
 
 
-def _mb_estimate(cache, snap):
-    """多体 dry-run 成本预估：dim=2^N + ED 可行性 + cost_mb 外推（不标定、不演化）。"""
-    from .manybody import cost_mb, runspec_mb
-    n = runspec_mb.atom_count(snap)
-    solver = (snap or {}).get('manybody.solver') or 'auto'
-    out = {'backend': 'sim', 'method': solver, 'two_body': False,
-           'nbody': 'many', 'n_atoms': n, 'warnings': []}
-    if n == 0:
-        out['warnings'].append('manybody.calib 为空——先给模型才能预估'
-                               '（文件/ARC 用 el_build_calib 转成 calib）')
-        return out
-    dim = 1 << n
-    out['dim'] = dim
-    c = (snap or {}).get('manybody.constraint') or {}
-    edges = c.get('edges') if isinstance(c, dict) else None
-    active_constraint = isinstance(c, dict) and c.get('kind') in ('blockade', 'pxp') and c.get('mode', 'project') == 'project'
-    if active_constraint and isinstance(edges, (list, tuple)):
-        try:
-            out['effective_dim'] = cost_mb.effective_dim_from_edges(n, edges)
-            out['reduction_ratio'] = round(out['effective_dim'] / dim, 6)
-        except ValueError as exc:
-            out['constraint_note'] = str(exc)
-    elif active_constraint and edges == 'auto':
-        out['constraint_note'] = 'edges=auto：需装配/标定后按 V 阈值确定有效维度'
-    ed_max = int(_mb_schema.mb_get(snap, 'manybody.ed_max_dim'))
-    out['ed_feasible'] = cost_mb.ed_feasible(n, ed_max, effective_dim=out.get('effective_dim'))
-    t_max = (snap or {}).get('dynamic.t_max')
-    npts = (snap or {}).get('dynamic.npts')
-    if t_max and npts:
-        out['est_sec'] = round(cost_mb.estimate_mb_cost(n, float(t_max), int(npts),
-                                                        effective_dim=out.get('effective_dim')), 1)
-        gb = cost_mb.estimate_mb_peak_gb(n, int(npts), effective_dim=out.get('effective_dim'))
-        out['est_peak_gb'] = round(gb, 3) if gb else None
-    eff = out.get('effective_dim', dim)
-    out['cost_model'] = 'ed'
-    out['note'] = ('多体 ED 成本按有效维度估算（N=%d, full_dim=%d, effective_dim=%d）；'
-                   'est_sec 粗估，决定要不要走 async' % (n, dim, eff))
-    if solver not in ('auto', 'ed', 'lanczos'):
-        out['backend_note'] = ('当前 solver=%s 不是 ED；est_sec/ed_feasible 只是 ED 参考，'
-                               '实际成本取决于 χ、纠缠和 max_step_ns' % solver)
-    if not out['ed_feasible']:
-        if solver not in ('auto', 'ed', 'lanczos'):
-            out['warnings'].append(
-                'ED 有效维度=%d 超 ed_max_dim=%d；当前后端 %s 不受此限，但仍受 χ/内存约束'
-                % (eff, ed_max, solver))
-        else:
-            out['warnings'].append(
-                '有效维度=%d（full_dim=2^%d=%d）超 ed_max_dim=%d——ED 不可行，建议使用稀疏/MPS 后端'
-                % (eff, n, dim, ed_max))
-    return out
-
-
-def _mb_preview(cache, snap):
-    """多体行为预览：模型摘要 + 耦合对/blockade/被丢项。
-
-    只有一条路：``manybody.calib``（行内模型，不碰 ARC）。文件/ARC 已由
-    ``el_build_calib`` 转换好；没有模型就返回空预览 + note，不报错。
-    """
-    from .manybody import runspec_mb
-    from .manybody.runtime import describe_drive
-    explicit = runspec_mb.calib_from_params(snap)
-    out = {'backend': 'sim', 'nbody': 'many', 'waves': [], 'driven': [], 'notes': []}
-    if explicit is None:
-        out.update({'n_atoms': 0, 'dim': 0, 'basis_enough': False})
-        out['notes'].append('manybody.calib 为空——先给模型（文件/ARC 用 el_build_calib 转换）')
-        return out
-    calib, _model, _terms = runspec_mb.resolve_model(snap, warnings=out['notes'])
-    atoms = calib['atoms']
-    n = len(atoms)
-    out.update({'n_atoms': n, 'dim': 1 << n, 'terms': list(calib['terms'])})
-    if n == 0:
-        out['notes'].append('manybody.calib.atoms 为空——先给模型')
-        out['basis_enough'] = False
-        return out
-    base_om = np.asarray([complex(a.get('Omega_mhz', 0.0) or 0.0)
-                          * np.exp(1j * float(a.get('Omega_phase_rad', 0.0) or 0.0))
-                          for a in atoms], complex)
-    base_de = np.asarray([float(a.get('delta_mhz', 0.0) or 0.0) for a in atoms], float)
-    drive_interp = (snap or {}).get('manybody.drive_interp') or 'left'
-    drive = describe_drive((snap or {}).get('manybody.drive_segments'),
-                           base_om, base_de, n, (snap or {}).get('dynamic.t_max'),
-                           interp=drive_interp)
-    out['drive'] = {k: drive[k] for k in ('kind', 'n_segments', 'segments', 'interp')}
-    out['n_segments'] = int(drive['n_segments'])
-    out['drive_interp'] = drive_interp
-    out['segment_t0'] = [s['t0'] for s in drive['segments']]
-    if drive['segments']:
-        out['max_Omega_mhz'] = round(max(s['omega_max'] for s in drive['segments']), 6)
-        out['max_delta_mhz'] = round(max(s['delta_max'] for s in drive['segments']), 6)
-    else:
-        out['max_Omega_mhz'] = round(float(np.max(np.abs(base_om))), 6) if n else 0.0
-        out['max_delta_mhz'] = round(float(np.max(np.abs(base_de))), 6) if n else 0.0
-    pauli = (snap or {}).get('manybody.pauli_strings')
-    out['pauli_count'] = len(pauli or []) if isinstance(pauli, (list, tuple)) else 0
-    pairs = calib.get('pairs') or []
-    out['n_pairs'] = len(pairs)
-    out['n_dropped'] = len(calib.get('dropped') or [])
-    out['dropped_amp'] = calib.get('dropped_amp')
-    Vs = [abs(float(p['V'])) for p in pairs]
-    out['max_V_mhz'] = round(max(Vs), 6) if Vs else 0.0
-    out['n_guarded'] = sum(int((p.get('info') or {}).get('n_guarded', 0))
-                           for p in pairs)
-    if out['max_V_mhz'] and out['max_Omega_mhz']:
-        out['blockade_note'] = ('max|V|/max|Ω|=%.3g（≫1 为 blockade 区）'
-                                % (out['max_V_mhz'] / out['max_Omega_mhz']))
-    out['basis_enough'] = True
-    if drive['kind'] == 'segments':
-        out['notes'].append('分段驱动：%d 段（t0=%s）；preview 的 Ω/δ 取分段最大值'
-                            % (drive['n_segments'], out['segment_t0'][:8]))
-    if out['pauli_count']:
-        out['notes'].append('请求了 %d 条 Pauli 字符串；终值见 run 摘要' % out['pauli_count'])
-    out['notes'].append('多体预览：%d 原子、%d 耦合对、dim=2^%d=%d'
-                        % (n, len(pairs), n, 1 << n))
-    return out
-
-
-def _mb_list_levels(cache, snap):
-    """多体：逐原子身份 + 产物态寻址说明（供 psi0 选择；不碰 cache）。
-
-    calib 里的原子没有 (n,l,j,m) 能级身份（``g``/``r`` 为 None）；基仍是 2^N 个
-    产物态 |g/r⟩^N（原子 0 在左/MSB）。
-    """
-    from .manybody import runspec_mb
-    hint = ('设 manybody.psi0：None=全基态|g…g⟩ / "grg"模式串 / '
-            'int产物态索引 / "ground"(Lanczos基态) / '
-            '["sup",[["grg",amp],…]]叠加')
-    explicit = runspec_mb.calib_from_params(snap)
-    if explicit is None:
-        return {'n_atoms': 0, 'dim': 0, 'nbody': 'many', 'atoms': [],
-                'psi0_hint': hint,
-                'note': 'manybody.calib 为空——先给模型（文件/ARC 用 el_build_calib 转换）'}
-    calib = runspec_mb.validate_calib(explicit)
-    atoms = [{'id': a['id'], 'g': None, 'r': None, 'pos': list(a['pos']),
-              'Omega_mhz': a.get('Omega_mhz', 0.0),
-              'delta_mhz': a.get('delta_mhz', 0.0)}
-             for a in calib['atoms']]
-    n = len(atoms)
-    return {'n_atoms': n, 'dim': 1 << n, 'nbody': 'many', 'atoms': atoms,
-            'psi0_hint': hint,
-            'note': ('原子没有 (n,l,j,m) 能级身份（g/r=None）；'
-                     '基仍是 2^%d=%d 个产物态 |g/r⟩^N（原子 0 在左/MSB）' % (n, 1 << n))}
-
-
 def estimate(cache, snap):
     """dry-run 成本预估（复用 cost.py + build_states）。**不跑演化、不算 V_dd**。"""
     if _is_many(snap):
-        return _mb_estimate(cache, snap)
+        from .manybody import queries
+        return queries.estimate(cache, snap)
     from . import cost
     groups = _runspec.groups_from_params(snap)
     method = snap.get('dynamic.method') or 'mixed'
     two_body = int(snap.get('dynamic.mode') or 0) == 1
-    t_max = snap.get('dynamic.t_max')
-    npts = snap.get('dynamic.npts')
+    axis = snap.get('dynamic.time_ns')
+    t_max, npts, _ = parse_time_axis(axis) if axis is not None else (None, None, None)
     out = {'backend': 'sim', 'method': method, 'two_body': two_body,
            'n_groups': len(groups), 't_max_ns': t_max, 'npts': npts,
            'warnings': []}
@@ -584,6 +433,7 @@ def estimate(cache, snap):
     try:
         states = _runspec.build_states(cache, groups, snap.get('field.B_gauss'),
                                        snap.get('field.E_vpcm'))
+        states, _ = _runspec.propagation_basis(cache, states, snap)
         out['n_states'] = len(states)
     except Exception as e:                          # noqa: BLE001
         out['warnings'].append('基组枚举失败（无法预估规模）：%s' % e)
@@ -599,7 +449,7 @@ def estimate(cache, snap):
             out['note'] = ('两体成本 ∝ N⁴·t_max（cost.py 实测标定外推）；'
                            'est_sec 只是粗估，决定要不要走 async')
         else:
-            out['warnings'].append('缺 dynamic.t_max/npts——两体成本无法外推')
+            out['warnings'].append('缺 dynamic.time_ns，无法估算两体成本')
     else:
         out['note'] = ('单体演化通常秒级；N=%d、t_max=%s、npts=%s。'
                        % (len(states), t_max, npts))
@@ -607,76 +457,60 @@ def estimate(cache, snap):
 
 
 def preview(cache, snap):
-    """纯查询的**行为预览**（基线）：驱动哪些跃迁/各多强、基组够不够。
-
-    重叠告警（detect_wave_overlap）由 adapter 叠加（那是建场层的领域逻辑）。
-    """
+    """Inspect the same beam operators used by the single/pair RunSpec."""
     if _is_many(snap):
-        return _mb_preview(cache, snap)
-    from . import static_atom as SA
+        from .manybody import queries
+        return queries.preview(cache, snap)
+    from .field_build import build_fields_exact, coupling_matrix
+
     groups = _runspec.groups_from_params(snap)
-    B = float(snap.get('field.B_gauss') or 0.0)
-    out = {'backend': 'sim', 'n_groups': len(groups),
-           'waves': [], 'driven': [], 'missing_from_basis': [], 'notes': []}
+    out = dict(backend='sim', n_groups=len(groups), waves=[], driven=[],
+               missing_from_basis=[], notes=[], basis_enough=bool(groups))
     if not groups:
         out['notes'].append('groups.list 为空——先加能级组')
         return out
-    states = _runspec.build_states(cache, groups, B, snap.get('field.E_vpcm'))
-    labels = [s['label'] for s in states]
-    basis_nlj = {(s['n'], s['l'], s['j']) for s in states}
-    out['n_states'] = len(states)
-    out['basis_head'] = labels[:8]
-    _SPDF = 'SPDFGHIKLMNO'
-    lab_of, g_lab = {}, []
-    for i, g in enumerate(groups):
-        gg = dict(g)
-        lab = (gg.get('label') or gg.get('group_label')
-               or '%d%s' % (gg['n'], _SPDF[int(gg['l'])]
-                            if int(gg['l']) < len(_SPDF) else '?'))
-        if lab in lab_of:
-            lab = '%s#%d' % (lab, i)
-        gg['label'] = lab
-        lab_of[lab] = (gg['n'], gg['l'], gg['j'])
-        g_lab.append(gg)
-    atoms = ('A', 'B') if int(snap.get('dynamic.mode') or 0) == 1 else ('single',)
+    s = _runspec.build_states(cache, groups, snap.get('field.B_gauss'), snap.get('field.E_vpcm'))
+    states, _ = _runspec.propagation_basis(cache, s, snap)
+    energy = np.asarray([state['E_mhz'] for state in states])
+    labels = [state['label'] for state in states]
+    out.update(n_states=len(states), basis_head=labels[:8], n_couplings=0)
+    basis = {(s['n'], s['l'], s['j']) for s in states}
+    missing = set()
+    atoms = ('A', 'B') if _run_model.run_kind(snap) == 'pair' else ('single',)
     for atom in atoms:
-        for w in _runspec.waves_for(snap, atom):
-            wd = {'atom': atom, 'name': getattr(w, 'name', '?'),
-                  'pol': getattr(w, 'pol', '?'),
-                  'intensity_mwcm2': getattr(w, 'intensity_mwcm2', None)}
-            freq = getattr(w, 'freq_mhz', None)
-            if freq is None:
-                wd['note'] = '任意波形（无单一载频）——不能定失谐，需实跑'
-                out['waves'].append(wd)
-                continue
-            wd['freq_mhz'] = freq
-            out['waves'].append(wd)
-            acfg = wave_acfg(w, B)
-            try:
-                for (ls, qs, lt, qt, det, om) in SA.collect_transitions(
-                        cache, g_lab, acfg, field_B=B):
-                    tgt_nlj = lab_of.get(lt)
-                    in_basis = (tgt_nlj in basis_nlj) if tgt_nlj else False
-                    out['driven'].append(
-                        {'src': ls, 'tgt': lt, 'qstr_tgt': qt,
-                         'det_mhz': round(float(det) / 1e6, 4),
-                         'rabi_rad_s': float(om), 'tgt_in_basis': in_basis})
-                    if not in_basis:
-                        out['missing_from_basis'].append(lt)
-            except Exception as e:          # noqa: BLE001
-                out['notes'].append('波 %s 的跃迁预览失败（不影响基组报告）：%s'
-                                    % (wd['name'], e))
-    out['missing_from_basis'] = sorted(set(out['missing_from_basis']))
-    out['basis_enough'] = not out['missing_from_basis']
+        waves = _runspec.waves_for(snap, atom)
+        for wave in waves:
+            direct = getattr(wave, 'kind', None) == 'arb'
+            out['waves'].append(dict(atom=atom, name=wave.name, pol=wave.pol,
+                                     intensity_mwcm2=wave.intensity_mwcm2,
+                                     freq_mhz=None if direct else wave.freq_mhz))
+            if wave.drive:
+                missing.update(tuple(state[:3]) for state in wave.drive.values()
+                               if tuple(state[:3]) not in basis)
+        for field in build_fields_exact(cache, states, waves):
+            matrix = coupling_matrix(field)
+            target, src = np.nonzero(matrix)
+            rabi = abs(matrix[target, src])
+            direct = field['kind'] == 'direct'
+            detuning = field['omega_L_mhz'] - (energy[target] - energy[src])
+            nearest = np.argsort(-rabi if direct else abs(detuning), kind='stable')[:24]
+            out['n_couplings'] += len(src)
+            out['driven'].extend(
+                dict(atom=atom, wave=field['label'], src=labels[src[i]], tgt=labels[target[i]],
+                     qstr_tgt=states[target[i]].get('qstr') or labels[target[i]],
+                     det_mhz=None if direct else float(detuning[i]),
+                     rabi_mhz=float(rabi[i]), rabi_rad_s=float(rabi[i] * 2.e6 * np.pi),
+                     phase_rad=float(np.angle(matrix[target[i], src[i]])), tgt_in_basis=True)
+                for i in nearest)
+    out['basis_enough'] = not missing
+    out['missing_from_basis'] = ['n=%d, l=%d, j=%g' % row for row in sorted(missing)]
+    if missing:
+        out['notes'].append('drive 声明的能级组未全部进入基组')
+    if out['n_couplings'] > len(out['driven']):
+        out['notes'].append('每项场算符最多展示 24 条耦合，载频波形按失谐绝对值排序')
     if not out['driven']:
-        out['notes'].append('没有波驱动到组间跃迁（查波频率/偏振，或加能级组）')
-    if out['missing_from_basis']:
-        out['notes'].append(
-            '基组缺 %d 个被驱动到的组：%s——加对应能级组，否则这些跃迁的布居'
-            '无处可去（结果会失真）' % (len(out['missing_from_basis']),
-                                        out['missing_from_basis'][:4]))
-    out['n_drives'] = count_waves(snap)
-    out['n_waves'] = out['n_drives']
+        out['notes'].append('当前基组内无驱动耦合')
+    out['n_drives'] = out['n_waves'] = len(out['waves'])
     return out
 
 
@@ -705,7 +539,8 @@ def list_levels(cache, snap):
     （那些 `文件:行号` 不再可查）；"走快照键"这一结论在 v2 未变，原文保留作决策史。
     """
     if _is_many(snap):
-        return _mb_list_levels(cache, snap)
+        from .manybody import queries
+        return queries.list_levels(cache, snap)
     from .atomic_levels import state_key
     groups = _runspec.groups_from_params(snap)
     cols = str((snap or {}).get('static.columns') or 'off')
@@ -734,6 +569,9 @@ def list_levels(cache, snap):
     res = {'n_states': len(out), 'states': out,
            'hint': 'set_config("dynamic.psi_single", <key>) 设初态；'
                    'set_drive 的 src/tgt 用 query_levels 的身份键（label 不认）'}
+    propagation, _ = _runspec.propagation_basis(cache, states, snap)
+    if len(propagation) != len(states):
+        res['n_propagation_states'] = len(propagation)
     if cols == 'off':
         res['static_hint'] = (
             '要 DC-Stark 位移 / qstr / amps：set_config("static.columns","basic")；'

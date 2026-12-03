@@ -18,36 +18,16 @@ import time
 import numpy as np
 import torch
 
-from src.core.evolve_util import CONV, as_vector
+from src.core.evolve_util import CONV, as_vector, env_at
+from src.core.grid_geometry import DEFAULT_SPATIAL_DT_NS, _time_segments, gaussian_ensemble
 from .kernel import BatchObservables, Grid2Space, LocalKernel, real_of, resolve_backend
 
 
 # =====================================================================
 # 小工具
 # =====================================================================
-def _segments_no_samples(t, fields, dt):
-    """步长网格：只切在包络边沿与端点，**不切在输出采样点**。
-
-    区间内步长均匀（``ceil(区间/dt)`` 等分），形式与旧引擎 ``_time_segments``
-    一致；唯一差别是不把 ``t`` 里的采样点当切点 ⇒ 物理与 npts 无关。
-    """
-    cuts = {float(t[0]), float(t[-1])}
-    for field in fields:
-        cuts.update(float(edge) for edge in field.get('edges_ns', ())
-                    if t[0] < edge < t[-1])
-    ordered = sorted(cuts)
-    return [(lo, hi, max(1, int(np.ceil((hi - lo) / dt - 1e-12))))
-            for lo, hi in zip(ordered[:-1], ordered[1:])]
-
-
 def _floored(envs, floor):
     return tuple(0.0 if abs(v) < floor else v for v in envs)
-
-
-def _envelope(wf, tv):
-    if wf is None:
-        return 1.0
-    return float(np.asarray(wf(np.array([tv]))).flat[0])
 
 
 class _Reconstructor:
@@ -134,8 +114,8 @@ class _Grid2Run:
 
     # -- 一次性准备 --------------------------------------------------
     def setup(self):
-        from src.core.grid_fields import _assemble_grid_fields, _decay_channels
-        from src.core.grid_geometry import absorber_layer, grid_from_spec
+        from src.core.grid_fields import DecayOperators, JumpSampler, _assemble_grid_fields, active_fields
+        from src.core.grid_geometry import absorber_axes, grid_from_spec
         from src.core.grid_modes import ENV_FLOOR, _trap_modes
         self.ENV_FLOOR = ENV_FLOOR
         ext = self.ext
@@ -157,65 +137,31 @@ class _Grid2Run:
         if not np.isfinite(self.temperature) or self.temperature < 0.0:
             raise ValueError('bbr_temperature_K 须为有限非负数')
 
-        # 吸收层：与旧引擎同一张速率表，这里只把它拆成三根一维（W 按轴可加）
-        W = absorber_layer(g, ext)
-        self.absorb_axes = None
-        if W is not None:
-            W = np.asarray(W, float)
-            if not np.all(np.isfinite(W)) or np.any(W < 0.0):
-                raise ValueError('grid2 吸收层速率须为有限非负数')
-            # 拆法是唯一的：在另外两轴的**中心**切片，再减掉中心点的常数。
-            # （切在 index 0 会带上另外两轴壁上的常数，等于给全盒子加了一层
-            #   均匀吸收 —— 这正是"每步乘掩膜"那类写法最容易犯的错。）
-            mid = (self.shape[0] // 2, self.shape[1] // 2, self.shape[2] // 2)
-            base = float(W[mid])
-            axes = [W[:, mid[1], mid[2]] - base,
-                    W[mid[0], :, mid[2]] - base,
-                    W[mid[0], mid[1], :] - base]
-            rebuilt = (axes[0][:, None, None] + axes[1][None, :, None]
-                       + axes[2][None, None, :])
-            if not np.allclose(rebuilt, W, rtol=0.0, atol=1e-12):
-                raise ValueError(
-                    'grid2 吸收层不是逐轴可加的（|ΔW|max=%.3g）；'
-                    '这种形状无法写成 exp(-Wx dt)⊗exp(-Wy dt)⊗exp(-Wz dt)，'
-                    '拒绝继续。' % float(np.abs(rebuilt - W).max()))
-            self.absorb_axes = axes
+        self.absorb_axes = absorber_axes(g, ext)
 
         # 活动光场（飞行期关掉的场仍可用于 prepare/recapture）
-        self.active_fields = []
-        reference_lo = np.nextafter(self.t[0], self.t[-1])
-        reference_hi = np.nextafter(self.t[-1], self.t[0])
-        for field in self.fields:
-            owner = getattr(field['waveform'], '__self__', None)
-            span = (owner.span(reference_lo, reference_hi)
-                    if hasattr(owner, 'span') else None)
-            if span != (0.0, 0.0):
-                self.active_fields.append(field)
-        propagation_options = self._field_options(self.active_fields)
+        self.active_fields = active_fields(self.fields, self.t[0], self.t[-1])
+        propagation_options = dict(self._field_options(self.active_fields), t_max_ns=self.t[-1])
+        self.internal_initial = as_vector(self.states, self.psi0)
+        self.radiation = DecayOperators(self.decays, self.states, self.temperature)
+        if self.radiation.coupled and self.compact:
+            self.compact = False
+            self.warn('[grid2] 辐射无跳跃算符耦合内态，使用完整光子列')
+        targets = np.unique(self.radiation.targets[self.radiation.targets < self.n])
+        support = self.internal_initial != 0.
+        support[targets] = True
+        if ext.get('prepare') is not None:
+            # The preparation can select levels independently of psi0.
+            support[:] = True
         self.geo, self.shift, self.ops = _assemble_grid_fields(
-            self.active_fields, self.energies - self.energies.min(),
-            propagation_options, g, compact=self.compact)
+            self.active_fields, self.energies - self.energies.min(), propagation_options,
+            g, compact=self.compact, psi0=support)
         geo = self.geo
         self.P, self.dim, self.p_center = geo['P'], geo['dim'], geo['p_center']
         self.center_start = self.p_center * self.n
-
-        # 列集合：dense = 全部；compact = 初态出发的**静态**可达闭合集（全波段并图），
-        # 再并上初态列与**全部衰变落点**列（旧引擎在跳跃时动态加列，这里一次性
-        # 备好；零列在幺正演化下严格保持为零 ⇒ 数值等价，且每一步列集合相同，
-        # 于是同一传播子可以在整批轨迹上共享）。
-        self.internal_initial = as_vector(self.states, self.psi0)
         start = np.flatnonzero(self.internal_initial) + self.center_start
-        self.gamma, self.channels = _decay_channels(
-            self.decays, self.states, self.temperature)
-        self.sources = np.array([ch[0] for ch in self.channels], int)
-        self.fractions = np.array([ch[2] / self.gamma[ch[0]]
-                                   for ch in self.channels])
-        self.n_chan = len(self.channels)
-        targets = ([ch[1] for ch in self.channels if ch[1] is not None]
-                   if self.n_chan else [])
-        self.jump_targets = np.unique(np.asarray(targets, int)) if targets else \
-            np.zeros(0, int)
-        jump_columns = self.center_start + self.jump_targets
+
+        jump_columns = self.center_start + targets
         self.device, self.dtype = resolve_backend(ext)
         self._readouts()
         required = np.union1d(start, jump_columns)
@@ -272,14 +218,12 @@ class _Grid2Run:
             self.det_columns = cols[0]
             self.det_region = tuple(cols[1:])
 
-        self.gamma_t = torch.as_tensor(self.gamma, dtype=torch.float64, device=self.device)
-        self.sources_t = torch.as_tensor(self.sources, dtype=torch.long, device=self.device)
-        self.fractions_t = torch.as_tensor(self.fractions, dtype=torch.float64, device=self.device)
+        self.jumps = JumpSampler(self.radiation, self.device) if self.radiation.channels else None
 
         self.norm_guard = bool(ext.get('norm_guard', True))
         self.norm_track = bool(ext.get('norm_track', True))
         self.norm_every = max(1, int(ext.get('norm_guard_every', 20)))
-        if self.n_chan and self.gamma.max() * self._dt_max() * 1e-3 > 0.1:
+        if self.jumps is not None and self.jumps.max_rate * self._dt_max() * 1e-3 > 0.1:
             self.warn('[grid2] 最大 Γ dt > 0.1；每步只允许一次跳跃，请检查 dt 收敛')
         if ext.get('external_view', True):
             self.warn('[grid2] external_view 未实现（诊断量，不影响物理）')
@@ -288,15 +232,8 @@ class _Grid2Run:
         return self
 
     def _field_options(self, fields):
-        orders = self.ext.get('M')
-        if not isinstance(orders, (list, tuple)):
-            return self.ext
-        carriers = list(dict.fromkeys(f['omega_L_mhz'] for f in self.fields))
-        if len(carriers) != len(orders):
-            raise ValueError('dynamic.external.M 列表须与光场载频数一致')
-        by_carrier = dict(zip(carriers, orders))
-        selected = dict.fromkeys(f['omega_L_mhz'] for f in fields)
-        return dict(self.ext, M=[by_carrier[f] for f in selected])
+        from src.core.grid_fields import carrier_orders
+        return dict(self.ext, M=carrier_orders(self.ext.get('M'), self.fields, fields))
 
     def _refuse_unimplemented(self):
         """把"另一套判据/另一套账目"的入口显式拒绝，绝不静默。"""
@@ -408,12 +345,13 @@ class _Grid2Run:
                 # 相空间判据（E = ½mv² + U(r) < 0）：判据本体直接复用
                 # grid_phase_space.PhaseSpaceReadout（逐态阱势 + 从 ψ 读动量），
                 # 这里只负责把批处理态送进它。
-                from src.core.grid_phase_space import PhaseSpaceReadout
+                from src.core.grid_phase_space import PhaseSpaceReadout, capture_field
                 ps_spec = (spec['phase_space']
                            if isinstance(spec['phase_space'], dict) else {})
-                traps = [f for f in self.fields if f.get('label') == spec.get('field')]
-                if len(traps) != 1 or (traps[0].get('space') or {}).get('kind') != 'gaussian':
-                    raise ValueError('grid2 recapture.phase_space.field 须唯一指向一束高斯阱光')
+                self.ps_criterion = ps_spec.get('criterion', 'sharp')
+                if self.ps_criterion not in ('sharp', 'acceptance'):
+                    raise ValueError('recapture.phase_space.criterion 须为 sharp 或 acceptance')
+                traps = [capture_field(self.states, self.fields, spec)]
                 labels = spec.get('state_labels')
                 wanted = [i for i, s in enumerate(self.states)
                           if labels is None or s.get('label') in labels]
@@ -426,24 +364,25 @@ class _Grid2Run:
                 _field_ps, raising_ps, profile_ps = ops_ps[0]
                 targets = [int(geo_ps['p_center'] * self.n + w) for w in wanted]
                 temperature = ps_spec.get('temperature_K',
-                                          self.ext.get('thermal_K') or 1e-9)
+                                          self.ext.get('thermal_K') or 0.)
                 self.phase_space = PhaseSpaceReadout(
                     g, geo_ps['diag'], raising_ps, targets, profile_ps,
                     temperature_K=temperature, mass_kg=g['mass_kg'],
                     samples=int(ps_spec.get('samples', 96)))
                 self.phase_space_columns = np.asarray(wanted, int)
                 # 判据参数搬成 device 张量：掩码/求和全在 torch 上（一整个 run 一次）
-                self.ps_depth_t = torch.as_tensor(
-                    np.ascontiguousarray(self.phase_space.depth_per_point_mhz),
+                response = (self.phase_space.acceptance if self.ps_criterion == 'acceptance'
+                            else self.phase_space.depth_per_point_mhz)
+                self.ps_response_t = torch.as_tensor(np.ascontiguousarray(response),
                     dtype=real_of(self.dtype), device=self.device)
                 self.recapture_mode = 'phase_space'
                 self.readout_reports.append(dict(
-                    stage='recapture',
+                    stage='recapture', criterion=self.ps_criterion,
                     depth_mhz=[float(v) for v in
                                np.atleast_1d(self.phase_space.depth_mhz)],
                     temperature_K=float(self.phase_space.temperature_K),
                     sigma_v_m_per_s=float(self.phase_space.sigma_v),
-                    field=spec.get('field'),
+                    field=spec.get('field', traps[0].get('label')),
                     states=[self.states[i]['label'] for i in wanted]))
                 return
             self.recapture_energies, modes = _trap_modes(
@@ -464,7 +403,7 @@ class _Grid2Run:
         self.warnings.append(message)
 
     def _dt_max(self):
-        return float(self.ext.get('dt_ns', 0.05))
+        return float(self.ext.get('dt_ns', DEFAULT_SPATIAL_DT_NS))
 
     def _check_cancel(self):
         if ((self.cancel is not None and self.cancel.is_set())
@@ -473,34 +412,6 @@ class _Grid2Run:
             raise RuntimeError('cancelled')
 
     # -- 初态（torch 原生：整态一次成形，无 numpy 大数组搬运）----------
-    def _sigma_um(self):
-        """初态宽度：``prepare.kind=harmonic`` 时用派生值，否则用 ext 的手填值。"""
-        if self.prep_sigma is not None:
-            return np.asarray(self.prep_sigma, float)
-        ext = self.ext
-        sigma = np.array([float(ext.get('sigma_' + a + '_um',
-                                       ext.get('sigma_z_um', 1.0)))
-                          for a in 'xyz'])
-        return sigma
-
-    def _k_rows(self, batch, rngs):
-        """每轨迹的初动量（rad/µm）：k0 + 热速度抽样。
-
-        热抽样用**宿主 numpy 单流**：旧引擎是 ``rng.normal(scale, size=3)`` 逐轨迹
-        调用，等价于一次性 ``normal(size=(n_traj,3))`` 的前 n 行 —— 这样同一个
-        seed 下两引擎抽到**同一组**速度（验收要求逐点对拍）。它只有 3n 个数，
-        不是"网格规模"的搬运。
-        """
-        ext = self.ext
-        k0 = np.asarray(ext.get('k0_xyz_per_um',
-                                [0.0, 0.0, ext.get('k0_per_um', 0.0)]), float)
-        if k0.shape != (3,) or not np.all(np.isfinite(k0)):
-            raise ValueError('grid2 k0_xyz_per_um 须为有限三维矢量')
-        rows = np.tile(k0, (len(batch), 1))
-        if self.thermal_k:
-            rows = rows + self._thermal_rows[batch]
-        return rows
-
     def build_initial(self, batch, rngs):
         """→ (B, nx, ny, nz, K) 物理帧位置波函数（随后 from_physical + fft）。
 
@@ -552,8 +463,8 @@ class _Grid2Run:
                 self.ids, self.center_start + self.mixture_target))
             col_t = torch.as_tensor([col], dtype=torch.long, device=dev)
             out = torch.zeros((B, nx, ny, nz, space.K), dtype=dtype, device=dev)
-            for b in batch:
-                i = int(b)
+            for b, i in enumerate(batch):
+                i = int(i)
                 row = rows[i]
                 c = row[0:3]          # centre, measured from box centre (um)
                 s = row[3:6]          # density widths (um)
@@ -574,10 +485,8 @@ class _Grid2Run:
                 self.probe_logs[i] = float(np.log(row[9]))
             return out
         x, y, z = space.coords_t
-        sig = torch.as_tensor(self._sigma_um(), dtype=real, device=dev)
-        if not bool(torch.all(torch.isfinite(sig))) or bool(torch.any(sig <= 0)):
-            raise ValueError('grid2 高斯初始原子波包的宽度须为有限正数')
-        centre = [float(ext.get(a + '0_um', 0.0)) for a in 'xyz']
+        sig = torch.as_tensor(self.gaussian_widths, dtype=real, device=dev)
+        centre = self.gaussian_centre
         rx = (x - centre[0]) / (2.0 * sig[0])
         ry = (y - centre[1]) / (2.0 * sig[1])
         rz = (z - centre[2]) / (2.0 * sig[2])
@@ -588,7 +497,7 @@ class _Grid2Run:
             if not np.isfinite(norm) or norm <= 0:
                 raise ValueError('grid2 初态波函数范数无效')
             packet = packet / np.sqrt(norm)
-        k = self._k_rows(batch, rngs)
+        k = self.gaussian_momenta[batch]
         self.k_sampled[batch] = k
         k_t = torch.as_tensor(k, dtype=real, device=dev)
         phase = (k_t[:, 0].view(B, 1, 1, 1) * x.view(1, nx, 1, 1)
@@ -793,63 +702,57 @@ class _Grid2Run:
 
     # -- 衰变（量子跳跃） -------------------------------------------
     def _dissipate(self, psi, dt, alive, lost_time, rngs, now):
-        """一步的跳跃账目：整批一次重构，逐轨迹判定。
-
-        与旧引擎唯一的账目差异：无跳跃分支按 ``1 - p`` 归一（``p`` 是本步的
-        **相对**跳跃概率），不再把总范数补回 1 —— 否则吸收层拿走的份额会被
-        悄悄还原（旧引擎的 bug 之一）。
-        """
+        """Choose a bath channel and preserve the spatial survival weight."""
         from src.core.grid_fields import _recoil_direction
         amp = self._physical(psi, now)
         pops = self._pops(amp).to(torch.float64)
-        lost = pops * (-torch.expm1(-1e-3 * dt * self.gamma_t.unsqueeze(0)))
-        weights = lost[:, self.sources_t] * self.fractions_t
-        total = weights.sum(dim=1)
+        probabilities, attenuation, pre_jump = self.jumps.factors(dt)
+        density = (amp.transpose(-2, -1) @ amp.conj() * self.dv).to(torch.complex128) \
+            if self.radiation.coupled else None
+        events, remaining = self.jumps.draw(probabilities, pops, alive, rngs, density)
         norm = pops.sum(dim=1)
-        total_h = total.detach().cpu().numpy()
-        norm_h = norm.detach().cpu().numpy()
-        weights_h = weights.detach().cpu().numpy()
-        pop_h = pops.detach().cpu().numpy()
-        r = np.array([float(g.random()) for g in rngs])
-        jumped = np.flatnonzero(alive & ((r * norm_h) < total_h))
-        attenuation = torch.exp(-0.5e-3 * dt * self.gamma_t)
-        remaining = (pops * attenuation.square()).sum(dim=1)
-        scale = attenuation * torch.sqrt(norm / remaining.clamp_min(1e-300))[:, None]
-        # The no-jump factor is diagonal in the bare states in either frame.
-        # Keep the propagation tensor in its momentum gauge and leave the
-        # pre-jump laboratory amplitude intact for channel projection.
-        weights_before = self._norm_k(psi) if len(jumped) else None
-        psi.mul_(scale[:, self.recon.slots_t].to(self.dtype)[:, None, None, None, :])
-        self.n_jumps += int(len(jumped))
-        if len(jumped):
-            gx, gy, gz = self.space.coords_t
-            for b in jumped:
-                channel = int(rngs[b].choice(self.n_chan, p=weights_h[b] / total_h[b]))
-                source, target = self.channels[channel][0], self.channels[channel][1]
-                q, recoil = self.channels[channel][3], self.channels[channel][4]
-                if target is None:
-                    alive[b] = False
-                    lost_time[b] = now
-                    psi[b].zero_()
-                    continue
-                slot = int(np.searchsorted(self.recon.physical_ids, source))
-                pop = float(pop_h[b][source])
-                if pop <= 0.0:
-                    raise RuntimeError(
-                        'grid2: 跳跃选中的源态 %d 布居为零（%.3g），轨迹 %d。'
-                        '这不该发生：请检查衰变通道与基组。' % (source, pop, b))
-                projected = amp[b, :, slot] * torch.sqrt(weights_before[b] / pop)
-                if recoil:
-                    direction = _recoil_direction(q, rngs[b])
-                    vector = recoil * direction
-                    phase = (float(vector[0]) * gx[:, None, None]
-                             + float(vector[1]) * gy[None, :, None]
-                             + float(vector[2]) * gz[None, None, :])
-                    projected = projected * torch.exp(1j * phase.reshape(-1))
-                # The central photon block has zero recoil shift.
-                psi[b].zero_()
-                psi[b, ..., self.recon.center_cols[target]] = torch.fft.fftn(
-                    projected.reshape(self.shape))
+        weights_before = self._norm_k(psi) if events else None
+        if self.radiation.coupled:
+            blocks = psi.reshape(*psi.shape[:-1], self.P, self.n)
+            psi = (blocks @ attenuation.T.to(self.dtype)).reshape_as(psi)
+            if events:
+                amp = amp @ pre_jump.T.to(self.dtype)
+        else:
+            psi.mul_(attenuation[self.recon.slots_t].to(self.dtype))
+            remaining = (pops * attenuation.square()).sum(dim=1)
+        ratio = norm / torch.where(remaining > 0., remaining, 1.)
+        psi.mul_(ratio.sqrt().to(self.dtype)[:, None, None, None, None])
+        self.n_jumps += len(events)
+
+        for b, group in events:
+            links = self.radiation.groups[group]
+            _, target, _, q, recoil = self.radiation.channels[links[0]]
+            psi[b].zero_()
+            if target is None:
+                alive[b] = False
+                lost_time[b] = now
+                continue
+            sources = self.radiation.sources[links]
+            targets = self.radiation.targets[links]
+            present = np.isin(sources, self.recon.physical_ids)
+            slots = np.searchsorted(self.recon.physical_ids, sources[present])
+            coefficients = self.jumps.amplitudes(group)[present]
+            source_cols = torch.as_tensor(slots, device=self.device)
+            components = amp[b].index_select(1, source_cols) * amp.new_tensor(coefficients)
+            targets, inverse = np.unique(targets[present], return_inverse=True)
+            projected = components.new_zeros((amp.shape[1], len(targets)))
+            projected.index_add_(1, torch.as_tensor(inverse, device=self.device), components)
+            projected = projected.reshape(*self.shape, len(targets))
+            norm_jump = projected.abs().square().sum(dtype=torch.float64) * self.dv
+            projected *= torch.sqrt(weights_before[b] / norm_jump).to(real_of(self.dtype))
+            if recoil:
+                gx, gy, gz = self.space.coords_t
+                kx, ky, kz = recoil * _recoil_direction(q, rngs[b])
+                phase = kx * gx[:, None, None] + ky * gy[None, :, None] + kz * gz[None, None, :]
+                projected *= torch.exp(1j * phase)[..., None]
+            # The central photon block has zero recoil shift.
+            cols = torch.as_tensor(self.recon.center_cols[targets], device=self.device)
+            psi[b].index_copy_(-1, cols, torch.fft.fftn(projected, dim=(0, 1, 2)))
         return psi
 
     # -- 单步 --------------------------------------------------------
@@ -906,7 +809,7 @@ class _Grid2Run:
                 acc[k] = acc.get(k, 0.0) + (_time.perf_counter() - t0)
             _t0 = _tm()
         self._lost_step.zero_()
-        envs = _floored(tuple(_envelope(wf, tv) for wf in self.waveforms),
+        envs = _floored(tuple(env_at(wf, tv) for wf in self.waveforms),
                         self.ENV_FLOOR)
         driven = any(envs)
         key_dt = float(format(dt, '.14g'))
@@ -992,27 +895,20 @@ class _Grid2Run:
         n_traj = max(1, int(ext.get('n_traj') or 1))
         seed = int(ext.get('seed') or 0)
         rngs = self._make_rngs(n_traj, seed)
-        # 热速度抽样：宿主单流，与旧引擎同 seed 抽到同一组速度（详见 _k_rows）
-        thermal = float(ext.get('thermal_K') or 0.0)
-        if not np.isfinite(thermal) or thermal < 0.0:
-            raise ValueError('thermal_K 须为有限非负数')
+        thermal = float(ext.get('thermal_K') or 0.)
         self.k_sampled = np.zeros((n_traj, 3))
         self._gibbs_seed_base = int(seed) * 1000
-        if thermal:
-            from scipy.constants import hbar, k as kb
-            self.thermal_k = np.sqrt(self.g['mass_kg'] * kb * thermal) / hbar * 1e-6
-            self._thermal_rows = np.random.default_rng(seed).normal(
-                scale=self.thermal_k, size=(n_traj, 3))
-            self.warn('[grid2] thermal_K 使用自由高斯包加热速度抽样，'
-                      '未制备光镊热态')
-        else:
-            self.thermal_k = 0.0
-            self._thermal_rows = None
+        if self.gibbs is None and self.mixture is None:
+            self.gaussian_widths, self.gaussian_centre, self.gaussian_momenta = gaussian_ensemble(
+                ext, n_traj, self.g['mass_kg'], thermal, widths=self.prep_sigma)
+            if thermal and self.preparation is None:
+                self.warn('[grid2] thermal_K 对高斯初态抽样自由热速度')
         batch = max(1, int(ext.get('traj_batch') or min(n_traj, 16)))
         dt_max = self._dt_max()
         if not np.isfinite(dt_max) or dt_max <= 0.0:
             raise ValueError('dynamic.external.dt_ns 须为有限正数')
-        intervals = _segments_no_samples(t, self.active_fields, dt_max)
+        intervals = [(lo, hi, count) for lo, hi, count, _ in
+                     _time_segments(t, self.active_fields, dt_max, include_samples=False)]
         self.n_steps = sum(item[2] for item in intervals)
         self._dt_step = max((hi - lo) / steps for lo, hi, steps in intervals)
         n_samples = len(t)
@@ -1020,6 +916,7 @@ class _Grid2Run:
         dev = self.device
         f64 = torch.float64
         self.pops_sum = torch.zeros((n_samples, n), dtype=f64, device=dev)
+        self.survival_sum = torch.zeros(n_samples, dtype=f64, device=dev)
         self.pops_sq = torch.zeros((n_samples, n), dtype=f64, device=dev)
         self.mean_sum = torch.zeros((n_samples, 4), dtype=f64, device=dev)
         self.k_by_traj = torch.zeros((n_traj, n_samples), dtype=f64, device=dev)
@@ -1031,6 +928,7 @@ class _Grid2Run:
         self.ps_k = (torch.zeros((n_traj, 3), dtype=f64, device=dev)
                      if self.recapture_mode == 'phase_space' else None)
         self.absorbed_t = torch.zeros(n_traj, dtype=f64, device=dev)
+        self.radiative_t = torch.zeros_like(self.absorbed_t)
         if self.detector is not None:
             self.detected_sum = torch.zeros(n_samples, dtype=f64, device=dev)
             self.detected_sq = torch.zeros(n_samples, dtype=f64, device=dev)
@@ -1053,7 +951,7 @@ class _Grid2Run:
             self.max_probe_diff = 0.
             self.max_log_weight_diff = 0.
             self.pops_w2 = torch.zeros_like(self.pops_sum)
-            self.linear_sums = [self.pops_sum, self.mean_sum]
+            self.linear_sums = [self.pops_sum, self.mean_sum, self.survival_sum]
             self.quadratic_sums = [self.pops_sq, self.pops_w2]
             if self.detector is not None:
                 self.detected_w2 = torch.zeros_like(self.detected_sum)
@@ -1073,6 +971,7 @@ class _Grid2Run:
             alive = np.ones(B, bool)
             lost_at = np.full(B, np.inf)
             absorbed_b = torch.zeros(B, dtype=torch.float64, device=self.device)
+            radiative_b = torch.zeros_like(absorbed_b)
             drift_b = torch.zeros(B, dtype=torch.float64, device=self.device)
             # 高斯混合分量在有限盒内可能有解析尾丢失：保留真实初范数，
             # 不让 norm_guard 把丢掉的尾巴重新标回 1。
@@ -1082,7 +981,7 @@ class _Grid2Run:
             self._lost_step = torch.zeros(B, dtype=torch.float64,
                                           device=self.device)
             last_boundary = float(t[0])
-            self._sample(0, psi, t[0], local, alive, recapture)
+            self._sample(0, psi, t[0], local, alive, recapture, tracked_b)
             next_sample = 1
             for lo, hi, count in intervals:
                 step_dt = (hi - lo) / count
@@ -1097,18 +996,19 @@ class _Grid2Run:
                         t_s = float(t[next_sample])
                         sample_psi = self._step_once(
                             psi.clone(), t_s - last_boundary, 0.5 * (last_boundary + t_s))
+                        weight = (tracked_b - self._lost_step).clamp_min(0)
                         if self.norm_guard:
-                            weight = (tracked_b - self._lost_step).clamp_min(0)
                             sample_psi = self._anchor(sample_psi, weight)
-                        self._sample(next_sample, sample_psi, t_s, local, alive, recapture)
+                        self._sample(next_sample, sample_psi, t_s, local, alive, recapture, weight)
                         del sample_psi
                         next_sample += 1
                     psi = self._step_once(psi, step_dt, tv)
-                    if self.n_chan:
-                        psi = self._dissipate(psi, step_dt, alive, lost_at, rng_b, boundary)
                     absorbed_b += self._lost_step
                     tracked_b = (tracked_b - self._lost_step).clamp_min(0)
-                    if self.n_chan:
+                    if self.jumps is not None:
+                        psi = self._dissipate(psi, step_dt, alive, lost_at, rng_b, boundary)
+                        terminal = torch.as_tensor(lost_at == boundary, device=dev)
+                        radiative_b += torch.where(terminal, tracked_b, 0.)
                         tracked_b *= torch.as_tensor(alive, device=dev)
                     if self.norm_track:
                         drift_b = torch.maximum(drift_b, (self._norm_k(psi) - tracked_b).abs())
@@ -1119,7 +1019,7 @@ class _Grid2Run:
                         final = next_sample == n_samples - 1
                         sample_psi = self._anchor(psi, tracked_b) if self.norm_guard else psi
                         snapshot = self._sample(next_sample, sample_psi, boundary, local,
-                                                alive, recapture, final=final,
+                                                alive, recapture, tracked_b, final=final,
                                                 keep_final=keep_final and local[-1] == n_traj - 1,
                                                 psi_all=psi_all)
                         if snapshot is not None:
@@ -1134,6 +1034,7 @@ class _Grid2Run:
             idx = torch.as_tensor(np.asarray(local), dtype=torch.long,
                                   device=self.device)
             self.absorbed_t[idx] = absorbed_b
+            self.radiative_t[idx] = radiative_b
             self.drift_t[idx] = drift_b
             self.measured_t[idx] = norms.to(torch.float64)
             final_norm[local] = tracked_b.cpu().numpy()
@@ -1142,7 +1043,7 @@ class _Grid2Run:
         return self._finish(t, n_traj, loss_time, final_norm, recapture,
                             psi_final, psi_all, start)
 
-    def _sample(self, index, psi, tv, local, alive, recapture, final=False,
+    def _sample(self, index, psi, tv, local, alive, recapture, survival, final=False,
                 keep_final=False, psi_all=None):
         """采样：**累积量全部留在 device**，只在末样本（结果组装）过一次 host。
 
@@ -1155,6 +1056,7 @@ class _Grid2Run:
         w = torch.as_tensor(np.asarray(alive, np.float64), dtype=torch.float64,
                             device=dev)
         weights = w if self.batch_weights is None else w * self.batch_weights
+        self.survival_sum[index] += (weights * survival).sum()
         weighted_pops = pops * weights[:, None]
         self.pops_sum[index] += weighted_pops.sum(dim=0)
         self.pops_sq[index] += weighted_pops.square().sum(dim=0)
@@ -1241,9 +1143,11 @@ class _Grid2Run:
             dst = torch.as_tensor(np.flatnonzero(keep), dtype=torch.long,
                                   device=self.device)
             density[..., dst] = (src.real ** 2 + src.imag ** 2).to(density.dtype)
-        energy = (momenta ** 2).sum(dim=1) * float(self.g['kinetic_coefficient'])
-        mask = energy.view(B, 1, 1, 1, 1) < self.ps_depth_t.view(1, *self.shape, -1)
-        values = (density * mask).sum(dim=(1, 2, 3, 4)) * self.dv
+        response = self.ps_response_t.view(1, *self.shape, -1)
+        if self.ps_criterion == 'sharp':
+            energy = momenta.square().sum(dim=1) * float(self.g['kinetic_coefficient'])
+            response = energy.view(B, 1, 1, 1, 1) < response
+        values = (density * response).sum(dim=(1, 2, 3, 4)) * self.dv
         return values
 
     def _recapture_value(self, traj, amp, norm):
@@ -1285,18 +1189,19 @@ class _Grid2Run:
         recapture = None if recapture is None else recapture.cpu().numpy()
         ps_k = None if self.ps_k is None else self.ps_k.cpu().numpy()
         pops_err = sampling_error(pops, self.pops_sq, getattr(self, 'pops_w2', None))
-        loss = np.array([weights[loss_time <= tv].sum() for tv in t])
+        survival = (self.survival_sum / weight_sum).cpu().numpy()
+        loss = np.clip(1. - survival, 0., 1.)
+        radiative_weights = weights * self.radiative_t.cpu().numpy()
+        radiative_loss = np.array([radiative_weights[loss_time <= tv].sum() for tv in t])
         absorbed_t = self.absorbed_t.cpu().numpy()
         drift_t = self.drift_t.cpu().numpy()
         measured_last = self.measured_t.cpu().numpy()
-        # 与旧引擎同口径：N 条轨迹的**总和**（evolve_grid 的 absorbed_fraction 是
-        # absorbed_norm[0] 对全部样本/轨迹累加的结果），不是平均值。
-        absorbed_fraction = float(np.dot(weights, absorbed_t) * n_traj)
+        absorbed_fraction = float(weights @ absorbed_t)
         drift_max = float(drift_t.max()) if drift_t.size else 0.0
         result = dict(
             t=t, pops=pops, states=self.states, method='grid2',
             backend='grid2-torch-batched',
-            loss=loss,
+            loss=loss, radiative_loss=radiative_loss,
             # 波函数只在显式要求时返回：它是 (dim, nx, ny, nz) 的整块数组，
             # 48^3/dim=32 就是 54 MB，随结果搬回客户端会主导整个运行时长
             # （实测引擎本身 1.6 s、搬运 117 s）。旧引擎同样只在 keep_psi 时给。
@@ -1316,6 +1221,7 @@ class _Grid2Run:
                 Ms=self.geo['Ms'], n_waves=len(self.waveforms),
                 dt_ns=self._dt_step,
                 n_steps=self.n_steps, n_traj=n_traj, n_jumps=self.n_jumps,
+                radiative_loss_probability=float(radiative_loss[-1]),
                 mass_kg=self.space.mass_kg,
                 gpu=self.device.startswith('cuda'),
                 momentum_gauge=True,

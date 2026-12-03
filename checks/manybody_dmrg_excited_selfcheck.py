@@ -39,6 +39,38 @@ def _chain(n=8, j=1.0):
     return calib, delta
 
 
+def _check_cuda_product():
+    try:
+        import torch
+    except ImportError:
+        C.skip('有限 DMRG CUDA', 'PyTorch unavailable')
+        return
+    if not torch.cuda.is_available():
+        C.skip('有限 DMRG CUDA', 'CUDA unavailable')
+        return
+    from scipy.sparse.linalg import eigsh
+    from src.core.manybody.matrix_free import number_sector_basis
+    from src.core.manybody.runtime import blas_thread_limit
+
+    calib, delta = _chain(12)
+    basis = number_sector_basis(12, 6)
+    hamiltonian = build_H_sparse(calib, None, delta, ['I2'], basis_indices=basis)
+    expected = np.sort(eigsh(hamiltonian, k=2, which='SA', return_eigenvectors=False))
+    params = {'dynamic.mode': 2, 'manybody.calib': calib, 'manybody.delta_mhz': delta.tolist(),
+              'manybody.want': 'gs', 'manybody.eq_backend': 'dmrg', 'manybody.charge_sector': 6,
+              'manybody.dmrg_diag_method': 'cuda_lanczos', 'manybody.chi_max': 32,
+              'manybody.n_excited': 1, 'manybody.max_sweeps': 12}
+    run = runspec.build_run(None, params)
+    with blas_thread_limit(default=1):
+        result = runspec.evolve_run(run)
+    report = runspec.result_summary(run, result)['performance']
+    C.group('有限 DMRG 的 CUDA 基态和正交激发态', [
+        ('实际执行 CUDA 局部更新', report['cuda_local_updates'] > 0),
+        ('实模型保持 float64', result['error_report']['tensor_dtype'] == 'float64'),
+        ('固定荷低谱与 ED 一致', np.allclose(result['evals'], expected, atol=1e-7, rtol=0)),
+    ])
+
+
 def main():
     # ---- A. 纯函数：排序 / 非负 / 乱序 / 重复态判据 ----
     evals, gaps, bad, degen, dup, warn = order_excited([0.0, 0.5, 0.4])
@@ -96,7 +128,7 @@ def main():
     ])
 
     # ---- D. 产品路径：RunSpec -> 结果 -> 摘要 ----
-    params = {'dynamic.mode': 2, 'dynamic.t_max': 1.0, 'dynamic.npts': 3,
+    params = {'dynamic.mode': 2, 'dynamic.time_ns': {'end': 1.0, 'samples': 3},
               'manybody.calib': calib, 'manybody.want': 'gs',
               'manybody.eq_backend': 'dmrg', 'manybody.chi_max': 32,
               'manybody.max_sweeps': 20, 'manybody.n_excited': 2}
@@ -137,6 +169,7 @@ def main():
         ('ramp 的 gaps 轴是 tau',
          ramp_like['data_schema']['quantities']['gaps']['axes'] == ['tau']),
     ])
+    _check_cuda_product()
     return 0 if C.summary() else 1
 
 

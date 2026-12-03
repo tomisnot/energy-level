@@ -14,7 +14,6 @@ from mecha.authority import Mode
 from mecha.operations import current_operation_id
 from mecha_v2.bridge import V2Bridge
 from mecha_v2.engine import ElEngine, _watch_run_progress
-from mecha_v2.tools import build_tool_registry
 from remote_compute.client import RemoteClient
 from src.core import protocol
 
@@ -59,10 +58,8 @@ class ExecutionTests(unittest.TestCase):
             data_root=self.folder.name, data_dir_name=".mecha", mode=Mode.OPEN,
             engine=self.engine, cache=None)
         self.addCleanup(self.bridge.close)
-        self.tools = build_tool_registry(self.engine, self.bridge._gate,
-            self.bridge._surface, self.bridge.authority,
-            self.bridge._channel_for("ai"), self.bridge.jobs)
-        self.config = {"dynamic.mode": 2, "dynamic.t_max": 1., "dynamic.npts": 5,
+        self.tools = self.bridge.tools
+        self.config = {"dynamic.mode": 2, "dynamic.time_ns": {"end": 1., "samples": 5},
             "manybody.solver": "ed", "manybody.calib": {
                 "atoms": [{"id": 0, "pos": [0., 0., 0.], "Omega_mhz": 1.},
                           {"id": 1, "pos": [6., 0., 0.], "Omega_mhz": 1.}], "pairs": []}}

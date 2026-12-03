@@ -11,6 +11,7 @@ from . import tdvp_dense as dense
 from .backends import ConfigConflict, validate_time_capabilities
 from .couplings import active_terms
 from .dmrg import terms_from_calib
+from .matrix_free import check_number_conserving
 def _product_charges(initial_B, n):
     """从**引擎实际建出的**乘积态张量读每键电荷；不是乘积态就返回 None。
 
@@ -171,31 +172,12 @@ def evolve_tdvp_cuda(calib, psi0=None, t_grid=None, Om=None, delta=None,
     q_charge=None
     charge_info=None
     if charge_sector is not None:
-        active=[str(x).upper() for x in (selected.get('terms') or [])]
-        if any(x=='I3' for x in active):
-            raise ConfigConflict('charge_sector 要求总激发数守恒，但 calib 含 I3（A≠0 成对产生）',
-                                 keys=('manybody.charge_sector','manybody.calib'))
-        # Ω 有两条入口：引擎参数 Om（runspec_mb 从 calib 折出来）与 calib.atoms 本身。
-        # 两条都查，避免"直接调引擎却不折 Om"时静默算错。
-        om_calib=np.array([float(a.get('Omega_mhz',0.0)) for a in calib['atoms']])
-        if np.any(np.asarray(Om)!=0) or np.any(om_calib!=0):
-            raise ConfigConflict('charge_sector 要求总激发数守恒，但存在 Ω≠0（σˣ 会改变 N）',
-                                 keys=('manybody.charge_sector','manybody.calib'))
-        # ⚠ drive_segments 有两种形态：旧整表（list[dict]）与**紧凑规格（dict）**。
-        # 直接 `for seg in segments` 在 dict 上迭代拿到的是**键名（str）**，
-        # 于是 seg.get('Om') 会抛 AttributeError: 'str' object has no attribute 'get'
-        # （踩过：只测了整表就以为覆盖了）。两种形态分开处理。
-        if isinstance(segments, dict):
-            om_compact=segments.get('omega_mhz')
-            if om_compact is not None and float(om_compact)!=0.0:
-                raise ConfigConflict('charge_sector 要求总激发数守恒，但紧凑驱动含 Ω≠0',
-                                     keys=('manybody.charge_sector','manybody.drive_segments'))
-        else:
-            for seg in (segments or []):
-                om_seg=seg.get('Om')
-                if om_seg is not None and np.any(np.asarray(om_seg)!=0):
-                    raise ConfigConflict('charge_sector 要求总激发数守恒，但 drive_segments 含 Ω≠0',
-                                         keys=('manybody.charge_sector','manybody.drive_segments'))
+        om_calib = [float(a.get('Omega_mhz', 0.0)) for a in calib['atoms']]
+        try:
+            check_number_conserving(selected, (Om, om_calib), segments=segments)
+        except ValueError as exc:
+            raise ConfigConflict(str(exc), keys=('manybody.charge_sector', 'manybody.calib',
+                                                  'manybody.drive_segments')) from exc
         # 电荷表来源：**只认两种确定性来源**，不做任何反推。
         #   ① 乘积态初态 → 逐键累计激发数（精确且唯一）；
         #   ② 带电荷表的 checkpoint → 直接读（扇区身份是原生态的一部分）。

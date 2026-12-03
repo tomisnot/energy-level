@@ -102,9 +102,15 @@ def describe_elementary(result, model=None):
             'level_population' if semantics == LEVEL else 'configuration_probability',
             ('time', semantics), summary=dict(mode='top', n=8, labels='states'))
     for key in ('loss', 'loss_A', 'loss_B'):
-        _append(descriptors, result, key, 'physical_loss', ('time',))
+        quantity = 'modeled_probability_loss' if key == 'loss' and 'radiative_loss' in result else 'physical_loss'
+        _append(descriptors, result, key, quantity, ('time',))
+    _append(descriptors, result, 'radiative_loss', 'atomic_basis_exit_probability', ('time',))
     _append(descriptors, result, 'recapture_probability', 'bound_state_probability', ())
     _append(descriptors, result, 'recapture_stderr', 'standard_error', ())
+    _append(descriptors, result, 'recapture_omitted_population', 'omitted_population', ())
+    _append(descriptors, result, 'recapture_series.probability', 'bound_state_probability', ('time',))
+    _append(descriptors, result, 'recapture_series.stderr', 'standard_error', ('time',))
+    _append(descriptors, result, 'recapture_series.omitted_population', 'omitted_population', ('time',))
     _append(descriptors, result, 'recapture_probability_ensemble', 'bound_state_probability', ())
     _append(descriptors, result, 'recapture_stderr_ensemble', 'standard_error', ())
     _append(descriptors, result, 'recapture_sigma_v_um_per_ns', 'velocity_spread_um_per_ns', ())

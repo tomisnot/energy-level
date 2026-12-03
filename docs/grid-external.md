@@ -2,6 +2,28 @@
 
 `dynamic.method = "grid"` 从原子能级、偶极矩阵元和电磁场组装哈密顿量。外态动能用三维 FFT 传播，局域项在截断的 Sambe 空间传播。要按实验误差要求检查盒长、网格间距、时间步长、光子阶数、原子基组和轨迹数。
 
+## 时间轴
+
+含时运行统一使用 `dynamic.time_ns`。均匀采样填 `{"end": 24000, "samples": 6}`，省略 `samples` 就取初末两个点。指定观测时刻可直接填 `[0, 1000, 4500, 24000]`，从零开始严格递增，最后一个值就是演化结束时刻。扫均匀时间轴的终点用 `dynamic.time_ns[end]`。
+
+## 单原子 TN 配置
+
+基本运行填 `groups.list`、`dynamic.psi_single`、`dynamic.method = "tn"` 和 `dynamic.time_ns` 四项。宿主指定元素，单原子模式为默认。
+
+| 可选项 | 含义 |
+|---|---|
+| `field.B_gauss`、`field.E_vpcm`、`dynamic.waves_single` | 静磁场、静电场和实际参加演化的驱动波形 |
+| `dynamic.decay_index`、`dynamic.decays` | 自动、禁用或手填衰变通道 |
+| `external.mass_kg`、`initial_mI`、`gravity_m_s2`、`bbr_temperature_K`、`thermal_K` | 质量、核自旋投影、重力加速度、黑体浴温度和初态运动温度。这里的 `external` 指 `dynamic.external` |
+| `external.box_um`、`solve.N_XYZ`、`external.nyquist_sigma` | 计算盒和 FFT 分辨率。盒可填全轴共用的 `[-4, 4]` 或 x/y/z 各自的边界对。网格点数可填一个偶数或三轴偶数。省略网格点数时，零温默认每轴 64 点，非零温度按热动量带宽估算，`nyquist_sigma` 默认 3 |
+| `solve.DT_NS` | 局域场、动能、吸收和辐射的时间格点上限，独立于输出采样时刻。省略时，有场或吸收的区间使用 0.05 ns 上限。窄包络和辐射速率可进一步限制格点间距。能解析合并的传播可以跨过多个格点 |
+| `solve.PER_FREQ_M`、`solve.BBR_N_MAX` | 传播载频的 Sambe 光子阶、黑体跃迁总速率的主量子数上限。光子阶可给统一整数或按活跃载频首次出现顺序逐项给出 |
+| `solve.TRUNCERR`、`solve.CHI_MAX`、`solve.R_CRIT` | 单次压缩的相对范数误差目标、可选键维资源上限、可选远失谐混合幅度上限。默认分别为 `1e-10`、自动选秩、`0`。结果报告 `chi_actual_max`、实际压缩误差和 `truncerr_met` |
+| `external.absorber` | 可选的吸收层，设 `fraction` 为单侧层宽占半轴的比例。可另设 `speed_mm_s`，默认 240，以该速率穿过整层时波函数振幅按连续轮廓估计衰减至 \(e^{-1}\) |
+| `external.n_traj`、`seed`、`traj_batch`、`gpu`、`subspace` | 轨迹数、随机种子、每批轨迹数、CPU/CUDA 选择、严格可达块开关。批量默认 16，设备默认自动，子空间默认 `exact`，也可设 `off` |
+
+自由高斯波包可设 `external.sigma_um`、`center_um` 和 `k0_xyz_per_um`。宽度可共用一个数或分别给三个，位置和初始波矢用三轴向量。自由波包默认一条轨迹。阱热制备改用 `external.prepare`，默认 800 条轨迹，两种制备共用外层 `thermal_K`、`n_traj`。配置 `prepare` 时需给 `depth_uk`，可调 `waist_um`、`wavelength_nm`、`direction`、拟合容差 `tol` 和 Halton 起始偏移 `halton_offset`。
+
 ## 光场
 
 每个 `dynamic.waves_single` 波形可配置自己的空间参数。方向是实验室坐标下的非零矢量，引擎将其归一化。量子化轴沿实验室 (z)。
@@ -18,7 +40,11 @@
 }
 ```
 
-`kind = "uniform"` 表示平面波。高斯束使用近轴场的幅度、波前曲率和 Gouy 相位。显式写方向时，`π` 与 `σ±` 偏振需与传播方向相容。椭偏光从给定方向和偏振椭圆参数构造横向 Jones 矢量。缺省的老波形仍可调用，方向沿 (+z)。
+`kind = "uniform"` 表示平面波。高斯束使用近轴场的幅度、波前曲率和 Gouy 相位。波形的光强用 `intensity_mwcm2`。方向集中在 `space.direction`。椭偏光的 `elliptical` 只填主轴角 `theta_deg` 和椭偏角 `eps_deg`。省略方向时，π 偏振沿 +x 传播，σ± 和椭偏沿 +z 传播。
+
+TN 直接用任意方向平面波的三个一维相因子。算符对空间坐标的依赖和通道间的反冲差异共同决定张量布局。只有一个坐标需要与内态联立、且键维上限允许完整存储这份联合态时，`paired_axis` 报告该坐标。与空间项耦合的内态项一同进入 Magnus 生成元，独立的内态块用矩阵指数推进。空间修正为空时，内态的两个半步合成一次。
+
+固定高斯束的近轴复轮廓在建模时用张量列交叉插值编译，沿网格分片验证最大误差。空间因子可合并到一个 MPO，时间包络给末端的稀疏内态耦合加权。联合收缩后统一压缩，`profile_bank_actions` 记录执行次数。`max_profile_rank` 是单个轮廓的最大算符键维，`max_profile_abs_error` 是轮廓拟合的最大逐点误差，`max_profile_step_error` 是轮廓表示误差对一次局域传播的贡献上界。
 
 STIRAP 的 420 nm 光可用 `[1,0,0]`，1013 nm 光用 `[-cos(θ),sin(θ),0]` 的数值。DEX 使用同一 1013 nm 波矢。
 
@@ -26,11 +52,87 @@ STIRAP 的 420 nm 光可用 `[1,0,0]`，1013 nm 光用 `[-cos(θ),sin(θ),0]` �
 
 `dynamic.decay_index = 0` 按电偶极跃迁计算基组内分支，并用 ARC 细结构总速率计入离开基组的流失。要保留衰变级联，基组须包含对应的中间态和末态。有超精细资料的态使用已有的超精细本征态。没有超精细常数的态保留独立核自旋投影与核 Zeeman 能量。
 
-`dynamic.external.bbr_temperature_K` 控制各向同性黑体浴，`bbr_n_max` 控制其束缚态总速率的截断。辐射浴采用频率分辨的 Born–Markov 电偶极跳跃，布居与流失分别输出。处于无超精细常数能级的初态需给 `dynamic.external.initial_mI`。手动衰变的端点采用输出中的完整态名。
+`dynamic.external.bbr_temperature_K` 控制各向同性黑体浴，`solve.BBR_N_MAX` 控制其束缚态总速率的截断。辐射浴采用频率分辨的 Born–Markov 电偶极跳跃，布居与流失分别输出。处于无超精细常数能级的初态需给 `dynamic.external.initial_mI`。手动衰变的端点采用输出中的完整态名。
+
+### TN 暗段推进
+
+关光后保留当前内态振幅，用同一个事件时钟处理所有轨迹。自由运动与对角衰减可以分别推进时，正交通道按条件生存概率 \(S_n=\sum_i p_i\exp(-\Gamma_i n\Delta t)\) 抽取下一次跳跃，\(p_i\) 是时钟开始时的布居。全零辐射率给出无穷等待时间。同一能级的多个光子列需要相干叠加时，按逐步衰减得到的概率上界抽取候选时刻，只在候选点检验真实跳跃概率。发生跳跃后，根据新状态刷新时钟。事件使用原有时间格点，内部采样点沿同一条无跳跃轨迹取值。
+
+联合张量和共同反冲的轨迹可直接积分跨步动能，包括匀重力。吸收、耦合衰减或其他仍需逐步作用的算符保留原格点推进，候选时钟省去中间的抽样与重构。相邻的精确动能半步在观测与候选边界之间合并。只读布居且光子列与能级一一对应时直接取列权重。空间恒定作用与动能对易且包络恒定时也可合并整段。
+
+运行卡的 `performance` 中，`n_propagation_steps` 是各批实际状态推进次数，`n_dark_steps_skipped` 是暗段跨过的格点数，`n_dark_jump_proposals` 是候选轨迹次数，`n_fused_kinetic_kicks` 是合并的动能半步对数。`n_steps` 保留单批时间格点数的口径。
 
 ## 制备与重捕获
 
-将制备和重捕获所用高斯阱光放入单体波形列表，使用各自的峰值光强和偏振。以下配置中的场名对应波形名。静态光谱读取的是该波形的空间电场和峰值振幅。若只用某束阱光定义开关两侧的边界条件，可用方波把它设在演化时窗之外。演化时窗中的实际阱光包络仍会按原样传播。
+### TN
+
+读出用 `dynamic.external.recapture`。独立阱光填 `trap`，必填 `wavelength_nm`、`intensity_mwcm2`，可另填 `waist_um`、`direction`、`origin_um`、`phase_rad`、`pol` 和 `elliptical`。引用已有波形则填 `field`。绿线的 840 nm 重捕获阱用 `trap` 单独装配。读出阱的 Sambe 阶由 `recapture.photon_order` 控制，省略时自动选择。
+
+TN 的 `dynamic.external.gravity_m_s2` 是实验室坐标下的加速度向量，单位为 m/s²。例如 `[0, 0, -9.80665]` 表示重力沿负 z 轴，省略时取零。传播哈密顿量包含 `−m g·r`，用加速表象积分动能。读出使用传播后的实际位置和实验室系动量，制备和重捕获阱谱按各自定义的光阱计算。
+
+在 `recapture` 中选择 `phase_space: {}` 或 `bound_modes: {}`。相空间判据默认 `sharp`，也可选 `acceptance` 并单独设其 `temperature_K`，省略时使用运动初态温度。阱势插值节点数 `potential_samples` 默认 96。两种读出都将末时刻概率和标准误写成标量 `recapture_probability` 和 `recapture_stderr`。相空间另外返回 `recapture_series`。显式本征模路径按外态网格、阱哈密顿量和求解设置缓存模式，在各次运行的读出时刻计算实验室系相位。
+
+TN 相空间读出的阱哈密顿量使用演化所选的完整原子基组。每条轨迹在每个读出时刻按实验室系布居从大到小保留能级，直到达到 `recapture.phase_space.population_coverage`。默认值为 `0.999`，设为 `1` 可保留所有非零布居态。每个保留态由自身的阱势决定能否重捕获，处处排斥的态贡献零。
+
+末时刻的丢弃布居见 `recapture_omitted_population`，逐点结果见 `recapture_series.omitted_population`。该量按存活权重计算，给出这项截断导致的 RR 低估上界。截断前的完整轨迹用于计算 `sharp` 判据中的平均动量，保留布居的权重按原值累加。
+
+`bound_modes` 下集中设置指定谱窗的 `state_labels`、`anchor`，引用已有波形时的 `amplitude`，以及 `max_modes`、`edge_tolerance`、`reduction`。高级选项有 `spectral_backend`（SciPy 或 Torch），SciPy 使用的 `fft_workers`，以及 `inverse_mode`（Schur 或 Krylov）和 Krylov 的 `inverse_rtol`。报告中的 `certified_mode_floor` 根据整个离散盒的哈密顿量计算。求解器通过跨过连续谱阈值确认已覆盖束缚能窗。
+
+在 TN 的 `bound_modes` 中设置 `probability_tolerance` 可启用直接谱投影，例如 `{"probability_tolerance": 0.005}`。这个误差预算用于当前 Dirichlet 盒内的系综重捕获概率。求解器沿用指定的 `state_labels` 和束缚能窗，直接计算末态的谱权重。`recapture_projection` 返回 `lower`、`upper`、`absolute_error` 和 `tolerance_met`，`recapture_probability` 是区间中点。`max_modes`、`edge_tolerance`、`reduction` 和显式求模的求解器选项用于本征模路径。
+
+远通道和目标谱带充分分离时，直接投影自动用 Schur 补保留虚跃迁能移，只在近通道展开末态。远通道动能、投影和局域矩阵插值的误差并入概率区间。近阈值读出用同一条 Lanczos 递推计算多个能量余量下的区间，再取交集。精度仍不足时，求解器在内存允许的轨迹上用全通道复算。可在完整结果的 `error_report.bound_readout` 中查 `spectral_operator = "compact_schur"`、`probe_channels` 和 `refinement.workspace_limited_rows`。
+
+#### TN 重捕获运行示例
+
+下面的 MCP 入参模拟 Rb-87 从热制备阱释放，在重力下演化 1000 ns 后用独立的 840 nm 阱读出。示例用两条轨迹和小网格核对流程。
+
+```json
+{
+  "system": {
+    "dynamic.mode": 0,
+    "field.B_gauss": 21.7,
+    "dynamic.psi_single": ["F", 5, 0, 0.5, -2, -1010022360.279125],
+    "dynamic.time_ns": {"end": 1000, "samples": 2},
+    "dynamic.decay_index": 1,
+    "dynamic.external": {
+      "thermal_K": 0.000002,
+      "prepare": {"depth_uk": 42.4473, "waist_um": 1, "wavelength_nm": 840},
+      "gravity_m_s2": [0, -9.80665, 0],
+      "recapture": {
+        "trap": {
+          "wavelength_nm": 840,
+          "intensity_mwcm2": 343134501.6230059,
+          "waist_um": 1,
+          "direction": [0, 0, 1]
+        },
+        "photon_order": 1,
+        "bound_modes": {"probability_tolerance": 0.005}
+      }
+    }
+  },
+  "solve": {
+    "dynamic.method": "tn",
+    "groups.list": [
+      {"n": 5, "l": 0, "j": 0.5},
+      {"n": 5, "l": 1, "j": 0.5},
+      {"n": 5, "l": 1, "j": 1.5}
+    ],
+    "solve.N_XYZ": [48, 48, 48],
+    "solve.DT_NS": 8,
+    "dynamic.external": {"box_um": [-4, 4], "n_traj": 2, "seed": 7, "gpu": false}
+  }
+}
+```
+
+1. 将同一份 `system`、`solve` 传给 `query_levels`。更换静场、基组或初态时，从回执的 `key` 取身份键。直接谱投影用单一初态作为默认谱窗锚点。需要指定同一束缚阈值的多个目标时，在 `bound_modes.state_labels` 填完整态名，连通补空间仍参与阱哈密顿量。
+2. 按实验填 `dynamic.waves_single`、衰变和时序。只用于末时刻重捕获的阱光保留在 `recapture.trap`。用 `preview_run` 检查传播阶和跃迁，用 `estimate_run` 查看规模，再用 `submit_job` 提交。CUDA 求解用 `solve["dynamic.external"].gpu = true`。需要相空间对照时，将 `bound_modes` 换成 `phase_space: {"criterion": "sharp", "population_coverage": 0.999}`。
+3. `read_job(run_id)` 完成后从 `result.recapture_probability` 读末时刻概率，`recapture_stderr` 是轨迹采样标准误。相空间的内态截断界见 `recapture_omitted_population`。直接谱投影用 `recapture_projection` 的区间半宽 `absolute_error` 和 `tolerance_met` 判定求解精度。若 `tolerance_met = false`，按 `[lower, upper]` 报告当前离散模型的投影结果和实际半宽。
+4. 排查精度时查回执的 `bound_readout`。每块的 `workspace_bytes` 是常规读出工作区，`refinement.full_workspace_bytes` 是全通道精化的单轨迹估算。`workspace_limited_rows` 统计因工作区不足而保留小算符区间的轨迹。`traj_batch` 调的是传播批量，精化按实际工作区自行分批。达到 Lanczos 步数上限时也可能保留较宽区间。
+5. 用 `read_spec(run_id, split=true)` 复现输入。`submit_group` 可复用同一份 `system`、`solve`，逐点修改 `dynamic.time_ns` 和所需波形，取 `metric.path = "recapture_probability"`。检查每点的误差区间以及盒长、网格、步长、基组和轨迹采样的收敛，再比较 RR。
+
+### Grid2
+
+按波形名引用制备或读出阱时，使用该波形的空间电场和峰值振幅。若只用一束阱光定义开关两侧的边界条件，可用方波把它设在演化时窗之外。相空间读出也可用 `recapture.trap` 单独指定阱光参数。演化时窗中的实际阱光包络会按原样传播。
 
 ```json
 {

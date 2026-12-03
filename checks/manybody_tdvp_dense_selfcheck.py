@@ -55,8 +55,7 @@ def main():
     cal6, Om6, de6 = _cal(6, seed=11)
     for a in cal6['atoms']:
         a['Omega_mhz'] = 0.5
-    p = {'manybody.calib': cal6, 'dynamic.mode': 2, 'dynamic.t_max': 1.0,
-         'dynamic.npts': 2, 'manybody.want': '', 'manybody.solver': 'tdvp-dense',
+    p = {'manybody.calib': cal6, 'dynamic.mode': 2, 'dynamic.time_ns': {'end': 1.0, 'samples': 2}, 'manybody.want': '', 'manybody.solver': 'tdvp-dense',
          'manybody.psi0': 'r' + 'g' * 5, 'manybody.chi_max': 16,
          'manybody.max_step_ns': 0.5, 'manybody.want_observables': True}
     out = protocol.evolve_run(protocol.build_run(None, p))

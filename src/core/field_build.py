@@ -1,13 +1,13 @@
 # -*- coding: utf-8 -*-
-"""场构造：field / build_fields_exact + 助手。
+"""Laboratory-frame fields and their temporal coefficients."""
+from functools import partial
 
-任意波形（ArbitraryWave，无载频）的场构造**不在本模块**：见
-`evolve_twofield.arbitrary_mw_group()`（Hilbert 分解 env/φ → 两场 meta →
-hard / mixed 的 cos(φ_f(t)) 任意相位通道）。"""
 import numpy as np
+from scipy import sparse
 
 from . import static_atom as core
 from .atomic_levels import square
+from .grid_atom import dipole_matrices
 
 from .evolve_util import _POL_Q, resolve_state_idx
 
@@ -27,7 +27,7 @@ _ENV_SPAN_FALLBACK_N = Param(2001, '包络变差兜底采样点数；**仅**用�
 _lifetime_cache = {}
 
 
-def env_span(wf, t0, t1):
+def env_span(wf, t0, t1, *, fallback=True):
     """包络在**绝对时间** [t0,t1] 上的 (inf, sup)——判"是否恒常"的唯一入口。
 
     ## 为什么不能用固定点数采样（2026-09-22 修，见手册 §8.1）
@@ -54,6 +54,8 @@ def env_span(wf, t0, t1):
     分发顺序：① `wf.__self__` 是 `Wave` → `Wave.span`（带 offset，绝对时间）；
     ② `wf` 自带 `span`；③ 兜底密集采样（**不是判据**，只是没有解析答案时的近似）。
     """
+    if wf is None:
+        return 1., 1.
     t0, t1 = float(t0), float(t1)
     self_obj = getattr(wf, '__self__', None)          # Wave.waveform 是绑定方法
     fn = getattr(self_obj, 'span', None)
@@ -66,6 +68,8 @@ def env_span(wf, t0, t1):
         r = fn(t0, t1)
         if r is not None:
             return float(r[0]), float(r[1])
+    if not fallback:
+        return None
     ts = np.linspace(t0, t1, int(_ENV_SPAN_FALLBACK_N))
     vs = np.asarray(wf(ts), float)
     if vs.size == 0:
@@ -91,6 +95,8 @@ def env_feature_ns(wf, T=None):
        分辨率上限 = T/(N−1)：**窄于该分辨率的特征估不出来**（返回 None），此时
        请显式给积分器的 max_step，或改用 `Wave`（走解析路径）。
     """
+    if wf is None:
+        return None
     for obj in (getattr(wf, '__self__', None), wf):
         fn = getattr(obj, 'dt_feature_ns', None)
         if callable(fn):
@@ -171,60 +177,31 @@ def sublevel_row(s):
                 mj=s.get('mj'), mF=s.get('mF'), amps=s.get('amps'))
 
 
-def _spatial_polarization(wave, coefficients, elliptical):
-    """Rotate the Jones basis into the lab frame of the declared beam.
-
-    ⚠ 方位相位（2026-11-25 审查第 8 条修正）：球基分量在**绕 z 主动旋转 φ**
-    下是 c_q → e^{−i q φ} c_q（c_{+1} 取 e^{−iφ}、c_{−1} 取 e^{+iφ}）。
-    原实现取的是相反号（e^{+iφ} / e^{−iφ}）⇒ 不同 q 通道的相对相位随方位角
-    反向变化；两束磁子能级共同耦合到一个激发态时，"光束+偏振+原子初态一起
-    绕 z 转"不再保持不变（实测 φ=45° 时激发概率掉到 1e-32）。
-    本式与 `dipole_q` 的 ARC dme 相位约定配对；φ=0/π 时新旧式相同（全局号）。
-
-    π 偏振的横向性：不再"只在显式给了 direction 时才检查"。缺省 direction
-    是 +z，因此 π 不填方向会得到**纵向**电场——现在统一报错（与显式填 +z
-    的行为一致），不再静默产生耦合。σ± 沿 +z 仍合法（缺省即可）。
-
-    ⚠ 主轴角 θ 与方位角 φ 的**同一套约定**（2026-11-25 审查第 8 条补漏）：
-    本函数把「绕 z 的主动旋转 ψ」统一写成
-
-        c_q  →  e^{−i q ψ} c_q      （c_{+1}: e^{−iψ}；c_{−1}: e^{+iψ}）
-
-    （φ 是光束方位的旋转；α=0 时 θ 就是偏振主轴绕 z 的旋转）。
-    这个号是**由旋转不变性测试钉住**的：它必须与 `dipole_q` 的 ARC dme
-    q 相位约定配对，否则"场+原子初态一起绕 z 转"会改变激发概率。
-    而 `static_atom.elliptical_coeffs` 用的是**标准**球基（θ 方向是
-    e^{+i q θ}），所以这里喂 **−θ**：三元组的振幅因子全为实数，故
-    θ→−θ 恰好等于对 (c_{+1},c_0,c_{−1}) 取共轭，即把标准表示变成
-    本代码 d_q 所需的那一套。φ=0/π 或 θ∈{0,90°,180°} 时该变换只是
-    全局相位 ⇒ 现有 STIRAP/DEX（θ=90°）与 840nm 阱（θ=0°）逐位不变。
-    """
+def _beam_polarization(wave):
+    """Resolve the field direction and the coefficients of the lab-frame d_q."""
     from .grid_geometry import spatial_geometry
 
-    space = dict(wave.space or {})
+    declared_space = getattr(wave, 'space', None)
+    space = dict(declared_space or {})
     if wave.pol == '椭圆偏':
-        if 'direction' not in space:
-            alpha = np.deg2rad(float(elliptical.get('alpha_deg', 0.0)))
-            space['direction'] = [float(np.sin(alpha)), 0.0, float(np.cos(alpha))]
+        elliptical = wave.elliptical or {}
         direction, _, _ = spatial_geometry(space)
-        alpha = np.rad2deg(np.arccos(np.clip(direction[2], -1.0, 1.0)))
-        phi = np.arctan2(direction[1], direction[0])
-        # θ 走与 φ 同一套 z 相位约定（见 docstring：喂 −θ ⇔ 取共轭）。
-        cp, c0, cm = core.elliptical_coeffs(
-            alpha, -float(elliptical.get('theta_deg', 0.0)),
+        cp, c0, cm = core.lab_elliptical_coeffs(
+            direction, float(elliptical.get('theta_deg', 0.0)),
             float(elliptical.get('eps_deg', 0.0)))
-        coefficients = ((1, cp * np.exp(-1j * phi)), (0, c0),
-                        (-1, cm * np.exp(1j * phi)))
-    else:
-        direction, _, _ = spatial_geometry(space)     # 缺省 +z 也按同一判据
-        longitudinal = (abs(direction[2]) if wave.pol == 'π'
-                        else np.linalg.norm(direction[:2]))
-        if longitudinal > 1e-8:
-            raise ValueError(
-                '%s 场的 %s 偏振不垂直于传播方向（direction=%r）；'
-                'π 需要 direction 在 xy 平面（缺省 +z 时电场纵向），'
-                'σ± 需要 direction 沿 ±z，或改用「椭圆偏」并给椭偏角'
-                % (wave.name, wave.pol, [round(float(x), 6) for x in direction]))
+        return space, np.array([cm, c0, cp]).conj()
+
+    q = _POL_Q[wave.pol]
+    if 'direction' not in space and q == 0:
+        space['direction'] = [1.0, 0.0, 0.0]
+    direction, _, _ = spatial_geometry(space)
+    longitudinal = abs(direction[2]) if q == 0 else np.linalg.norm(direction[:2])
+    if longitudinal > 1e-8:
+        raise ValueError(
+            '%s 场的 %s 偏振不垂直于传播方向（direction=%r），请指定横向偏振'
+            % (wave.name, wave.pol, direction.tolist()))
+    coefficients = np.zeros(3, complex)
+    coefficients[q + 1] = 1.
     return space, coefficients
 
 
@@ -295,123 +272,84 @@ def field_geometry(states, f):
                 omega_L_mhz=omega_L, waveform=f['waveform'])
 
 
-def build_fields_exact(cache, states, waves, *, spatial=False):
-    """波形列表 → 第一性原理场列表（每波形一个全偶极耦合算符）。
+def coupling_matrix(field):
+    """Positive-frequency coupling in MHz, with rows final and columns initial."""
+    matrix = field.get('A_plus')
+    matrix = field['A'] if matrix is None else matrix
+    return matrix.astype(complex, copy=False) if sparse.issparse(matrix) else np.asarray(matrix, complex)
 
-    每个波形 (freq, intensity, pol, envelope) → A[i,j] = 峰值光强下该对的
-    Rabi 频率 Ω_ij = core.rabi_mhz（MHz，Ω/2π 周频约定：Sambe 子空间耦合取
-    Ω/2，共振布居振荡 sin²(π·Ω_MHz·t_µs)，π 脉冲 = 1/(2Ω) µs，与实验界
-    面 Rabi 定义一致），含选择定则；**全部**偶极允许对都进耦合矩阵——
-    远失谐对的效应由精确传播自动给出，不存在近/远分流边界，也不注入
-    任何静态能移。
+
+def fixed_position_fields(fields, position_um=(0., 0., 0.)):
+    """Evaluate the lab-frame beams at an atom's fixed position."""
+    from .grid_geometry import field_profile
+
+    grid = {axis: np.array([coordinate]) for axis, coordinate in zip('xyz', position_um)}
+    evaluated = []
+    for field in fields:
+        if field.get('space'):
+            profile = np.asarray(field_profile(field, grid)).item()
+            field = dict(field, A_plus=coupling_matrix(field) * profile, space=None)
+        evaluated.append(field)
+    return evaluated
+
+
+def harmonic_components(matrix):
+    """Hermitian coefficients of cos(ωt) and sin(ωt) for an exp(-iωt) drive."""
+    adjoint = matrix.conj().T
+    return 0.5 * (matrix + adjoint), -0.5j * (matrix - adjoint)
+
+
+def _direct_fields(wave, matrix):
+    """A sampled drive has temporal coefficients on a uniform spatial mode."""
+    from scipy.signal import hilbert
+
+    time = wave.t_ns + wave.offset_ns
+    common = dict(kind='direct', omega_L_mhz=0., label=wave.name,
+                  edges_ns=tuple(time), space=None)
+    cosine, sine = harmonic_components(matrix)
+    terms = [dict(common, A_plus=cosine, waveform=wave.waveform)]
+    if np.any(sine):
+        quadrature = partial(np.interp, xp=time, fp=hilbert(wave.amp).imag, left=0., right=0.)
+        quadrature.dt_feature_ns = wave.dt_min_ns
+        terms.append(dict(common, A_plus=sine, waveform=quadrature))
+    return terms
+
+
+def build_fields_exact(cache, states, waves, *, spatial=False):
+    """Build complete electric-dipole drives in the same lab frame for all solvers.
+
+    A_plus is the peak Rabi matrix. The Hamiltonian contains half of A_plus
+    times the complex field phase, plus its adjoint. The spatial keyword is
+    accepted for callers of the former spatial builder.
     """
     out = []
-    N = len(states)
-    for w in waves:
-        # 显式标定的 A_plus（实验耦合，如绿线 6P3/2<->60S）：原样用，
-        # 跳过第一性原理偶极计算。这对基组里算不出偶极元的跃迁是唯一途径。
-        _ap = getattr(w, 'a_plus', None)
-        if _ap is not None:
-            A_plus = np.asarray(_ap, complex)
-            if A_plus.shape != (N, N):
-                raise ValueError(
-                    'wave %r 的 a_plus 形状 %s 与基组 %d 态不符'
-                    % (w.name, A_plus.shape, N))
-            if not np.any(A_plus):
-                continue
-            out.append(dict(kind='exact', A=np.abs(A_plus), A_plus=A_plus,
-                            omega_L_mhz=float(w.freq_mhz), waveform=w.waveform,
-                            label=w.name, intensity_mwcm2=w.intensity_mwcm2,
-                            pol=w.pol, elliptical=getattr(w, 'elliptical', None),
-                            space=getattr(w, 'space', None),
-                            edges_ns=w.time_edges()))
-            continue
-        if getattr(w, 'kind', None) == 'arb':
-            raise ValueError(
-                'build_fields_exact（sambe / mixed 的 kind="exact" 场）不支持'
-                '任意波形——其扩展空间需要**单一载频**，而任意波形无载频概念。'
-                '请把该文件按「场幅包络」导入（Wave + 载频，三引擎全支持），'
-                '或改用「完整驱动」（经 arbitrary_mw_group 走 hard 任意相位路径）。')
-        # 偏振 → 球基复系数。旧版只取单个 q，于是 '椭圆偏' 落进
-        # `_POL_Q.get(..., 0)` 的默认值 0 = **静默按 π 算**（错的）；现在
-        # 椭圆偏走 (c₊d₊ + c₀d₀ + c₋d₋) 的相干幅度，与光场行同一套系数。
-        ell = getattr(w, 'elliptical', None)
-        if w.pol == '椭圆偏':
-            if not ell:
-                # 缺参数时补齐为 (0,0,0) = x 线偏。旧版是 q 默认 0 → 静默按
-                # **π** 算（错的）；这里走真正的椭偏系数路径。**不 raise**：
-                # 本函数会在 Qt 槽内被调用，异常 = qFatal = 进程崩溃。
-                ell = dict(alpha_deg=0.0, theta_deg=0.0, eps_deg=0.0)
-            ell = dict(ell)
-            # θ 走与空间分支**同一套** z 相位约定（见 _spatial_polarization：
-            # 喂 −θ ⇔ 对三元组取共轭，配 `dipole_amplitude` 的 dme q 约定）。
-            # 单 q 对或 θ∈{0,90°} 时只是全局相位 ⇒ 现有配置逐位不变。
-            cp, c0, cm = core.elliptical_coeffs(
-                float(ell.get('alpha_deg', 0.0)),
-                -float(ell.get('theta_deg', 0.0)),
-                float(ell.get('eps_deg', 0.0)))
-            _qs = ((1, cp), (0, c0), (-1, cm))
+    dipoles = None
+    n = len(states)
+    for wave in waves:
+        calibrated = getattr(wave, 'a_plus', None)
+        if calibrated is None:
+            space, coefficients = _beam_polarization(wave)
+            if dipoles is None:
+                dipoles = dipole_matrices(cache, states)
+            factor = -core.rabi_mhz(1., core.field_e0_sq(wave.intensity_mwcm2))
+            matrix = factor * np.einsum('q,qij->ij', coefficients, dipoles)
         else:
-            _qs = ((_POL_Q.get(w.pol, 0), 1.0 + 0.0j),)
-        E0_sq = core.field_e0_sq(float(w.intensity_mwcm2))
-        if spatial:
-            from .grid_atom import dipole_q
-
-            space, _qs = _spatial_polarization(w, _qs, ell)
-            coeffs = np.zeros(3, complex)
-            for q, value in _qs:
-                coeffs[q + 1] = value
-            A_plus = np.zeros((N, N), complex)
-            factor = -core.rabi_mhz(1.0, E0_sq)
-            for i, first in enumerate(states):
-                for j in range(i + 1, N):
-                    # 与 mixed（非 spatial）装配统一：按**索引顺序** i<j 定
-                    # lower/upper，不按能量排序。dipole_q 内部 q=mj_upper-mj_lower
-                    # 由索引先后定 q 的符号；按能量排序会让同一束 σ± 连到
-                    # 相反 mJ 的里德堡伙伴（60S 连 +1.5 而非 -1.5），与 mixed
-                    # 的 dipole_amplitude 约定冲突。
-                    # dipole_q(lower=states[i], upper=states[j]) 返回
-                    # <states[j]|d_q|states[i]>：i 是初态、j 是末态。A_plus 的
-                    # 行=末态、列=初态（与 _assemble_grid_fields 的 raising
-                    # 约定一致），故 (coeffs@dipole) 放 [j, i]。
-                    dipole = dipole_q(cache, states[i], states[j])
-                    # 与 mixed 统一：单一 q（由偏振 coeffs 给定）的耦合，
-                    # 对称填入两个方向。grid 引擎的 kron(raising,·) + mH
-                    # 只需一个方向；这里对称填保证 A=np.abs(A_plus) 与
-                    # mixed 的 A 逐位一致，不再从 reverse 生出相反 q 的耦合。
-                    val = factor * (coeffs @ dipole)
-                    A_plus[j, i] = val
-                    A_plus[i, j] = val
-            if not np.any(A_plus):
-                continue
-            out.append(dict(kind='exact', A=np.abs(A_plus), A_plus=A_plus,
-                            omega_L_mhz=float(w.freq_mhz), waveform=w.waveform,
-                            label=w.name, intensity_mwcm2=w.intensity_mwcm2,
-                            pol=w.pol, elliptical=ell, space=space,
-                            edges_ns=w.time_edges()))
+            space = wave.space
+            matrix = np.asarray(calibrated, complex)
+        if matrix.shape != (n, n) or not np.all(np.isfinite(matrix)):
+            raise ValueError('wave %r 的耦合矩阵须为有限的 %d × %d 矩阵' % (wave.name, n, n))
+        if not np.any(matrix):
             continue
-        A = np.zeros((N, N))
-        for i in range(N):
-            ri = sublevel_row(states[i])
-            for j in range(i + 1, N):
-                rj = sublevel_row(states[j])
-                d = 0.0 + 0.0j
-                for _q, _c in _qs:
-                    if abs(_c) > 1e-12:
-                        d += _c * core.dipole_amplitude(cache, ri, rj, _q)
-                if abs(d) < 1e-12:
-                    continue
-                A[i, j] = A[j, i] = core.rabi_mhz(abs(d), E0_sq)
-        if not np.any(A != 0.0):
-            continue                       # 该偏振下无任何耦合 → 无效场
-        out.append({'kind': 'exact', 'A': A,
-                    'omega_L_mhz': float(w.freq_mhz),
-                    'waveform': w.waveform,
-                    'label': getattr(w, 'name', '波'),
-                    'intensity_mwcm2': float(w.intensity_mwcm2),
-                    'pol': w.pol, 'elliptical': ell,
-                    # 空间强度分布（内态引擎忽略；外态 grid 引擎消费）
-                    'space': getattr(w, 'space', None)})
+        if getattr(wave, 'kind', None) == 'arb':
+            out.extend(_direct_fields(wave, matrix))
+            continue
+        frequency = float(wave.freq_mhz)
+        if not np.isfinite(frequency) or frequency <= 0.:
+            raise ValueError('场载频须为有限正数')
+        out.append(dict(kind='exact', A_plus=matrix, omega_L_mhz=frequency,
+                        waveform=wave.waveform, label=wave.name, intensity_mwcm2=wave.intensity_mwcm2,
+                        pol=wave.pol, elliptical=wave.elliptical, space=space,
+                        edges_ns=wave.time_edges()))
     return out
 
 
@@ -450,15 +388,17 @@ def build_field_loss(cache, states, fields, decays, spec):
     near = float(spec.get('near_cutoff_mhz', 5000.0))
     N = len(states)
     cfg = FieldLossConfig(N)
-    dec_from = {int(resolve_state_idx(states, d['from']))
-                for d in (decays or []) if d.get('to') is None}
+    dec_from = {int(resolve_state_idx(states, d['from'])) for d in (decays or [])
+                if d['gamma_mhz'] > 0. and d.get('to') != d['from']}
 
     def out_rate(k):                              # 伙伴离基组率（双计后）
         return 0.0 if k in dec_from else _state_gamma_leaving_mhz(cache, states[k])
 
     for f in (fields or []):
-        A = np.asarray(f.get('A'), float)
-        if A.shape != (N, N):
+        if f.get('kind') == 'direct':
+            continue
+        amplitude = abs(coupling_matrix(f))
+        if amplitude.shape != (N, N):
             continue
         wL = float(f.get('omega_L_mhz', 0.0))
         env = f.get('waveform')
@@ -466,7 +406,7 @@ def build_field_loss(cache, states, fields, decays, spec):
             continue
         for i in range(N):
             for j in range(i + 1, N):
-                Om = abs(float(A[i, j]))
+                Om = max(amplitude[i, j], amplitude[j, i])
                 if Om <= 0.0:
                     continue
                 det = abs(float(states[j]['E_mhz'])
@@ -551,15 +491,15 @@ def arb_applicability(cache, states, wave, t_end_ns=None):
     return warns
 
 
-def _validate_fields(fields):
+def _validate_fields(fields, *, direct=False):
     N = None
     for f in fields:
-        if (f or {}).get('kind') != 'exact':
+        if (f or {}).get('kind') not in (('exact', 'direct') if direct else ('exact',)):
             raise ValueError(
                 "method='exact' 要求场为 kind='exact'（由 "
                 'build_fields_exact 构造）——不消费 multi 场（其近/远分流'
                 '与静态 AC 注入与第一性模型冲突）。')
-        A = np.asarray(f['A'], float)
+        A = coupling_matrix(f)
         if N is None:
             N = A.shape[0]
         if A.shape != (N, N):
@@ -568,22 +508,22 @@ def _validate_fields(fields):
 
 
 def group_by_freq(fields):
-    """相异载频分组（相对差 ≤1e-9 视为同频，共享一个光子维）。"""
-    groups = []
-    for f in fields:
-        w = float(f['omega_L_mhz'])
-        hit = None
-        for g in groups:
-            if abs(g['omega_mhz'] - w) <= 1e-9 * max(abs(w), 1.0):
-                hit = g
-                break
-        if hit is None:
-            hit = dict(omega_mhz=w, As=[], envs=[], labels=[])
-            groups.append(hit)
-        hit['As'].append(np.asarray(f['A'], float))
-        hit['envs'].append(f['waveform'])
-        hit['labels'].append(f.get('label', ''))
-    return groups
+    """Share a photon axis only for equal carriers and retain each beam separately."""
+    groups = {}
+    for field in fields:
+        frequency = float(field['omega_L_mhz'])
+        if field.get('kind') == 'direct':
+            if frequency != 0.:
+                raise ValueError('完整时域场须使用零载频')
+        elif not np.isfinite(frequency) or frequency < 0.:
+            raise ValueError('场载频须为有限非负数')
+        group = groups.setdefault(
+            frequency, dict(omega_mhz=frequency, As=[], envs=[], labels=[], fields=[]))
+        group['As'].append(coupling_matrix(field))
+        group['envs'].append(field.get('waveform'))
+        group['labels'].append(field.get('label', ''))
+        group['fields'].append(field)
+    return list(groups.values())
 
 
 def field(g, e, omega0_mhz=1.0, waveform=None, detune_mhz=0.0):

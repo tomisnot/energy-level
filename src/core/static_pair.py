@@ -32,6 +32,7 @@ from collections import OrderedDict
 from scipy.constants import physical_constants as pc
 import scipy.sparse as sp
 from . import static_atom as core
+from .grid_atom import dipole_matrices
 
 from .static_atom import RYDBERG_N_MIN
 from .param import Param      # 就地参数声明（值+元数据同处；registry 扫出全表）
@@ -89,7 +90,7 @@ def _single_fp(single):
     for s in single:
         amps = s.get('amps')
         fp.append((s['n'], s['l'], s['j'], s['kind'], s.get('mj'),
-                   s.get('mF'), round(s['E_mhz'], 6),
+                   s.get('mF'), s.get('mI'), round(s['E_mhz'], 6),
                    None if amps is None else
                    tuple(sorted(amps.items(), key=lambda kv: float(kv[0])))))
     return tuple(fp)
@@ -195,22 +196,24 @@ def _dipole_sparse(cache, single, q, progress=None):
     return D
 
 
-def _vdd_tensor(theta_deg, phi_deg):
-    """偶极-偶极张量 T（球基 q,q'∈{+1,0,-1}）：V=(1/R³)Σ_qq' d1q T_qq' d2q'。
+def _lab_dipoles(cache, single, progress=None):
+    """Lab-frame spherical dipoles in the same bra/ket order as the drives."""
+    key = (type(cache.atom), _single_fp(single))
+    result = _DIPOLE_CACHE.get(key)
+    if result is None:
+        matrices = dipole_matrices(cache, single, progress)
+        result = {q: sp.csr_matrix(matrix) for q, matrix in zip((-1, 0, 1), matrices)}
+        _DIPOLE_CACHE.put(key, result)
+    return result
 
-    T_qq' = e_q^T (1 − 3 n n^T) e_q'，n=(sinθcosφ,sinθsinφ,cosθ) 为两原子连线方向；
-    e_{+1}=−(x+iy)/√2, e_0=z, e_{−1}=(x−iy)/√2。θ=0 退化为
-    T_{+1,−1}=T_{−1,+1}=−1、T_{00}=−2（其余 0）。
-    """
+
+def _vdd_tensor(theta_deg, phi_deg):
+    """Cartesian dipole kernel in the spherical operator basis."""
     th, ph = np.deg2rad(theta_deg), np.deg2rad(phi_deg)
     n = np.array([np.sin(th) * np.cos(ph), np.sin(th) * np.sin(ph), np.cos(th)])
     G = np.eye(3) - 3.0 * np.outer(n, n)
-    E = _VDD_SPHERICAL_BASIS
-    T = np.empty((3, 3), complex)
-    for a in range(3):
-        for b in range(3):
-            T[a, b] = E[a] @ G @ E[b]
-    return T
+    basis = _VDD_SPHERICAL_BASIS
+    return basis @ G @ basis.T
 
 
 def vdd_sparse(cache, single, R_um, theta_deg=0.0, phi_deg=0.0,
@@ -218,23 +221,19 @@ def vdd_sparse(cache, single, R_um, theta_deg=0.0, phi_deg=0.0,
     """偶极-偶极相互作用稀疏矩阵（MHz），pair 基为笛卡尔积 k=i*N+j。
 
     几何：间距 R，两原子连线方向 n=(θ,φ)（θ=0 → 沿 z 轴）。
-    V[k,k2] = (1/R³) Σ_qq' T_qq' ⟨i2|d_q|i⟩⟨j2|d_q'|j⟩  （k=(i,j), k2=(i2,j2)）
+    V[k2,k] = (1/R³) Σ_qq' T_qq' ⟨i2|d_q|i⟩⟨j2|d_q'|j⟩  （k=(i,j), k2=(i2,j2)）
 
     progress：可选 callable(frac 0..1)——偶极矩阵构建占 0..0.6（逐行）、
     张量收缩占 0.6..1.0；供 GUI 在主线程预处理期间泵进度对话框（t72）。
     缓存命中时直接返回、不回调。
     """
-    key = (_single_fp(single), _r(R_um), _r(theta_deg), _r(phi_deg))
+    key = (type(cache.atom), _single_fp(single), _r(R_um), _r(theta_deg), _r(phi_deg))
     hit = _VDD_CACHE.get(key)
     if hit is not None:
         return hit
-    N = len(single)
-    D = {}
-    for qi, q in enumerate((-1, 0, 1)):
-        cb = ((lambda f, _qi=qi: progress((f + _qi) / 3.0 * 0.6))
-              if progress is not None else None)
-        D[q] = _dipole_sparse(cache, single, q, progress=cb)
-    T = _vdd_tensor(theta_deg, phi_deg)
+    scale_progress = (lambda fraction: progress(.6 * fraction)) if progress is not None else None
+    D = _lab_dipoles(cache, single, scale_progress)
+    T = _vdd_tensor(theta_deg, phi_deg).conj()
     qs = (1, 0, -1)
     V = None
     done = 0

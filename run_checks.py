@@ -42,6 +42,7 @@ CORE = {
     'evolve_exact_selfcheck.py',
     'evolve_exact_pair_selfcheck.py',
     'evolve_dissipative_selfcheck.py',
+    'tn_fast_paths_selfcheck.py',
     'two_field_pair_selfcheck.py',
     'pair_evolve_selfcheck.py',
     'mixed_nolight_selfcheck.py',
@@ -127,6 +128,7 @@ SMOKE = {
 
 #: 改动路径 → 需要展开的判据（前缀匹配）。命中不到就退回 SMOKE。
 AFFECTED = (
+    ('src/core/tn/', ('tn_fast_paths',)),
     ('src/core/manybody/results.py',
      ('manybody_integration', 'run_visualization', 'manybody_tdvp_dense')),
     ('src/core/manybody/runtime.py',

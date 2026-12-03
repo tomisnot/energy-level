@@ -1,15 +1,5 @@
 # -*- coding: utf-8 -*-
-"""`runspec` 的接口契约：**缺键/非法值不静默兜底**（与 `resolve_psi` 同一纪律）。
-
-背景（2026-09-18 审查实测）：`p.get(key) or 默认` 把"键不存在"和"值就是默认"
-混成一件事 ⇒ 键名打错就静默跑一个空演化。实测过的三个洞：
-
-  ① `dynamic.t_max` 缺失 → t 网格跨度 **0 ns**（看起来跑成功了）
-  ② `dynamic.npts`  缺失 → **2 点**（跨度对、分辨率塌）
-  ③ `dynamic.decay_index=7` → 静默**无衰变**
-
-`check_run` 抓不到① ②（`max(npts,2)` 保证 `len(t) ≥ 2`）。
-"""
+"""RunSpec rejects missing and invalid configurations."""
 import os
 import sys
 
@@ -30,7 +20,7 @@ _st = RS.build_states(cache, GROUPS, 21.7, 0.0)
 BASE = {'groups.list': GROUPS,
         'field.B_gauss': 21.7, 'field.E_vpcm': 0.0,
         'dynamic.mode': 0, 'dynamic.method': 'mixed',
-        'dynamic.t_max': 100.0, 'dynamic.npts': 101,
+        'dynamic.time_ns': {'end': 100.0, 'samples': 101},
         'dynamic.psi_single': state_key(_st[0]), 'dynamic.decay_index': 1}
 
 
@@ -46,18 +36,19 @@ def raises(patch):
 
 
 # ---------------- A. 必填键缺失/打错 → 报错 ----------------
-bad_t, msg_t = raises({'dynamic.t_max': None})
-bad_t2, _ = raises({'dynamic.tmax': 100.0, 'dynamic.t_max': None})
-bad_n, msg_n = raises({'dynamic.npts': None})
-bad_zero, msg_zero = raises({'dynamic.t_max': 0.0})
-bad_one, _ = raises({'dynamic.npts': 1})
+bad_t, msg_t = raises({'dynamic.time_ns': None})
+bad_old, _ = raises({'dynamic.t_max': 100., 'dynamic.npts': 101})
+bad_zero, _ = raises({'dynamic.time_ns': {'end': 0.}})
+bad_one, _ = raises({'dynamic.time_ns': {'end': 10., 'samples': 1}})
+bad_float, _ = raises({'dynamic.time_ns': {'end': 10., 'samples': 2.5}})
+bad_order, _ = raises({'dynamic.time_ns': [0., 5., 4.]})
+bad_start, _ = raises({'dynamic.time_ns': [1., 5.]})
 C.group('A 必填键缺失/非法 → 报错（不静默跑空演化）', [
-    ('t_max 缺失 → 报错', bad_t),
-    ('t_max 键名打错（dynamic.tmax）→ 报错', bad_t2),
-    ('npts 缺失 → 报错', bad_n),
-    ('t_max = 0 → 报错（0 ns 演化没意义）', bad_zero),
-    ('npts = 1 → 报错（网格 < 2 点）', bad_one),
-    ('报错信息点名键名', 'dynamic.t_max' in msg_t),
+    ('时间轴缺失 → 报错', bad_t and 'dynamic.time_ns' in msg_t),
+    ('退役键与新键混用 → 报错', bad_old),
+    ('结束时刻必须为正', bad_zero),
+    ('采样点数必须为大于等于 2 的整数', bad_one and bad_float),
+    ('显式时刻必须从 0 开始严格递增', bad_start and bad_order),
 ])
 
 # ---------------- B. 非法 decay_index → 报错 ----------------
@@ -81,11 +72,14 @@ C.group('C 未知 method → 报错（不静默改道）', [
 
 # ---------------- D. 合法快照的回归 ----------------
 run = RS.build_run(cache, BASE, vdd=False)
-res_ok = (len(run['t']) == 101 and abs(float(run['t'][-1]) - 100.0) < 1e-9
-          and run['method'] == 'mixed' and not run['two_body'])
+explicit = [0., 1., 1.5, 100.]
+run_explicit = RS.build_run(cache, {**BASE, 'dynamic.time_ns': explicit}, vdd=False)
+endpoints = RS.build_run(cache, {**BASE, 'dynamic.time_ns': {'end': 100.}}, vdd=False)
 C.group('D 合法快照不受影响（回归）', [
     ('t 网格 101 点、跨度 100 ns', len(run['t']) == 101
      and abs(float(run['t'][-1]) - 100.0) < 1e-9),
+    ('原样传递不等距的采样时刻', run_explicit['t'].tolist() == explicit),
+    ('省略 samples 时取两个端点', endpoints['t'].tolist() == [0., 100.]),
     ('method / two_body 正确', run['method'] == 'mixed' and not run['two_body']),
     ('warnings 里没有"已忽略"（本快照不该有）',
      not any('已忽略' in str(w) for w in run['warnings'])),

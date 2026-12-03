@@ -79,8 +79,22 @@ def photon_geometry(E, groups, Ms):
     # 中央光子块（各组量子数 n=0，即中心化索引 M_g）：物理态嵌入位置
     p_center = sum(Mg * st for Mg, st in zip(Ms, strides))
     return dict(P=P, dim=n_phys * P, strides=strides, nvecs=nvecs,
+                carrier_mhz=tuple(g['omega_mhz'] for g in groups),
                 diag=diag, nphase=nphase, p_center=p_center, Ms=Ms,
                 Ds=Ds, _idx=np.arange(P))
+
+
+def photon_raising(geometry, carrier):
+    """Sparse step n_g → n_g + 1 in the common column ordering."""
+    p = geometry['P']
+    source = np.flatnonzero(geometry['nvecs'][carrier] < 2 * geometry['Ms'][carrier])
+    target = source + geometry['strides'][carrier]
+    return sp.csr_matrix((np.ones(len(source)), (target, source)), shape=(p, p))
+
+
+def lift_carrier(raising, matrix):
+    """Positive-frequency term in Sambe space, including the Rabi factor 1/2."""
+    return sp.kron(raising, 0.5 * sp.csr_matrix(matrix, dtype=complex), format='csr')
 
 
 class SambeSetup:
@@ -144,32 +158,16 @@ class SambeSetup:
         if static_sp is not None:
             K_static = (K_static + static_sp).tocsr()
         self.K_static = realify(K_static)
-        # 逐组逐波形光子邻接耦合：kron(T_g, ·5·K) + kron(T_gᵀ, ·5·Kᵀ)
-        # （T_g = n→n+1 光子位移 0/1 矩阵；每矩阵元恰一个贡献源）
-        idx = geo['_idx']
         self.Kc_ext = []
         self._group_active = []
         for gi, g in enumerate(groups):
             mats = _group_mats(g)
-            stride = self.strides[gi]
-            Dg = self.Ds[gi]
-            rs, cs = [], []
-            for s in range(Dg - 1):
-                p_src = idx[(idx // stride) % Dg == s]
-                rs.append(p_src + stride)
-                cs.append(p_src)
-            T = sp.coo_matrix(
-                (np.ones(np.concatenate(rs).size),
-                 (np.concatenate(rs), np.concatenate(cs))),
-                shape=(self.P, self.P)).tocsr()
+            raising = photon_raising(geo, gi)
             wl = []
             any_nz = False
             for K in mats:
-                Ksp = (K if sp.issparse(K)
-                       else sp.csr_matrix(np.asarray(K, float)))
-                Kh = 0.5 * Ksp.astype(complex)
-                Kcw = realify(
-                    (sp.kron(T, Kh) + sp.kron(T.T, Kh.T)).tocsr())
+                plus = lift_carrier(raising, K)
+                Kcw = realify(plus + plus.getH())
                 wl.append(Kcw)
                 any_nz = any_nz or (Kcw.nnz > 0)
             self.Kc_ext.append(wl)
@@ -560,20 +558,13 @@ def _group_res_peak(g, E_mhz, bw_mhz):
 
     离共振 Rydberg-Rydberg 巨矩阵元（60S↔60P 在光学频 Ω~19 GHz，|ΔE−ω|~295 THz）
     被排除——其物理贡献为二阶微扰，光子块阶数只由共振对决定。"""
-    if E_mhz is None:
-        return max(float(np.abs(A).max()) for A in g['As'])
-    E = np.asarray(E_mhz, float)
-    peak = 0.0
-    for A in g['As']:
-        Anz = np.abs(A) > 1e-12
-        rows, cols = np.nonzero(Anz)
-        if rows.size == 0:
-            continue
-        det = np.abs((E[rows] - E[cols]) - g['omega_mhz'])
-        m = det < bw_mhz
-        if m.any():
-            peak = max(peak, float(np.abs(A[rows[m], cols[m]]).max()))
-    return peak
+    matrix = _group_coupling_peak(g)
+    magnitude = matrix.data
+    if E_mhz is not None:
+        E = np.asarray(E_mhz, float)
+        detuning = E[matrix.row] - E[matrix.col] - g['omega_mhz']
+        magnitude = magnitude[np.abs(detuning) < bw_mhz]
+    return float(magnitude.max(initial=0.))
 
 
 def _m_analytic(groups, tol, E_mhz=None):
@@ -626,8 +617,8 @@ def _m_analytic(groups, tol, E_mhz=None):
 #     项。判定显著：S ≥ θ·Ω_res（相对相干驱动是 O(1) 失谐），或两光子相位
 #     2·S·CONV·T ≥ 1 rad（STIRAP 对两光子失谐的敏感度是 1/T 级，远小于 Ω_res）
 #     ⇒ 两光子共振被整体推走 ⇒ M 至少要 2。
-#     前置条件：这对里至少一个态在"可达集"内（从初态出发、经各载频近共振步
-#     能走到的态）——否则它根本不参与动力学，不许报（否则普通基组会被误拦）。
+#     前置条件：同一载频的近共振链能到达触及截断边界的带边态。仅在中心块
+#     可达时，M=1 已包含该态的两个一阶虚跃迁方向。
 # 达到判据的 M 若已由探针/用户给出，就照常算（"算得对"）；否则**报错**
 # （"算不了"），绝不自动升 M——升阶会静默变慢/爆维（扇区数 Π(2M_g+1)）。
 _M_CHAIN_ETA = 2.0      # 单步"有效共振"判据：|δ| ≤ η·Ω（η=2 ⇒ 转移效率 ≥1/5）
@@ -643,6 +634,26 @@ class PhotonBlockOrderError(ValueError):
     """光子块阶数不足：检测到需要更大 M 的谱结构，而当前 M 会静默截断它。"""
 
 
+def resolve_photon_orders(energies, groups, order, *, initial=None, duration=None, tol=1e-6):
+    """Validate the same photon truncation for the point and spatial solvers."""
+    if order is None:
+        orders = _m_analytic(groups, tol, energies)
+    elif np.isscalar(order):
+        orders = [int(order)] * len(groups)
+    else:
+        orders = [int(m) for m in order]
+    if len(orders) != len(groups) or any(m < 1 for m in orders):
+        raise ValueError('M 须为正整数或每个载频一个正阶数')
+    if initial is None:
+        initial = np.ones(len(energies))
+    required, info = _required_blocks(energies, groups, initial, T=duration)
+    for group, need, have, detail in zip(groups, required, orders, info):
+        if have < need:
+            raise PhotonBlockOrderError('载频 %s MHz 需要 M >= %d，当前 M=%d。证据：%s'
+                                        % (group['omega_mhz'], need, have, detail))
+    return orders
+
+
 def _cap_violation_message(ks, kinfo):
     """所需阶数超过 `_M_MAX`：不是"慢/费内存"，是根本表示不了。"""
     kmax = max(ks)
@@ -655,69 +666,31 @@ def _cap_violation_message(ks, kinfo):
             f'k_dress={inf["k_dress"]}）' for inf in kinfo))
 
 
-def _coupling_entries(g, n):
-    """组内非零耦合（上三角）：(I, J, Ω)，Ω = max_w |A_w[i,j]|（MHz）。
-
-    dense/sparse 通用：
-      · 单体：A 是 N×N 稠密 → 向量化 `np.maximum`（对称化后取上三角）；
-      · 两体：K2_w 是 N²×N² **稀疏** → 只遍历非零，**绝不 densify**
-        （N=100 时 N²×N² 稠密矩阵要 800 MB）。这一条让同一判据能用在两体。
-    """
-    mats = _group_mats(g)
-    if not mats:
-        return (np.zeros(0, int), np.zeros(0, int), np.zeros(0.0))
-    if all(not sp.issparse(A) for A in mats):
-        acc = np.zeros((n, n))
-        for A in mats:
-            arr = np.abs(np.asarray(A))
-            acc = np.maximum(acc, np.maximum(arr, arr.T))   # 对称化（厄米）
-        I, J = np.nonzero(np.triu(acc, 1))
-        return (I.astype(int), J.astype(int), acc[I, J])
-    best = {}
-    for A in mats:
-        coo = (A if sp.issparse(A)
-               else sp.csr_matrix(A)).tocoo()
-        for i, j, v in zip(np.asarray(coo.row, int), np.asarray(coo.col, int),
-                           np.abs(coo.data)):
-            if i == j or v <= 0.0:
-                continue
-            key = (int(i), int(j)) if i < j else (int(j), int(i))
-            if v > best.get(key, 0.0):
-                best[key] = float(v)
-    if not best:
-        return (np.zeros(0, int), np.zeros(0, int), np.zeros(0.0))
-    keys = list(best)
-    return (np.array([k[0] for k in keys], int),
-            np.array([k[1] for k in keys], int),
-            np.array([best[k] for k in keys], float))
+def _group_coupling_peak(group):
+    """Magnitude of each directed positive-frequency entry across the beams."""
+    peak = None
+    for matrix in _group_mats(group):
+        magnitude = abs(sp.csr_matrix(matrix))
+        peak = magnitude if peak is None else peak.maximum(magnitude)
+    return sp.coo_matrix((0, 0)) if peak is None else peak.tocoo()
 
 
 def _resonant_edges(E, g, eta=_M_CHAIN_ETA):
     """近共振单步 (i,j,s)：|E_j−E_i−s·ω| ≤ η·Ω_ij（s=±1 为块偏移）。
 
-    返回 (edges, entries, ores)：edges=(i,j,s) 有向（光子块沿 s 走一格）；
-    entries=(I,J,Ω) 上三角（供判据 B 用）；ores=参与近共振步的最大 Ω。
+    返回有向共振边、逐边峰值耦合及近共振步的最大 Ω。
     判据用 Ω 的峰值（不看包络时刻），偏保守（此刻包络为 0 的边也算）。
     """
     E = np.asarray(E, float).ravel()
     w = float(g['omega_mhz'])
-    I, J, Om = _coupling_entries(g, E.size)
+    matrix = _group_coupling_peak(g)
+    detuning = E[matrix.row] - E[matrix.col] - w
+    resonant = (matrix.data > 0.) & (np.abs(detuning) <= eta * matrix.data)
     edges = []
-    ores = 0.0
-    for i, j, om in zip(I, J, Om):
-        d = float(E[j] - E[i])
-        hit = False
-        if abs(d - w) <= eta * om:
-            edges.append((int(i), int(j), 1))
-            edges.append((int(j), int(i), -1))
-            hit = True
-        if abs(d + w) <= eta * om:
-            edges.append((int(i), int(j), -1))
-            edges.append((int(j), int(i), 1))
-            hit = True
-        if hit:
-            ores = max(ores, float(om))
-    return edges, (I, J, Om), ores
+    for target, source in zip(matrix.row[resonant], matrix.col[resonant]):
+        edges.extend(((int(source), int(target), 1), (int(target), int(source), -1)))
+    ores = float(matrix.data[resonant].max(initial=0.))
+    return edges, matrix, ores
 
 
 def _required_blocks(E, groups, psi0, labels=None, T=None):
@@ -752,7 +725,7 @@ def _required_blocks(E, groups, psi0, labels=None, T=None):
                     changed = True
     ks, info = [], []
     for gi, g in enumerate(groups):
-        edges, (Ie, Je, Oe), ores = per_g[gi]
+        edges, matrix, ores = per_g[gi]
         w = float(g['omega_mhz'])
         outs = [[] for _ in range(n)]
         for (i, j, s) in edges:
@@ -804,23 +777,16 @@ def _required_blocks(E, groups, psi0, labels=None, T=None):
                     path.append(cur[0])
                 path.reverse()
                 frontier = path
-        # 判据 B：近简并强耦合对（同块带的伙伴）
-        # 对任意对 (j,p)：|E_p−E_j| ≤ ω/2（两态同属块 0 带，±1 块上是彼此的
-        # "反向伙伴"）。M=1 只留 |n|≤1：块 0 上的成对抵消还在，但两态的 ±1
-        # 分量各自需要的 ±2 伙伴被截 ⇒ 单边二阶移 (Ω/2)²/|δ| 无对照项。
-        # δ 取该对到载频的最小失谐（|Δ∓ω|）；本步若仍"有效共振"则归判据 A。
-        # 驱动尺度 Ω_res = 本组**参与近共振步**的最大耦合（不是 20 GHz 窗里的
-        # 峰值——那会把 ∝n² 的强耦合伙伴自己算成"驱动"，比值恒 <1 反而不报）。
+        # An A_plus entry connects (source, +1) to (target, +2), or by
+        # its adjoint (target, -1) to (source, -2). Check occupied boundaries.
         kdress, dress = 0, None
-        for j0, p0, om0 in zip(Ie, Je, Oe):
-            j, p, om = int(j0), int(p0), float(om0)
-            if (j not in reach) and (p not in reach):
-                continue            # 两态都没被任何载频送达 ⇒ 不参与动力学
-            delta = abs(float(E[p] - E[j]))
-            if delta > 0.5 * abs(w):
+        for source, target, om in zip(matrix.col, matrix.row, matrix.data):
+            if source == target or (npos[source] == 0 and nneg[target] == 0):
+                continue
+            delta = float(E[target] - E[source])
+            if abs(delta) > 0.5 * abs(w):
                 continue            # 非同块带：±1 伙伴本就在窗内，成对抵消
-            d = min(abs(float(E[p] - E[j]) - w),
-                    abs(float(E[p] - E[j]) + w))
+            d = abs(delta - w)
             if d <= _M_CHAIN_ETA * om:
                 continue            # 仍是共振步 ⇒ 判据 A 管
             shift = (0.5 * om) ** 2 / max(d, 1e-12)     # MHz（单边二阶移）
@@ -831,7 +797,7 @@ def _required_blocks(E, groups, psi0, labels=None, T=None):
             if sig:
                 kdress = 2
                 if dress is None or shift > dress[2]:
-                    dress = (j, p, shift, int(delta), om, phase)
+                    dress = (int(source), int(target), shift, int(abs(delta)), float(om), phase)
         kg = max(1, int(kchain), int(kdress))
         kg = int(min(kg, KMAX))
         ks.append(kg)
@@ -1848,16 +1814,17 @@ def evolve_sambe_pair(states, fields_A, fields_B, psi0_A, psi0_B, t_grid,
         fa2, fb2 = [], []
         for f, Anew in zip([f for f in fields_A if f['omega_L_mhz'] > MW_MAX_MHZ],
                            A_newA):
-            fa2.append(dict(f, A=Anew)); n_opt += 1
+            fa2.append(dict(f, A_plus=Anew))
+            n_opt += 1
         for f, Anew in zip([f for f in fields_B if f['omega_L_mhz'] > MW_MAX_MHZ],
                            A_newB):
-            fb2.append(dict(f, A=Anew))
+            fb2.append(dict(f, A_plus=Anew))
         # 重组 fields（光场剔除后 + 微波原样）
         fields_A = [f for f in fields_A if f['omega_L_mhz'] <= MW_MAX_MHZ] + fa2
         fields_B = [f for f in fields_B if f['omega_L_mhz'] <= MW_MAX_MHZ] + fb2
         log(f'[pair_exact] AC 化 {n_opt} 组光场：E_shift 范围 '
             f'{E_shift.min():+.2f}..{E_shift.max():+.2f} MHz'
-            f'（远强对剔除——t58 r 判据 r_crit={R_CRIT}）')
+            f'（孤立远失谐对的二阶消元）')
 
     groups, _ = _pair_groups(fields_A, fields_B)
     # 维度校验：场耦合矩阵 = N² 两体基

@@ -73,7 +73,7 @@ from src.core.atomic_levels import state_key                   # noqa: E402
 #   这是本仓"初态必须可复现"的设计，不是坑；但**调用方第一次一定会踩**。
 p = {'groups.list': [dict(n=60, l=0, j=0.5), dict(n=60, l=1, j=1.5)],
      'dynamic.method': 'hard', 'dynamic.mode': 0,
-     'dynamic.t_max': 60.0, 'dynamic.npts': 61,
+     'dynamic.time_ns': {'end': 60.0, 'samples': 61},
      'dynamic.psi_single': state_key(s[0]),
      'field.B_gauss': 0.0, 'field.E_vpcm': 0.0,
      'solve.MAX_STEP_HARD': 1.0}

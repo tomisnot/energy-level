@@ -13,7 +13,9 @@
 但省略时必须走这个推导，而不是回落到"全开"。
 """
 
-__all__ = ['active_terms']
+__all__ = ['active_terms', 'terms_from_pairs']
+
+PAIR_TERMS = (('I1', 'V'), ('I2', 'J'), ('I3', 'A'))
 
 
 def _nonzero(value):
@@ -21,6 +23,11 @@ def _nonzero(value):
         return abs(complex(value or 0.0)) > 0.0
     except (TypeError, ValueError):
         return False
+
+
+def terms_from_pairs(pairs):
+    """Active channels in a numerical pair table, in Hamiltonian order."""
+    return [name for name, key in PAIR_TERMS if any(_nonzero(p.get(key)) for p in pairs)]
 
 
 def active_terms(calib):
@@ -32,9 +39,4 @@ def active_terms(calib):
     given = (calib or {}).get('terms')
     if given is not None:
         return list(given)
-    pairs = (calib or {}).get('pairs') or []
-    out = []
-    for name, key in (('I1', 'V'), ('I2', 'J'), ('I3', 'A')):
-        if any(_nonzero(p.get(key)) for p in pairs):
-            out.append(name)
-    return out
+    return terms_from_pairs((calib or {}).get('pairs') or [])

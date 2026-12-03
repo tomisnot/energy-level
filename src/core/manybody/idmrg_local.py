@@ -1,7 +1,18 @@
-"""Shared exact charge-block contractions for two-site iDMRG Lanczos."""
+"""Charge-block contractions shared by finite and infinite two-site DMRG."""
 from collections import defaultdict
+from time import perf_counter
 
 import numpy as np
+
+
+CUDA_DIAG_METHODS = ('cuda_lanczos', 'cuda_lanczos_mixed')
+DIAG_METHODS = ('auto', 'default', 'lanczos', 'ED_block', 'lowest_block', *CUDA_DIAG_METHODS)
+
+
+def validate_diag_method(method):
+    if method not in DIAG_METHODS:
+        raise ValueError('DMRG diag_method 须为 ' + ' / '.join(DIAG_METHODS))
+    return method
 
 
 class TwoSiteBlocks:
@@ -121,3 +132,91 @@ class _CpuTwoSiteAction:
 
 def cpu_local_ground_state(effective, guess, options):
     return _CpuTwoSiteAction(TwoSiteBlocks(effective, guess)).ground_state(guess, options)
+
+
+def lowest_local_block(effective, guess):
+    """Diagonalize just the lowest state of the active TeNPy charge block."""
+    from scipy.linalg import eigh
+    from tenpy.linalg import np_conserved as npc
+
+    fused = guess.combine_legs(effective.acts_on, qconj=+1)
+    hamiltonian = effective.to_matrix()
+    qi = fused.legs[0].get_qindex_of_charges(fused.qtotal)
+    block = hamiltonian.get_block(np.array([qi, qi], np.intp))
+    if block is None:
+        return 0., guess, -1, 0.
+    energies, vectors = eigh(block, subset_by_index=[0, 0], check_finite=False)
+    theta = fused.zeros_like()
+    theta.dtype = np.promote_types(block.dtype, guess.dtype)
+    theta.get_block(np.array([qi], np.intp), insert=True)[:] = vectors[:, 0]
+    theta = theta.split_legs([0]).iset_leg_labels(effective.acts_on)
+    change = 1. - abs(npc.inner(guess, theta, 'labels', do_conj=True))
+    return float(energies[0]), theta, -1, change
+
+
+class LocalDmrgSolver:
+    """Select the local solver while TeNPy owns the MPS and its environments."""
+
+    def __init__(self, method, device='cuda', *, block_cpu=False):
+        from tenpy.algorithms.mps_common import TwoSiteH
+
+        self.method = validate_diag_method(method)
+        self.effective_type = TwoSiteH
+        self.block_cpu = block_cpu
+        self.cuda_device = None
+        self.mixed = method == 'cuda_lanczos_mixed'
+        self.cuda_updates = self.cpu_updates = self.mixed_accepted = 0
+        self.cuda_seconds = self.cpu_seconds = 0.
+        if method in CUDA_DIAG_METHODS:
+            try:
+                from .idmrg_cuda import require_cuda_device
+            except ModuleNotFoundError as exc:
+                if exc.name != 'torch':
+                    raise
+                raise RuntimeError(f'{method} 需要 CUDA 版 PyTorch') from exc
+            self.cuda_device = require_cuda_device(method, device)
+
+    @property
+    def tenpy_method(self):
+        if self.method in ('auto', 'lowest_block', *CUDA_DIAG_METHODS):
+            return 'default'
+        return self.method
+
+    def diag(self, engine, guess, cpu_diag):
+        effective = engine.eff_H
+        combined = type(effective) is self.effective_type and effective.combine
+        start = perf_counter()
+        if combined and (self.method == 'lowest_block' or self.mixed) and effective.N <= 1024:
+            result = lowest_local_block(effective, guess)
+        elif combined and self.cuda_device is not None and effective.N >= engine.options.get('max_N_for_ED', 400, int):
+            from .idmrg_cuda import cuda_local_ground_state, mixed_local_ground_state
+            if self.mixed:
+                result, accepted = mixed_local_ground_state(
+                    effective, guess, engine.lanczos_params, self.cuda_device)
+                self.mixed_accepted += int(accepted)
+            else:
+                result = cuda_local_ground_state(effective, guess, engine.lanczos_params, self.cuda_device)
+            self.cuda_updates += 1
+            self.cuda_seconds += perf_counter() - start
+            return result
+        elif combined and effective.N > 1024 and (self.method == 'lowest_block'
+                or self.block_cpu and self.method == 'default'):
+            result = cpu_local_ground_state(effective, guess, engine.lanczos_params)
+        else:
+            # TeNPy's orthogonality and explicit-Hermitian wrappers have
+            # their own matvec. Keep those operators intact.
+            result = cpu_diag(guess)
+        self.cpu_updates += 1
+        self.cpu_seconds += perf_counter() - start
+        return result
+
+    def performance(self):
+        data = dict(diag_method=self.method, cpu_local_updates=self.cpu_updates,
+                    cpu_local_seconds=self.cpu_seconds)
+        if self.cuda_device is not None:
+            data.update(cuda_device=str(self.cuda_device), cuda_local_updates=self.cuda_updates,
+                        cuda_local_seconds=self.cuda_seconds)
+        if self.mixed:
+            data.update(cuda_mixed_accepted=self.mixed_accepted,
+                        cuda_mixed_fallbacks=self.cuda_updates - self.mixed_accepted)
+        return data

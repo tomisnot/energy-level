@@ -10,7 +10,7 @@ import numpy as np
 import scipy.sparse as sp
 
 from src.core.evolve_util import CONV, as_vector
-from src.core.grid_fields import _assemble_grid_fields, _decay_channels
+from src.core.grid_fields import _assemble_grid_fields, _decay_channels, carrier_orders
 from src.core.grid_bound import bound_modes
 from src.core.grid_bound_modes import TrapBasis
 from src.core.grid_bound_projection import BoundSpectralProjector
@@ -23,10 +23,9 @@ ENV_FLOOR = 1e-8
 
 
 def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel, cache,
-                reports=None, stage=None):
-    from src.core.grid_bound import bound_modes, laboratory_modes
-    from src.core.grid_bound_modes import TrapBasis
-    from src.core.grid_bound_projection import BoundSpectralProjector
+                reports=None, stage=None, *, basis_factory=TrapBasis, scalar_ritz=False,
+                spectrum_factory=None):
+    from src.core.grid_bound import laboratory_modes
 
     if not isinstance(spec, dict):
         raise ValueError('grid prepare / recapture 须为字典')
@@ -46,17 +45,15 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
             raise ValueError('grid state_labels 须为当前基组中的唯一态名列表')
         indices = [state_by_label[label] for label in labels]
     energies = np.array([float(s['E_mhz']) for s in states])
-    order = external.get('M')
-    if isinstance(order, (list, tuple)):
-        frequencies = list(dict.fromkeys(f['omega_L_mhz'] for f in fields))
-        order = order[frequencies.index(traps[0]['omega_L_mhz'])]
+    order = carrier_orders(external.get('M'), fields, traps)
     reduction = spec.get('reduction')
     if reduction is not None and not isinstance(reduction, dict):
         raise ValueError('grid reduction 须为字典')
     projection = spec.get('projector')
     if projection is not None and (stage != 'recapture' or reduction is not None):
         raise ValueError('grid projector 需要单独配置于 recapture')
-    compact = external.get('subspace') == 'exact' or reduction is not None or projection is not None
+    spectral = projection is not None or spectrum_factory is not None
+    compact = external.get('subspace') == 'exact' or reduction is not None or spectral
     geo, shift, ops = _assemble_grid_fields(
         traps, energies - energies.min(), dict(M=order), grid, compact=compact)
     graph = ReachableBlocks(ops, geo['dim'])
@@ -111,17 +108,18 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
     for group in groups.values():
         targets = tuple(sorted(group))
         idx = min(targets, key=energies.__getitem__)
-        max_modes = 64 if projector is not None else int(spec.get('max_modes', 64))
+        max_modes = 64 if spectral else int(spec.get('max_modes', 64))
         key = (traps[0]['label'], targets, amplitude, max_modes, tolerance, compact, reduction_key,
-               projector is not None)
-        if key not in cache:
+               spectral)
+        cached = cache.get(key)
+        if cached is None:
             report = {}
             levels, modes = bound_modes(
                 grid, geo, shift, ops, center + np.asarray(targets), amplitude,
                 max_modes=max_modes, edge_tolerance=tolerance,
                 check_cancel=check_cancel, fft_workers=external.get('fft_workers'),
                 compact=compact, graph=graph, reduction=reduction, report=report,
-                projector=projector is not None,
+                projector=spectral, spectrum_factory=spectrum_factory,
                 # ``anchor`` may sit inside ``projector`` or at the ``recapture``
                 # level; both must be honoured, otherwise the bound window falls
                 # back to anchoring at the lowest target channel and the weight
@@ -133,12 +131,13 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
                 far_split=external.get('far_split'),
                 inverse_basis=external.get('inverse_basis'),
                 inverse_backend=external.get('inverse_backend'),
+                scalar_ritz=scalar_ritz,
                 # The readout's own backend, never inferred from the propagation
                 # backend: the bound operator is a SciPy LinearOperator, so a cupy
                 # vector handed to it dies in ``np.asarray``.
                 backend=external.get('projector_backend'))
-            cache[key] = levels, modes, report
-        levels, modes, report = cache[key]
+            cached = cache[key] = levels, modes, report
+        levels, modes, report = cached
         if reports is not None:
             target_labels = [states[i].get('label', str(i)) for i in targets]
             reports.append(dict(stage=stage, field=traps[0]['label'],
@@ -151,7 +150,7 @@ def _trap_modes(spec, states, fields, external, grid, tv, initial, check_cancel,
         projector.install(eigenvectors)
         modes = projector
     elif compact:
-        modes = TrapBasis(eigenvectors, geo, shift, grid, tv, len(states))
+        modes = basis_factory(eigenvectors, geo, shift, grid, tv, len(states))
     else:
         modes = laboratory_modes(np.concatenate(eigenvectors), geo, shift, grid, tv, len(states))
     return np.asarray(eigenvalues), modes

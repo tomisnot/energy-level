@@ -12,6 +12,9 @@ from src.core import run_model as _run_model
 FRAMES = 160
 MAX_CELLS = 240_000
 MAX_LINKS = 700
+#: 能级行上限。旧值 64 会把 n=60 等 Rydberg 组截掉——它们往往正是主布居
+#: （例如 60S 占 0.9996），不能在图上静默消失。512 仍给展示层一个硬边界。
+MAX_LEVELS = 512
 
 LABELS = {
     'pops':'态 / 构型概率',
@@ -29,7 +32,8 @@ LABELS = {
     'observables.pauli_strings': 'Pauli 串期望',
     'observables.E_xy': '交换能 ⟨H_XY⟩', 'observables.P_z': '交错极化 P_z',
     'observables.n_exc': '激发数 Σ⟨nᵢ⟩', 'observables.S_ent': '中点纠缠熵 S',
-    'loss': '布居损失（离场）', 'loss_A': 'A 原子损失', 'loss_B': 'B 原子损失',
+    'loss': '总布居流出', 'loss_A': 'A 原子损失', 'loss_B': 'B 原子损失',
+    'radiative_loss': '辐射流出内态基组', 'absorbed_fraction': '空间吸收概率',
     'pops_A': 'A 原子约化布居', 'pops_B': 'B 原子约化布居',
     'physical_loss': '物理损失', 'norm_drift': '数值范数漂移',
     'no_jump_weight_deficit': '无跳跃权重亏损', 'survival_weight': '无跳跃存活权重',
@@ -53,6 +57,7 @@ DIAG_LABELS = {
     'n_acc': '接受步', 'n_rej': '拒绝步', 'dt_min_hit': '触到最小步长',
     'n_waves': '波数', 'profile_bins': '分箱数', 'gpu': 'GPU',
     'result_bytes': '结果载荷', 'blocked': '被拦截',
+    'radiative_loss_probability': '末时刻辐射流出内态基组',
 }
 DIAG_UNITS = {'result_bytes': 'B', 'max_norm_dev': '1', 'norm_drift_max': '1'}
 
@@ -77,16 +82,17 @@ def numbers(array):
 
 def project_drives(run, config):
     """Sample authoritative input envelopes, never inventing missing waves."""
-    end=run.get('t_max')
-    if end is None or end<=0:
+    times = run.get('t')
+    if times is None or len(times) < 2:
         return []
-    t=np.linspace(0,float(end),160)
+    end = float(times[-1])
+    t=np.linspace(0,end,160)
     traces=[]
     if _run_model.is_many_kind(_run_model.kind_of_run(run)):
         from src.core.manybody.runtime import describe_drive
         interp = (config or {}).get('manybody.drive_interp') or 'left'
         return describe_drive(run.get('segments'), run.get('Om'), run.get('delta'),
-                              run.get('n_atoms', 0), run.get('t_max'),
+                              run.get('n_atoms', 0), end,
                               interp=interp)['traces']
     from src.core.waveforms import restore_waves
     # 只画**这次 RunSpec 真正用到的**通道：GUI 单原子模式不清 A/B 键，
@@ -242,27 +248,29 @@ def elementary_algorithm_view(run, config):
     params = []
     if method:
         params.append(dict(label='引擎', value=_ALGORITHM_NAME.get(method, method), unit=None))
-    t_max = run.get('t_max')
-    if t_max is not None:
-        params.append(dict(label='时长', value=_card_number(float(t_max)), unit='ns'))
-    npts = run.get('npts')
-    if npts is not None:
-        params.append(dict(label='采样点', value=_card_number(int(npts)), unit=None))
-    ext = config.get('dynamic.external')
-    if isinstance(ext, dict) and ext:
-        n_xyz = ext.get('n_xyz')
-        if n_xyz:
-            params.append(dict(label='外态网格', value='×'.join(str(int(v)) for v in n_xyz), unit=None))
-        if ext.get('z_max_um') is not None:
-            params.append(dict(label='盒长 z', value=_card_number(2.0 * float(ext['z_max_um'])), unit='µm'))
-        if ext.get('dt_ns') is not None:
-            params.append(dict(label='步长', value=_card_number(float(ext['dt_ns'])), unit='ns'))
-        if ext.get('sigma_z_um') is not None:
-            params.append(dict(label='初态 σz', value=_card_number(float(ext['sigma_z_um'])), unit='µm'))
+    times = run.get('t')
+    if times is not None and len(times):
+        params.append(dict(label='时长', value=_card_number(float(times[-1])), unit='ns'))
+        params.append(dict(label='采样点', value=len(times), unit=None))
+    n_xyz = config.get('solve.N_XYZ')
+    if n_xyz is not None:
+        sizes = np.broadcast_to(n_xyz, (3,))
+        params.append(dict(label='外态网格', value='×'.join(str(int(v)) for v in sizes), unit=None))
+    dt = config.get('solve.DT_NS')
+    if dt is not None:
+        params.append(dict(label='步长上限', value=_card_number(float(dt)), unit='ns'))
+    ext = config.get('dynamic.external') or {}
+    if isinstance(ext, dict):
+        if ext.get('box_um') is not None:
+            lo, hi = np.broadcast_to(ext['box_um'], (3, 2)).T
+            params.append(dict(label='盒长', value='×'.join('%g' % length for length in hi - lo), unit='µm'))
+        if ext.get('sigma_um') is not None:
+            widths = np.broadcast_to(ext['sigma_um'], (3,))
+            params.append(dict(label='初态 σ', value='×'.join('%g' % width for width in widths), unit='µm'))
         if ext.get('n_traj') is not None:
             params.append(dict(label='轨迹', value=_card_number(int(ext['n_traj'])), unit=None))
         if ext.get('thermal_K') is not None:
-            params.append(dict(label='初态温度', value=_card_number(float(ext['thermal_K'])), unit='µK'))
+            params.append(dict(label='初态温度', value=_card_number(1e6 * float(ext['thermal_K'])), unit='µK'))
         if ext.get('gpu'):
             params.append(dict(label='后端', value='GPU', unit=None))
         if ext.get('single_precision'):
@@ -295,9 +303,10 @@ def project_input_view(run, config):
         interp = ((run or {}).get('engine_kwargs') or {}).get('drive_interp')
         if interp is None:
             interp = (config or {}).get('manybody.drive_interp') or 'left'
+        times = run.get('t')
         drive = describe_drive((run or {}).get('segments'),
                                (run or {}).get('Om'), (run or {}).get('delta'),
-                               n, (run or {}).get('t_max'), interp=interp)
+                               n, None if times is None else float(times[-1]), interp=interp)
     else:
         drive = None
     ek = (run or {}).get('engine_kwargs') or {}
@@ -340,13 +349,13 @@ def _elementary_model_view(model):
     kind = _run_model.kind_of_model(model)
     levels = list(model.get('levels') or [])
     rows, energies = [], []
-    for lv in levels[:64]:
+    for lv in levels[:MAX_LEVELS]:
         try:
             energies.append(float(lv.get('E_mhz') or 0.0))
         except (TypeError, ValueError):
             energies.append(0.0)
     base = min(energies) if energies else 0.0
-    for i, lv in enumerate(levels[:64]):
+    for i, lv in enumerate(levels[:MAX_LEVELS]):
         # m 是能级图的**横轴**（静态页同一口径：F 态用 m_F，否则 m_J）——
         # 有了它，π 跃迁竖直、σ± 斜一格，选择定则直接变成几何。
         mval = lv.get('m')
@@ -378,7 +387,7 @@ def _elementary_model_view(model):
             edges.append(dict(atom=str(atom), name=str(w.get('name') or ''),
                               i=i, j=j,
                               freq_mhz=_num_or_none(w.get('freq_mhz')),
-                              intensity=_num_or_none(w.get('intensity')),
+                              intensity=_num_or_none(w.get('intensity_mwcm2')),
                               pol=w.get('pol'), env=_env_text(w.get('env'))))
     return dict(kind=kind, n_levels=len(levels),
                 levels=[[r['label'], _card_number(r['E_mhz'])] for r in rows],
@@ -438,7 +447,7 @@ def project_result(run, result):
     # Compatibility for single/pair results and results produced before v1.
     if not descriptors:
         for key in ('pops_atom','n_atom','S','energy','E','C','F','rho','corr',
-                    'spins','loss','loss_A','loss_B'):
+                    'spins','loss','loss_A','loss_B','radiative_loss','absorbed_fraction'):
             value = result.get(key)
             if value is None:
                 continue
@@ -584,14 +593,37 @@ def project_result(run, result):
                     continue
                 ranking=np.nanmax(np.abs(a),axis=0)
                 chosen=np.argsort(-ranking,kind='stable')[:16]
-                a=a[:,chosen]
+                full_a = a
                 basis=result.get('basis_states')
                 labels=result.get('states') or []
+                full_codes=[str(int(basis[i])) if basis is not None else str(int(i))
+                            for i in range(len(ranking))]
+                full_labels=[str(labels[i].get('label',i))
+                             if i<len(labels) and isinstance(labels[i],dict) else str(i)
+                             for i in range(len(ranking))]
+                a=a[:,chosen]
                 _unit = {'level': '能级', 'site': '原子'}.get(semantics, '构型')
                 ds.update(kind='basis',codes=[str(int(basis[i])) if basis is not None else str(int(i)) for i in chosen],
                     labels=[str(labels[i].get('label',i)) if i<len(labels) and isinstance(labels[i],dict) else str(i) for i in chosen],
                     sampling=(f'主要 {len(chosen)} / {len(ranking)} 个{_unit}；不是完整分布'
                               if len(chosen)<len(ranking) else f'完整 {len(chosen)} 个{_unit}'))
+                # 能级图的线宽/亮度需要**每个能级**的当前布居；pops 视图只保留前 16 个
+                # 主要能级（否则图例爆炸），所以另给一份全量包。它不再参与候选视图，
+                # 只供 drawLevels 读取：否则未进入 top16 的 n=60 等能级会被当成
+                # "无数据"画成有厚度的线，看起来像有布居。
+                if semantics == 'level' and len(chosen) < len(ranking):
+                    enc=encode(full_a)
+                    if enc is not None:
+                        level_ds=dict(id='level_pops',kind='level_pops',
+                            label='能级布居（全量）',unit=ds['unit'],
+                            shape=list(full_a.shape),axis=ds.get('axis'),
+                            x=ds.get('x'),indices=ds.get('indices'),
+                            original_frames=ds.get('original_frames'),
+                            axis_unit=ds.get('axis_unit'),
+                            codes=full_codes,labels=full_labels,
+                            sampling=f'完整 {len(full_codes)} 个能级（供能级图读取线宽）')
+                        level_ds.update(enc)
+                        datasets.append(level_ds)
             elif path=='jump_counts':
                 unique,counts=np.unique(a[np.isfinite(a)],return_counts=True)
                 if len(unique)<=40:

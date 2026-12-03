@@ -10,7 +10,7 @@
 
 | 你需要的 | 在哪 |
 |---|---|
-| 软件是什么 | EL = 里德堡原子（Rb-87）多体仿真软件；通过 mecha 暴露 15 个领域工具 + 1 个只读元工具；页面是只读投影 |
+| 软件是什么 | EL 是里德堡原子仿真软件，通过 mecha 暴露 20 个领域工具和 1 个写权查询工具。页面是只读投影 |
 | 唯一入口 | 由 mecha launcher 启动的 `pythonw app_entry.py --mcp`；**绝不要自己再起一个 server** |
 | 端口 | 读仓库根下 `.mcp-port` / `.monitor-port` / `.control-port`，**每次重启都会变**；运行页面就在 `.monitor-port` |
 | 配置 | `el_query_params`（权威清单）→ `el_set_config`；持久化在 `.mecha-v2/journal.jsonl`，重启后保留 |
@@ -58,7 +58,7 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<monitor-port>/"   # 期�
 
 ## 2. 配置与状态
 
-- 工具面（15 个领域工具 + 1 个只读元工具）：`set_config` / `read_config` / `reset_config` / `query_params` / `estimate_run` / `preview_run` / `run_sim` / `query_levels` / `submit_job` / `read_job` / `cancel_job` / `set_drive` / `read_waves` / `run_actions` / **`build_calib`** / `read_write_authority`。`run_sim` 与 `submit_job` 是同一个 `run` CommandSpec 的 inline/job 投影。
+- [工具清单与调用示例](../skills/energy-level/SKILL.md)。`run_sim`、`submit_job` 和扫描点共用同一个 `run` 命令。单/两体可同时提交 `system` 和 `solve`，再用 `read_spec(run_id, split=true)` 读回原输入。
 - **`el_query_params` 是唯一权威**：类型、枚举、单位、值域都在里面。写配置前先查，别猜。
 - `el_set_config` 的回执会带 `resolved` 与 `readback`；**大值（如 calib）会把 `before` 全量回显**，注意输出体积。
 - `el_reset_config` 清空所有已设置键（含波形），用于"开始一轮新实验前收拾台面"。
@@ -70,17 +70,18 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<monitor-port>/"   # 期�
 
 ---
 
-## 3. 多体模型：`calib` 是唯一输入
+## 3. 有限多体的行内模型 `calib`
 
 ```json
 "manybody.calib": {
   "atoms": [{"id": 0, "pos": [0.0, 0.0, 0.0],
-             "delta_mhz": -0.1, "Omega_mhz": 0.0, "gamma_mhz": 0.0}],
-  "pairs": [{"i": 0, "j": 1, "V": 0.0, "J": 1.05, "A": 0.0}]
+             "delta_mhz": -0.1, "Omega_mhz": 0.0, "gamma_mhz": 0.0},
+            {"id": 1, "pos": [6.0, 0.0, 0.0]}],
+  "pairs": [{"i": 0, "j": 1, "V": 0.0, "J": [1.05, 0.2], "A": 0.0}]
 }
 ```
 
-- 单位：位置 µm，能量 MHz，时间 ns。
+- 位置用 µm，能量用 MHz，时间用 ns。`J/A` 使用数字或 `[实部, 虚部]`。
 - 哈密顿量：`H = Σ[δᵢnᵢ + (Ωᵢ/2)σˣᵢ − (i/2)Γᵢnᵢ] + Σ[V nᵢnⱼ + J σ⁺ᵢσ⁻ⱼ + A σ⁺ᵢσ⁺ⱼ + h.c.]`
 - **符号陷阱**：投影映射是 `|g⟩↔|↑⟩`，因此 `Sᶻ = 1/2 − n`。若用 `n − 1/2`，`E₀` 不变但 `⟨O_m⟩` 整体反号。
 - **没有 `terms` 输入**：活跃通道由 `pairs` 的数值决定（V≠0→I1，J≠0→I2，A≠0→I3）。不用某通道就把系数写成精确的 `0.0`。
@@ -94,18 +95,20 @@ curl.exe -s -o NUL -w "%{http_code}" "http://127.0.0.1:<monitor-port>/"   # 期�
 ```jsonc
 {"source": "file", "file": "n36_mass_g0.1.json"}
 {"source": "arc", "atoms": [{g,r,pos,…}],
- "arc": {B_gauss, n_window, r_cut_um, second_order, guard_mhz, periods_um}}
+ "arc": {B_gauss, n_window, r_cut_um, second_order, guard_mhz, periods_um, terms}}
 ```
 
 - `el_build_calib` 不传参时读它重跑一次装配；传参会覆盖并**写回同一份**；
+- `arc.terms` 缺省选择 I1/I2/I3，可用 `["I1", "I2"]` 只保留 V 和 J。
+- 预览与提交可按 `build` 装配模型。快速预估在 ARC 尚未标定时显示待标定状态。
 - 产物写 `manybody.calib`；**回执由 calib 现算**（`build_receipt`：指纹/对数/Σ|J|/尾界/丢对/剔除），
   不另存副本，所以不会漂；
 - 两个**短**的阅读字段：`manybody.label`（卡片标题）、`manybody.notes`（折叠区备注）——只用于读卡。
 
 ### 3.2 不在 RunSpec 里的键
 
-RunSpec 只认 `manybody.calib`；字段表/ARC 参数不是 RunSpec 输入，文件名与 ARC 参数先由
-`el_build_calib` 转成数。多体运行**不读** `field.*`——B 场只属于单/两体，或 ARC 构造器。
+有限 RunSpec 使用装配后的 `manybody.calib`，无限 iDMRG 使用 `manybody.idmrg`。
+多体的 B 场由 ARC 构造器使用；单体和两体使用 `field.*`。
 - 周期边界不是引擎开关：把像求和算进 `pairs` 的 J 值即可（项目侧 `calib_build.from_positions(periods_um=…, images=…)` 就是干这个的）。
 
 ---
@@ -114,7 +117,7 @@ RunSpec 只认 `manybody.calib`；字段表/ARC 参数不是 RunSpec 输入，�
 
 | 值 | 含义 | 关键配套键 |
 |---|---|---|
-| `""`（默认） | 含时演化 | `dynamic.t_max/npts`、`manybody.solver` |
+| `""`（默认） | 含时演化 | `dynamic.time_ns`、`manybody.solver` |
 | `gs` | 基态 | `manybody.eq_backend` |
 | `thermal` | 有限温 | `manybody.betas` |
 | `dos` | 态密度 | `manybody.kpm_*` |
@@ -271,7 +274,7 @@ python checks/manybody_source_spectrum_selfcheck.py   # 单个跑
 
 ```json
 {"manybody.psi0": {"kind": "ground_of", "calib": {"atoms":[...], "pairs":[...]}},
- "dynamic.t_max": 100, "dynamic.npts": 501}
+ "dynamic.time_ns": {"end": 100, "samples": 501}}
 ```
 
 ### E. 查卡片 / 取完整结果

@@ -76,26 +76,12 @@ def el_summarizer(events: list[Event]) -> dict:
         ("磁场 (G)", "field.B_gauss"),
         ("场强 (V/cm)", "field.E_vpcm"),
         ("演化方法", "dynamic.method"),
-        ("演化时长 (ns)", "dynamic.t_max"),
-        ("采样点数", "dynamic.npts"),
+        ("时间轴 (ns)", "dynamic.time_ns"),
     ]
     for label, target in _HUMAN_KEYS:
         if target in snap:
             out[label] = Claim(snap[target], target=target)
     return out
-
-
-def _build_gui_tools(engine, gate, authority, ai, jobs, surface=None):
-    """GUI 进程内工具面（复用 tools.build_tool_registry）。
-
-    surface 传入装配点建好的那份（含角色表）——审查缺口 B：serve_mcp 若再
-    计算协调器由 EL 自己持有，工具注册与角色登记落在 mecha 的同一能力面上，
-    capability map 与运行时脱节。缺省自建仅供纯内存判据装配。
-    """
-    from .tools import build_tool_registry
-    from mecha.surface import Surface
-    return build_tool_registry(engine, gate, surface or Surface(),
-                               authority, ai, jobs)
 
 
 class _SessionShim:
@@ -166,11 +152,18 @@ class V2Bridge:
         return bridge
 
     def bind_software(self, software):
+        from .control import HOW_TO_OPEN
+        from .results import bind_results
+        from .tools import build_tool_registry
+
         self._software = software
         self.results = software.results
         self._engine.runs = software.runs
-        from .results import bind_results
         self.el_results = self._engine.el_results = bind_results(software)
+        self.tools = build_tool_registry(self._engine, self._gate, software.surface,
+                                         self._authority, software.channels["ai"],
+                                         software.jobs, registry=software.tools)
+        register_authority_read(self.tools, self._authority, how_to_open=HOW_TO_OPEN)
 
     @classmethod
     def for_gui(cls, *, el_root: str | Path, data_root: str | Path,
@@ -206,36 +199,12 @@ class V2Bridge:
 
     def serve_mcp(self, *, host: str = "127.0.0.1", port: int = 0,
                   port_file: str | Path | None = None, log=None):
-        """在本进程后台线程起 MCP 服务器（AI 连它，写经**同一个** Gate）。
-
-        返回 ``(McpHost, actual_port)``：投影与传输都归框架
-        （``mecha.providers.mcp``，2026-09-25 第 3 段薄壳化）——本方法只做
-        "取本进程的工具面 + EL 的默认值 + 交给框架起"。GUI 与服务器共享
-        ``self._gate`` ⇒ 人机同门。
-
-        与旧实现的差别（都是**收严**）：① 实际端口是**回读**的（旧代码自己挑空闲
-        端口再 bind，有 TOCTOU 窗口）；② 等 uvicorn 真 listen 才返回（旧代码只等
-        线程起来）；③ 端口文件由框架按"启动前清 / 收尾按内容清"的规则管理。
-
-        ⛔ **不传 `toolhost`**：``assemble()`` 的 ``sw.toolhost`` 包的是**空注册表**
-        （``sw.tools``；EL 的工具注册在 ``build_tool_registry`` 里，从不写进它）——
-        2026-09-25 实测传它会"工具列得出来、调不动"（``unknown_tool`` + journal 不
-        落盘），由 mecha 的 `phase5_hub_selfcheck` 抓到、`hub_mcp_e2e_selfcheck` 守住。
-        框架缺省 ``LocalToolHost(<本方法刚建的真注册表>)`` 才是对的。
-        """
+        """Serve the registry already bound to the software's ToolHost."""
         from .hub import McpHost
-        ai = Channel("ai")
-        tools = _build_gui_tools(self._engine, self._gate, self._authority,
-                                 ai, self.jobs, surface=self._surface)
-        #: ⭐ **只读自省**也要给 AI 面（§7.1.1 定案的三处之**第一处**：AI 被拒后能自查
-        #: ——"先查后写，不盲撞"，GP 的原本用法）。⚠ 仍然**不许**把
-        #: `set_write_authority`/`open_manual_surface` 给 AI：那是**改**写权（§7.1.1）。
-        #: ⚠ 别以为"只读"就无害：它报的就是**闸门真会怎么判**（框架用 `gate(side)` 探侧）。
-        from .control import HOW_TO_OPEN
-        register_authority_read(tools, self._authority, how_to_open=HOW_TO_OPEN)
-        mcp_host = McpHost(tools, host=host, port=port,
-                           port_file=port_file, log=log)
+        mcp_host = McpHost(self.tools, toolhost=self._software.toolhost,
+                           host=host, port=port, port_file=port_file, log=log)
         actual = mcp_host.start()
+        self._mcp_host, self._mcp_server, self._mcp_port = mcp_host, mcp_host.server, actual
         return mcp_host, actual
 
     # ---- 写（经门）----
@@ -329,6 +298,9 @@ class V2Bridge:
 
     def close(self) -> None:
         """关停：释放数据目录的写租约（宿主退出/租约交接用）。幂等。"""
+        host = getattr(self, "_mcp_host", None)
+        if host is not None:
+            host.stop()
         endpoint = getattr(self, "_monitor_endpoint", None)
         if endpoint is not None:
             endpoint.stop()
@@ -337,6 +309,9 @@ class V2Bridge:
         else:
             self.jobs.close()
             self._history.close()
+        pool = getattr(self._engine, "_pool", None)
+        if pool is not None:
+            pool.shutdown()
 
     @property
     def snapshot(self) -> dict:
@@ -504,6 +479,8 @@ class ElOps:
             return prepared
 
     def _prepare(self, *, actor, reason, diag, pump, vdd):
+        from remote_compute.execution import prepare_inputs, prepare_run
+
         p = self._b._engine._protocol
         snap = deepcopy(self._b.effective())
         op = current_operation()
@@ -512,11 +489,14 @@ class ElOps:
         el = self._b.el_results
         try:
             el.start(runs, run_id, snap, actor=actor, reason=reason)
-            run = p.build_run(self._b.cache,snap,pump=pump,vdd=vdd,diag=diag)
-            problems = p.check_run(run)
-            el.cards.input(run_id, capture_input(run, snap))
+            engine = self._b._engine
+            resolved = prepare_inputs(engine._cache, snap, on_arc=engine._on_engine)
+            if resolved is not snap:
+                el.cards.resolve_spec(run_id, resolved)
+            run, problems = prepare_run(p, self._b.cache, resolved, pump=pump, vdd=vdd, diag=diag)
+            el.cards.input(run_id, capture_input(run, resolved))
             runs.update(run_id, stage="prepared")
-            return dict(run=run, problems=problems, actor=actor, reason=reason,
+            return dict(run=run, params=resolved, problems=problems, actor=actor, reason=reason,
                         run_id=run_id, operation_id=op.id, _operation=capture_operation())
         except Exception as exc:
             runs.finish(run_id, "failed", error=str(exc))
@@ -564,45 +544,19 @@ class ElOps:
                 runs.finish(run_id, "cancelled", error=str(exc))
 
     def _execute(self, prepared, *, actor, reason, progress_arr, land_artifact):
-        p = self._b._engine._protocol
-        run = prepared['run']
         runs = self._b.runs
         run_id = prepared['run_id']
         with self._b._lock:
             if runs.get(run_id).status != 'accepted':
                 raise MechaError('该运行已执行或已关闭', kind='invalid_run_state')
             runs.update(run_id, status='running', stage='running')
-        progress_stop = threading.Event()
-        progress_thread = None
-        if runs is not None and run_id:
-            from .engine import _watch_run_progress
-            progress_thread = threading.Thread(target=_watch_run_progress,
-                                               args=(runs, run_id, progress_arr, progress_stop),
-                                               name="el-gui-progress", daemon=True)
-            progress_thread.start()
-        res = summary = None
-        try:
-            res = p.evolve_run(run,progress_arr=progress_arr,cache=self._b.cache)
-            summary = dict(p.result_summary(run,res))
-            problems = list(prepared.get('problems') or [])
-            summary['problems'] = problems
-            summary['run_id'] = run_id
-            ref = self._b.el_results.publish(run_id, run, summary, res,
-                                             land_artifact=land_artifact)
-            runs.finish(run_id, "succeeded" if summary.get('ok') else "failed",
-                        error="" if summary.get('ok') else str(summary.get('hint') or ""),
-                        result_refs=ref['items'])
-            return dict(summary=summary, problems=problems, artifact_id=summary.get('artifact_id'),
-                        run_id=run_id, result_ref=ref, ok=bool(summary.get('ok')))
-        except Exception as exc:
-            from remote_compute.execution import cancellation_confirmed
-            runs.finish(run_id, "cancelled" if cancellation_confirmed(exc) else "failed",
-                        error=str(exc))
-            raise
-        finally:
-            progress_stop.set()
-            if progress_thread is not None:
-                progress_thread.join(timeout=0.6)
+        progress = progress_arr if progress_arr is not None else [0., 0., 0., ""]
+        summary = self._b._engine._run_on_engine(
+            prepared['params'], progress, reason, prepared=prepared, cache=self._b.cache,
+            land_artifact=land_artifact)
+        return dict(summary=summary, problems=prepared['problems'],
+                    artifact_id=summary.get('artifact_id'), run_id=run_id,
+                    result_ref=summary['result_ref'], ok=bool(summary.get('ok')))
 
     def load_artifact(self, aid: str):
         return self._b.el_results.load_artifact(aid)

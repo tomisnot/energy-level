@@ -5,6 +5,9 @@ from scipy.constants import c, epsilon_0, h, hbar, k
 
 from . import static_atom as atom
 
+_E1 = ((2 * np.pi * 1e6) ** 3 * (atom.E_CHARGE * atom.A0) ** 2
+       / (3 * np.pi * epsilon_0 * hbar * c ** 3 * 1e6))
+
 
 def resolve_nuclear_spin(cache, states, field_b):
     """Resolve the nuclear projections of levels without ARC hyperfine data."""
@@ -12,12 +15,12 @@ def resolve_nuclear_spin(cache, states, field_b):
     mapping = []
     for state in states:
         first = len(result)
-        if state['kind'] != 'mJ' or cache.I == 0:
-            result.append(state)
+        if state['kind'] != 'mJ' or state.get('mI') is not None or cache.I == 0:
+            result.append(dict(state, index=first))
         else:
             for mi in np.arange(-cache.I, cache.I + 1, 1.0):
                 energy = state['E_mhz'] + atom.MU_B_MHZ_PER_G * field_b * cache.gI * mi
-                result.append(dict(state, mI=float(mi), E_mhz=energy,
+                result.append(dict(state, mI=float(mi), E_mhz=energy, index=len(result),
                                    parent_label=state['label'],
                                    label='%s, m_I=%+.1f' % (state['label'], mi)))
         mapping.append(tuple(range(first, len(result))))
@@ -27,7 +30,7 @@ def resolve_nuclear_spin(cache, states, field_b):
 def _uncoupled(s):
     if s['kind'] == 'F':
         return [(mj, s['mF'] - mj, amp) for mj, amp in s['amps'].items()]
-    return [(s['mj'], s.get('mI', 0.0), 1.0)]
+    return [(s['mj'], s.get('mI'), 1.0)]
 
 
 def dipole_q(cache, lower, upper):
@@ -42,63 +45,79 @@ def dipole_q(cache, lower, upper):
     for mj1, mi1, a1 in initial:
         for mj2, mi2, a2 in final:
             q = round(mj2 - mj1)
-            # mJ-only 态的 mi=0 是**未指定**占位符（kind='mJ' 的里德堡态没
-            # 展开核自旋），物理上它应当与另一态的真实 mI 匹配；否则
-            # 6P(F 基组, mI=1.5) ↔ 60S(mJ 基组, mI=0) 的偶极元被错算成 0，
-            # 逼得绿线只能手搭 A_plus 矩阵。只有两边都指定了 mI 才强制相等。
-            mi_ok = (mi1 == mi2) or (mi1 == 0.0) or (mi2 == 0.0)
-            if mi_ok and abs(q) <= 1 and a1 and a2:
-                result[q + 1] += np.conj(a2) * a1 * cache.dme(*a, mj1, *b, mj2, q)
+            mi_ok = mi1 is None or mi2 is None or mi1 == mi2
+            if mi_ok and abs(q) <= 1 and abs(mj2 - mj1 - q) < 1e-9 and a1 and a2:
+                # ARC uses the first state as the bra and spherical index -q.
+                result[q + 1] += np.conj(a2) * a1 * cache.dme(*b, mj2, *a, mj1, -q)
     return result
 
 
-def _occupation(freq_hz, temperature):
-    if temperature <= 0.0 or freq_hz <= 0.0:
+def dipole_matrices(cache, states, progress=None):
+    """D[q+1, j, i] = <j|d_q|i>, with D_q† = (-1)^q D_{-q}."""
+    n = len(states)
+    matrices = np.zeros((3, n, n), complex)
+    adjoint_sign = np.array([-1., 1., -1.])
+    for i, source in enumerate(states):
+        if progress is not None and (i % 2 == 0 or i == n - 1):
+            progress((i + 1) / n)
+        for j in range(i + 1, n):
+            elements = dipole_q(cache, source, states[j])
+            matrices[:, j, i] = elements
+            matrices[:, i, j] = adjoint_sign * elements[::-1].conj()
+    return matrices
+
+
+def photon_occupation(freq_mhz, temperature):
+    if temperature <= 0.0 or freq_mhz <= 0.0:
         return 0.0
-    exponent = h * freq_hz / (k * temperature)
+    exponent = h * (freq_mhz * 1e6) / (k * temperature)
     return 1.0 / np.expm1(exponent) if exponent < 700.0 else 0.0
 
 
-def degenerate_channel_groups(channels, states, resolution_mhz=1e-6):
-    """Group decay channels whose emitted photon is indistinguishable.
+def fine_configuration(state):
+    return int(state['n']), int(state['l']), float(state['j'])
 
-    Two channels belong to the same group when they have
-      * the same direction (emission vs absorption),
-      * the same upper/lower fine-structure configuration,
-      * the same photon polarization ``q``,
-      * the same photon frequency (to ``resolution_mhz``).
-    Such channels differ only in a spectator quantum number (nuclear spin /
-    m_I).  The environment cannot tell which one fired, so a jump must be one
-    projector onto the whole group, not a per-channel draw of a source state.
 
-    Accepts both the dicts returned by :func:`radiative_channels` and the
-    ``(source, target, rate, q, recoil)`` tuples built by the grid engine.
-    Returns ``{group_key: [channel_index, ...]}`` (singletons included).
-    """
-    groups = {}
-    for index, channel in enumerate(channels):
-        if isinstance(channel, dict):
-            source = int(channel['from'])
-            target = channel.get('to')
-            q = channel.get('q')
-        else:
-            source = int(channel[0])
-            target = channel[1]
-            q = channel[3] if len(channel) > 3 else None
-        if target is None:
+def _e1_partners(cache, source, thermal_n):
+    """Enumerate bound E1 partners through the vacuum and thermal thresholds."""
+    data = cache.atom
+    _, l, j = source
+    energy = cache.E_mhz(*source)
+    if not np.isfinite(energy) or energy >= 0.:
+        raise ValueError('束缚态 E1 求和需要有限的负能级能量：%r' % (source,))
+    # Above the tabulated spectrum each (l, j) Rydberg series rises to zero.
+    tabulated = (min(data.NISTdataLevels, data.minQuantumDefectN - 1)
+                 if data.preferQuantumDefects else data.NISTdataLevels)
+    for ell in (l - 1, l + 1):
+        if ell < 0:
             continue
-        energy = float(states[source]['E_mhz']) - float(states[target]['E_mhz'])
-        hi, lo = (source, target) if energy > 0.0 else (target, source)
-        direction = 1 if energy > 0.0 else -1     # emission vs absorption
-        frequency = round(abs(energy) / resolution_mhz) * resolution_mhz
+        first_n = max(data.groundStateN, ell + 1)
+        for jj in (ell - .5, ell + .5):
+            if jj < .5 or abs(jj - j) > 1.:
+                continue
+            yield from (key for key in data.extraLevels
+                        if key[0] < first_n and key[1:] == (ell, jj))
+            n = first_n
+            while True:
+                target = (n, ell, jj)
+                if n > max(tabulated, thermal_n) and cache.E_mhz(*target) >= energy:
+                    break
+                yield target
+                n += 1
 
-        def configuration(state):
-            return (int(state['n']), int(state['l']), float(state['j']))
 
-        key = (configuration(states[hi]), configuration(states[lo]), direction,
-               q, round(frequency, 9))
-        groups.setdefault(key, []).append(index)
-    return groups
+def _fine_outgoing(cache, source, temperature, bbr_n_max):
+    """Isotropic bound-state rates per initial substate, on the fine spectrum."""
+    energy = cache.E_mhz(*source)
+    rate = 0.
+    for target in _e1_partners(cache, source, bbr_n_max):
+        gap = energy - cache.E_mhz(*target)
+        thermal = photon_occupation(abs(gap), temperature) if target[0] <= bbr_n_max else 0.
+        occupation = float(gap > 0.) + thermal
+        if occupation and gap:
+            reduced = cache.reduced_dipole(*source, *target)
+            rate += _E1 * abs(gap) ** 3 * abs(reduced) ** 2 * occupation / (2 * source[2] + 1)
+    return rate
 
 
 def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
@@ -113,71 +132,37 @@ def radiative_channels(cache, states, temperature=0.0, bbr_n_max=None):
     else:
         bbr_n_max = 0
     result = []
-    electronic = [(int(s['n']), int(s['l']), float(s['j'])) for s in states]
-    totals = {}
-    for configuration in set(electronic):
-        lifetime = cache.atom.getStateLifetime(
-            *configuration, temperature=temperature if temperature > 0.1 else 0.0,
-            includeLevelsUpTo=bbr_n_max)
-        if not np.isfinite(lifetime) or lifetime <= 0.0:
-            raise ValueError('ARC 寿命不可用：%r' % (configuration,))
-        totals[configuration] = 1e-6 / lifetime
+    electronic = [fine_configuration(s) for s in states]
+    totals = {key: _fine_outgoing(cache, key, temperature, bbr_n_max)
+              for key in dict.fromkeys(electronic)}
     accounted = np.zeros(len(states))
-    emitted = {}
     fine_energy = {key: float(cache.E_mhz(*key)) for key in totals}
-    coefficient = (2 * np.pi * 1e6) ** 3 * (atom.E_CHARGE * atom.A0) ** 2
-    coefficient /= 3 * np.pi * epsilon_0 * hbar * c ** 3 * 1e6
     for i, first in enumerate(states):
         for j in range(i + 1, len(states)):
             second = states[j]
             lo, hi = (i, j) if first['E_mhz'] < second['E_mhz'] else (j, i)
             freq = float(states[hi]['E_mhz'] - states[lo]['E_mhz'])
-            if not freq:
+            dipole = dipole_q(cache, states[lo], states[hi])
+            strength = np.abs(dipole) ** 2
+            if not strength.any():
                 continue
-            strength = np.abs(dipole_q(cache, states[lo], states[hi])) ** 2
-            if not np.any(strength):
-                continue
-            rates = coefficient * freq ** 3 * strength
-            for q, rate in zip((-1, 0, 1), rates):
+            rates = _E1 * freq ** 3 * strength
+            for q, element, rate in zip((-1, 0, 1), dipole, rates):
                 if rate:
-                    result.append({'from': hi, 'to': lo, 'gamma_mhz': rate, 'q': -q})
-                    emitted.setdefault(hi, []).append(len(result) - 1)
-            # ARC's total omits hyperfine/Zeeman frequency shifts. Subtract
-            # the represented strengths evaluated on that same fine spectrum.
-            fine_freq = abs(fine_energy[electronic[hi]] - fine_energy[electronic[lo]])
-            fine_rate = coefficient * fine_freq ** 3 * strength.sum()
-            fine_nb = _occupation(fine_freq * 1e6, temperature)
-            accounted[hi] += fine_rate * (1.0 + fine_nb)
-            accounted[lo] += fine_rate * fine_nb
-    # Branch accounting.  Every surviving channel keeps its own dipole rate:
-    # rescaling them by total/resolved is exactly what used to hand a missing
-    # branch's rate to the survivors (A), and it also re-folded an entirely
-    # absent target configuration (4D(3/2) for 6P) into 5S/6S/4D(5/2) (B).
-    #
-    #   accounted[i] = outgoing budget at T (emission 1+n_B + absorption n_B)
-    #   totals[i]    = 1/lifetime(T), the ARC total *leaving* rate including
-    #                  black-body absorption to levels above the basis.
-    #
-    # The LOSS residual is the full outgoing deficit `total - accounted`.  Any
-    # target outside the basis (e.g. 62P+ for 60S, or 4D(3/2) for 6P) has no
-    # place to land, so it is booked as LOSS.  This is "missing -> LOSS", not a
-    # re-distribution: the total leaving rate stays equal to ARC, and a 60S-only
-    # basis no longer loses half of its 300 K black-body rate.  Putting the
-    # missing target groups into the basis turns that LOSS back into real
-    # transitions (see tools/bbr_60s_thermal.py).
-    for i in range(len(states)):
-        total = totals[electronic[i]]
-        resolved = accounted[i]
-        channels = emitted.get(i, ())
-        if channels and resolved > total > 0.0:
-            # Over-resolved dipole strengths are shrunk to the calibrated
-            # total; never scale anything up.
-            scale = total / resolved
-            for k in channels:
-                result[k]['gamma_mhz'] *= scale
-            deficit = 0.0
-        else:
-            deficit = total - resolved
-        if deficit > max(abs(total), 1e-12) * 1e-9:
+                    phase = (-1) ** abs(q) * element.conjugate() / abs(element)
+                    result.append({'from': hi, 'to': lo, 'gamma_mhz': rate, 'q': -q,
+                                   'phase': complex(phase)})
+            # The unresolved remainder uses the fine spectrum, including its
+            # own energy ordering. Resolved lines use their actual frequencies.
+            gap = fine_energy[electronic[hi]] - fine_energy[electronic[lo]]
+            fine_rate = _E1 * abs(gap) ** 3 * strength.sum()
+            thermal = photon_occupation(abs(gap), temperature)
+            accounted[hi] += fine_rate * (float(gap > 0.) + thermal)
+            accounted[lo] += fine_rate * (float(gap < 0.) + thermal)
+
+    for i, configuration in enumerate(electronic):
+        total = totals[configuration]
+        deficit = total - accounted[i]
+        if deficit > total * 1e-12:
             result.append({'from': i, 'to': None, 'gamma_mhz': deficit})
     return result, bbr_n_max

@@ -23,7 +23,7 @@ from . import assemble as _asm
 from . import equilibrium as _eq
 from . import kpm as _kpm
 from . import qmc as _qmc
-from .hamiltonian_plan import compile_sparse
+from .hamiltonian_plan import compile_sparse, plan_basis
 from .matrix_free import (hamiltonian_linear_operator, number_sector_basis,
                           check_number_conserving)
 
@@ -275,19 +275,23 @@ def _solve_spectrum(system, base, *, sector, dense_max, memory_budget_mb,
     if source is None:
         raise ValueError('want=spectrum 需要 system["source"] 或 system["psi0"]'
                          '（vector/psi0/diagonal/sparse/full_sparse）')
-    # 当前基：扇区（固定激发数）或全空间
-    idx = None
+    plan = system.get('plan') or {}
+    idx = np.asarray(plan_basis(plan), np.int64) if plan.get('projected') else None
     if sector is not None:
         if 'calib' not in system:
             raise ValueError('扇区谱需要 system["calib"]')
-        check_number_conserving(system['calib'], system.get('Om'), system.get('terms'))
-        idx = number_sector_basis(n_sites, sector)
+        check_number_conserving(system['calib'], system.get('Om'), system.get('terms'),
+                                blockade_edges=plan.get('blockade_edges') or ())
+        if idx is None:
+            idx = number_sector_basis(n_sites, sector)
+        elif plan.get('charge_sector') != sector:
+            idx = idx[basis_bits(n_sites, idx).sum(axis=0) == sector]
         H = hamiltonian_linear_operator(
             system['calib'], system.get('Om'), system.get('delta'),
             system.get('gamma'), system.get('terms'), basis_indices=idx)
     else:
         H = _system_H(system)
-    dim = len(idx) if idx is not None else (1 << n_sites)
+    dim = H.shape[0]
     # |0⟩：显式态矢优先，否则就地求基态
     psi0 = system.get('psi0')
     if psi0 is not None and not isinstance(psi0, (np.ndarray, dict)) and psi0 != 'ground':
@@ -386,8 +390,15 @@ def solve_equilibrium(system, want='gs', *, betas=None, backend='auto',
             chi_max=int(chi_max), truncerr=float(truncerr),
             max_sweeps=int(max_sweeps), mps_dtype=mps_dtype,
             progress_arr=progress_arr,
+            diag_method=system.get('dmrg_diag_method') or 'auto', device=system.get('device', 'cuda'),
             pauli_strings=system.get('pauli_strings'))
     declared_plan = system.get('plan') or {}
+    plan_charge = declared_plan.get('charge_sector')
+    if plan_charge is not None:
+        charge = system.get('charge_sector')
+        if charge is not None and charge != plan_charge:
+            raise ValueError('system.charge_sector 与 HamiltonianPlan 冲突')
+        system['charge_sector'] = plan_charge
     for key in ('Om', 'delta', 'gamma', 'terms'):
         if system.get(key) is None and key in declared_plan:
             system[key] = declared_plan[key]
@@ -575,6 +586,17 @@ def _chi_sweep_rel_diff(swept):
     return float(worst)
 
 
+def _conserving_coefficients_match(system, calib):
+    from .couplings import terms_from_pairs
+
+    pairs = calib.get('pairs') or []
+    active = set(terms_from_pairs(pairs))
+    return ('I3' not in active
+            and all(not atom.get(key) for atom in calib['atoms'] for key in ('Omega_mhz', 'gamma_mhz'))
+            and (system.get('terms') is None or set(system['terms']) == active)
+            and (calib.get('terms') is None or set(calib['terms']) == active))
+
+
 def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                   seed, dense_max, truncerr, max_sweeps, betas, qmc_options,
                   memory_budget_mb, dtype, return_state,mps_dtype,mps_diagnostics,
@@ -611,14 +633,19 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
         if backend == 'dmrg':
             raise ValueError('sector 模式暂不支持 dmrg 后端'
                              '（TeNPy charge 等价能力后续接入）')
-        if ('calib' in system and system.get('H') is None
-                and system.get('H_builder') is None and not plan.get('projected')):
-            check_number_conserving(system['calib'], system.get('Om'), system.get('terms'))
-            idx = number_sector_basis(n_sites, sector)
+        planned_sector = plan.get('charge_sector') == sector
+        if 'calib' in system and not explicit_h and (planned_sector or not plan.get('projected')):
+            check_number_conserving(system['calib'], system.get('Om'), system.get('terms'),
+                                    blockade_edges=plan.get('blockade_edges') or ())
+            from math import comb
+            dim = plan['dim'] if planned_sector else comb(n_sites, sector)
             if backend == 'auto':
-                backend = 'ed' if len(idx) <= dense_max else 'lanczos'
+                backend = 'ed' if dim <= dense_max else 'lanczos'
                 base['backend'] = backend
             if backend == 'gpu-lanczos':
+                if plan.get('projected'):
+                    raise ValueError('projected Plan 的固定 sector 支持 CPU ed/lanczos')
+                idx = number_sector_basis(n_sites, sector)
                 out = _eq.torch_lanczos_ground_state(
                     system['calib'], system.get('Om'), system.get('delta'),
                     system.get('gamma'), system.get('terms'), basis_indices=idx,
@@ -628,25 +655,42 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                 return dict(base, sector=int(sector), dim_sub=len(idx), sector_idx=idx, **out)
             if backend not in ('ed', 'lanczos'):
                 raise ValueError('该后端不支持固定 sector')
-            Hsub = hamiltonian_linear_operator(
-                system['calib'], system.get('Om'), system.get('delta'),
-                system.get('gamma'), system.get('terms'), basis_indices=idx)
-            if backend == 'ed' and len(idx) <= dense_max:
-                Hsub = np.column_stack([Hsub @ np.eye(1, len(idx), j).ravel()
-                                       for j in range(len(idx))])
+            calib = system['calib']
+            pairs = calib.get('pairs') or []
+            edges = {tuple(sorted((p['i'], p['j']))) for p in pairs}
+            ids = {a.get('id', i) for i, a in enumerate(calib['atoms'])} if planned_sector else set()
+            if (planned_sector and not plan.get('projected') and len(ids) == n_sites
+                    and len(edges) == len(pairs) and _conserving_coefficients_match(system, calib)):
+                from .fixed_charge import compile_fixed_charge
+                compiled = compile_fixed_charge(calib, sector, memory_budget_mb=memory_budget_mb,
+                                                krylov_vectors=max(20, 2 * int(k) + 1), n_eigenpairs=k,
+                                                shared_structure=True)
+                idx, Hsub = compiled.basis, compiled.hamiltonian(calib, system.get('delta'))
+            else:
+                idx = (np.asarray(plan_basis(plan), np.int64) if planned_sector
+                       else number_sector_basis(n_sites, sector))
+                if backend == 'ed' and dim <= dense_max:
+                    from .assemble import build_H_sparse
+                    Hsub = build_H_sparse(calib, Om=system.get('Om'), delta=system.get('delta'),
+                                          gamma=system.get('gamma'), terms=system.get('terms'), basis_indices=idx)
+                else:
+                    Hsub = hamiltonian_linear_operator(calib, system.get('Om'), system.get('delta'),
+                                                       system.get('gamma'), system.get('terms'), basis_indices=idx)
             r = _eq.ground_state(Hsub, dense_max=dense_max if backend == 'ed' else 0,
-                                 k=k, v0=v0, seed=seed)
-            bits = np.array([((idx >> (int(n_sites)-1-i)) & 1)
-                             for i in range(int(n_sites))])
+                                 k=k, v0=v0, seed=seed, memory_budget_mb=memory_budget_mb)
             p_sub = np.abs(r['vec']) ** 2
-            obs = dict(n_atom=bits @ p_sub)
+            bits = np.empty((n_sites, len(idx)), bool)
+            for i in range(n_sites):
+                bits[i] = (idx >> (n_sites - 1 - i)) & 1
+            # Reduce occupations one site at a time to avoid a wide float copy.
+            obs = dict(n_atom=np.array([p_sub[bit].sum() for bit in bits]))
             if len(idx) <= CORR_MAX_DIM:
                 # 固定扇区内的连通占据关联（= 连通 S^zS^z）；与全空间同一定义
                 from .observables import corr_matrix
                 obs['corr'] = corr_matrix(bits, p_sub)
             return dict(base, sector=int(sector), charge_sector=int(sector),
                         dim_sub=len(idx), sector_idx=idx, E0=r['E0'], gap=r['gap'],
-                        evals=r['evals'], **({'vec': r['vec']} if return_state else {}),
+                        evals=r['evals'], eigensolver=r['backend'], **({'vec': r['vec']} if return_state else {}),
                         **_pauli_observables(system, r['vec'], n_sites, states=idx),
                         **obs)
         if backend not in ('auto', 'ed', 'lanczos'):
@@ -662,7 +706,8 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
         Hfull = _system_H(system)
         r = _eq.ground_state(Hfull, sector=int(sector),
                              sector_labels=labels, sector_check=sector_check,
-                             dense_max=dense_max, k=k, v0=v0, seed=seed)
+                             dense_max=dense_max if backend != 'lanczos' else 0,
+                             k=k, v0=v0, seed=seed, memory_budget_mb=memory_budget_mb)
         # vec 为**子空间**本征矢；全局矢需调用方按 sector_idx 自行展开。
         codes = r['sector_idx'] if projected_codes is None else projected_codes[r['sector_idx']]
         if backend == 'auto':
@@ -671,11 +716,13 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                     sector_idx=codes, E0=r['E0'], gap=r['gap'],
                     **({'n_atom': basis_bits(n_sites,codes) @ abs(r['vec'])**2}
                        if projected_codes is not None else {}),
-                    evals=r['evals'], **({'vec': r['vec']} if return_state else {}))
+                    evals=r['evals'], eigensolver=r['backend'], **({'vec': r['vec']} if return_state else {}))
     if backend == 'dmrg':
         if plan.get('projected'):
             raise ValueError('DMRG 当前未接入 projected HamiltonianPlan；请先选择 ed 或 qmc')
         from . import dmrg as _dm
+        local_options = dict(diag_method=system.get('dmrg_diag_method') or 'default',
+                             device=system.get('device', 'cuda'))
         if system.get('ladder'):
             if (mps_dtype!='auto' or mps_diagnostics is not None or system.get('mps_order') is not None or system.get('psi0') is not None):
                 raise ValueError('Finite-MPS extensions require generic calib, not the legacy ladder shortcut')
@@ -683,9 +730,10 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                 raise ValueError('ladder 快捷入口不支持 charge_sector/return_state；请使用通用 calib')
             # 均匀 2-leg 阶梯快捷入口（equibench_dmrg* 钉的就是这条）
             out = _dm.dmrg_ladder(chi_max=chi_max,
+                                          **local_options,
                                           **_ladd_to_kwargs(system['ladder']))
             return dict(base, E0=out['E0'], gap=out.get('gap'),
-                        S=out.get('S_mid'), chi=out.get('chi'))
+                        S=out.get('S_mid'), chi=out.get('chi'), performance=out['performance'])
         if 'calib' not in system:
             raise ValueError("dmrg 后端需 system['calib']（任意点云）"
                              "或 system['ladder']（均匀阶梯）")
@@ -703,7 +751,7 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                 pauli_strings=system.get('pauli_strings'),
                 progress_arr=(progress_arr if progress_view is None
                               else progress_view),
-                n_excited=n_excited)
+                n_excited=n_excited, **local_options)
         swept = []
         if chi_sweep:
             # 同一求解器按 χ 跑几遍：成本不同、算法不变（不是新求解器）。
@@ -749,6 +797,7 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
                     charge_sector=out.get('charge_sector'),
                     conserve=('Sz' if out.get('charge_sector') is not None else None),
                     error_report=out.get('error_report',{}),used_options=out.get('used_options',{}),
+                    performance=out.get('performance'),
                     **{key:out[key] for key in ['energy_variance','permutation_overlap',
                                                 'diagnostics','corr','pauli_strings',
                                                 'pauli_string_labels'] if key in out},
@@ -792,11 +841,11 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
     if backend == 'lanczos':
         r = _eq.ground_state(H if isinstance(H, sp.linalg.LinearOperator)
                              else H if sp.issparse(H) else sp.csr_matrix(H),
-                             dense_max=0, k=k, v0=v0, seed=seed)
+                             dense_max=0, k=k, v0=v0, seed=seed, memory_budget_mb=memory_budget_mb)
     else:  # ed
         r = _eq.ground_state(H if isinstance(H, np.ndarray)
                              else sp.csr_matrix(H),
-                             dense_max=dense_max, k=k, v0=v0, seed=seed)
+                             dense_max=dense_max, k=k, v0=v0, seed=seed, memory_budget_mb=memory_budget_mb)
     if plan.get('projected'):
         st = np.asarray(system['plan']['states'], dtype=int)
         obs = dict(n_atom=basis_bits(n_sites, st) @ (np.abs(r['vec']) ** 2))
@@ -806,7 +855,7 @@ def _solve_ground(system, base, *, sector, k, v0, sector_check, chi_max,
         obs.update(_pauli_observables(system, r['vec'], n_sites))
     else:
         obs = _pauli_observables(system, r['vec'], n_sites)
-    return dict(base, E0=r['E0'], gap=r['gap'], evals=r['evals'],
+    return dict(base, E0=r['E0'], gap=r['gap'], evals=r['evals'], eigensolver=r['backend'],
                 **({'vec': r['vec']} if return_state else {}), **obs)
 
 

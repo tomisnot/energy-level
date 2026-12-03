@@ -27,7 +27,7 @@ def check_checkpoints(engine, root):
     local = root / "local-checkpoints"
     remote = root / "ELCompute" / "checkpoints"
     params = {
-        "dynamic.mode": 2, "dynamic.t_max": 0.30, "dynamic.npts": 4,
+        "dynamic.mode": 2, "dynamic.time_ns": {"end": 0.30, "samples": 4},
         "manybody.solver": "tdvp-dense", "manybody.max_step_ns": 0.05,
         "manybody.psi0": "rggg", "manybody.mps_order": [0, 1, 2, 3],
         "manybody.calib": {
@@ -169,7 +169,7 @@ sys.exit(255)
 
 def main():
     params = {
-        "dynamic.mode": 2, "dynamic.t_max": 2.0, "dynamic.npts": 9,
+        "dynamic.mode": 2, "dynamic.time_ns": {"end": 2.0, "samples": 9},
         "manybody.solver": "ed",
         "manybody.calib": {
             "atoms": [

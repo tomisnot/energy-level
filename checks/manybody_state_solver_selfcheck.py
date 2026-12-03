@@ -135,7 +135,7 @@ check('charged local observables are supported',np.max(np.abs(whole['observables
 params={'manybody.calib':{'atoms':[dict(id=a['id'],pos=a['pos']) for a in cal['atoms']],
                           'pairs':list(cal.get('pairs') or [])},
         'manybody.psi0':state,'manybody.solver':'auto','manybody.return_state':True,
-        'dynamic.t_max':.05/CONV,'dynamic.npts':2,'manybody.max_step_ns':.05/CONV}
+        'dynamic.time_ns': {'end': .05/CONV, 'samples': 2},'manybody.max_step_ns':.05/CONV}
 prepared=runspec_mb.build_run_manybody(None,params)
 routed=runspec.evolve_run(prepared)
 check('RunSpec routes native state and returns successor',prepared['method']=='tdvp'

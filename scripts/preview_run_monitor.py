@@ -21,7 +21,7 @@ def main():
                   Omega_mhz=1.1+.1*i, Omega_phase_rad=i*.5, delta_mhz=.2*(i-2))
              for i in range(6)]
     pairs = [dict(i=i, j=i+1, J=.3) for i in range(5)]
-    config = {'dynamic.mode': 2, 'dynamic.t_max': 1200., 'dynamic.npts': 121,
+    config = {'dynamic.mode': 2, 'dynamic.time_ns': {'end': 1200., 'samples': 121},
               'manybody.calib': dict(atoms=atoms, pairs=pairs),
               'manybody.solver': 'ed', 'manybody.loops': [[0, 1, 4, 3], [1, 2, 5, 4]]}
     with tempfile.TemporaryDirectory(prefix='el-visual-preview-') as folder:

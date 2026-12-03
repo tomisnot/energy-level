@@ -376,34 +376,17 @@ def schmidt_cut(state, cut=0):
                 excitation_per_charge=1. / int(q[r] - q[g]), excitation_unit='excitation')
 
 
-def _lowest_local_block(effective, guess):
-    """Lowest vector only, in the same charge block as TeNPy's ED_block."""
-    from scipy.linalg import eigh
-    from tenpy.linalg import np_conserved as npc
-
-    fused = guess.combine_legs(effective.acts_on, qconj=+1)
-    hamiltonian = effective.to_matrix()
-    qi = fused.legs[0].get_qindex_of_charges(fused.qtotal)
-    block = hamiltonian.get_block(np.array([qi, qi], np.intp))
-    if block is None:
-        return 0., guess, -1, 0.
-    energies, vectors = eigh(block, subset_by_index=[0, 0], check_finite=False)
-    theta = fused.zeros_like()
-    theta.dtype = np.promote_types(block.dtype, guess.dtype)
-    theta.get_block(np.array([qi], np.intp), insert=True)[:] = vectors[:, 0]
-    theta = theta.split_legs([0]).iset_leg_labels(effective.acts_on)
-    change = 1. - abs(npc.inner(guess, theta, 'labels', do_conj=True))
-    return float(energies[0]), theta, -1, change
-
-
 def idmrg_solver_options(value):
     allowed = {'diag_method', 'mpo_method', 'check_every', 'environment_sweeps',
                'initial_environment', 'energy_tol', 'entropy_tol', 'verify_energy',
-               'mixer_params', 'stationarity_frac'}
+               'mixer_params', 'stationarity_frac', 'device'}
     if value is None:
         return {}
     if not isinstance(value, dict) or value.keys() - allowed:
         raise ValueError('iDMRG solver_options 的可选字段：' + ', '.join(sorted(allowed)))
+    if 'diag_method' in value:
+        from .idmrg_local import validate_diag_method
+        validate_diag_method(value['diag_method'])
     return dict(value)
 
 
@@ -415,7 +398,8 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
                        cut=None, cancel=None, min_sweeps=2, diag_method='auto',
                        mpo_method='exact_sparse', check_every=None, environment_sweeps=None,
                        initial_environment='auto', energy_tol=None, entropy_tol=None,
-                       verify_energy=False, mixer_params=None, stationarity_frac=1e-2):
+                       verify_energy=False, mixer_params=None, stationarity_frac=1e-2,
+                       device='cuda'):
     """Run TeNPy infinite two-site DMRG; return bulk observables per unit cell."""
     started = perf_counter()
     _require_tenpy()
@@ -429,22 +413,8 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
             raise ValueError('charge_sector 越界（cell=%d）' % n)
     if diag_method == 'auto':
         diag_method = 'lowest_block' if charge_sector is not None and chi_max <= 16 else 'default'
-    cuda_methods = ('cuda_lanczos', 'cuda_lanczos_mixed')
-    if diag_method not in ('default', 'lanczos', 'ED_block', 'lowest_block', *cuda_methods):
-        raise ValueError('diag_method 只允许 auto、default、lanczos、ED_block、lowest_block、'
-                         'cuda_lanczos 或 cuda_lanczos_mixed')
-    cuda_device = None
-    mixed_cuda = diag_method == 'cuda_lanczos_mixed'
-    if diag_method in cuda_methods:
-        if charge_sector is None:
-            raise ValueError(f'{diag_method} 需要指定 U(1) charge_sector')
-        try:
-            from .idmrg_cuda import cuda_local_ground_state, mixed_local_ground_state, require_cuda_device
-        except ModuleNotFoundError as exc:
-            if exc.name != 'torch':
-                raise
-            raise RuntimeError(f'{diag_method} 需要 CUDA 版 PyTorch') from exc
-        cuda_device = require_cuda_device(diag_method)
+    from .idmrg_local import LocalDmrgSolver
+    local_solver = LocalDmrgSolver(diag_method, device, block_cpu=charge_sector is not None)
     if initial_environment not in ('auto', 'iterative', 'transfer', 'finite'):
         raise ValueError("initial_environment 只允许 auto、iterative、transfer 或 finite")
     if not isinstance(mixer, bool) and mixer not in ('DensityMatrixMixer', 'SubspaceExpansion'):
@@ -468,7 +438,6 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
     from tenpy.algorithms.dmrg import TwoSiteDMRGEngine
     from tenpy.tools.optimization import temporary_level
     from tenpy import __version__
-    from .idmrg_local import cpu_local_ground_state
     from .runtime import blas_thread_limit, check_cancel, report_progress
     from .state import checkpoint_path, load_state_checkpoint, product_vectors, save_state_checkpoint
     check_cancel(progress_arr, cancel)
@@ -509,8 +478,6 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
                                and mpo_method == 'exact_sparse' else 'iterative')
 
     optimized_times, environment_times = [], []
-    cuda_times = []
-    mixed_accepted = 0
     stationarity = {'hits': 0}
 
     class CancellableDMRG(TwoSiteDMRGEngine):
@@ -586,24 +553,8 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
             return value
 
         def diag(self, theta_guess):
-            nonlocal mixed_accepted
-            if (diag_method == 'lowest_block' or mixed_cuda) and self.eff_H.N <= 1024:
-                return _lowest_local_block(self.eff_H, theta_guess)
-            if cuda_device is not None and self.eff_H.N >= self.options.get('max_N_for_ED', 400, int):
-                check_cancel(progress_arr, cancel)
-                before = perf_counter()
-                if mixed_cuda:
-                    result, accepted = mixed_local_ground_state(
-                        self.eff_H, theta_guess, self.lanczos_params, cuda_device)
-                    mixed_accepted += int(accepted)
-                else:
-                    result = cuda_local_ground_state(self.eff_H, theta_guess, self.lanczos_params, cuda_device)
-                cuda_times.append(perf_counter() - before)
-                return result
-            if (charge_sector is not None and self.eff_H.N > 1024
-                    and diag_method in ('default', 'lowest_block')):
-                return cpu_local_ground_state(self.eff_H, theta_guess, self.lanczos_params)
-            return super().diag(theta_guess)
+            check_cancel(progress_arr, cancel)
+            return local_solver.diag(self, theta_guess, super().diag)
 
         def run_iteration(self):
             if check_every is None:
@@ -622,7 +573,7 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
             return super().stopping_criterion(iteration_start_time)
 
     opts = dict(max_sweeps=int(max_sweeps), min_sweeps=int(min_sweeps), mixer=mixer,
-                combine=True, diag_method='default' if diag_method in ('lowest_block', *cuda_methods) else diag_method,
+                combine=True, diag_method=local_solver.tenpy_method,
                 # EL finalizes the output MPS once after the engine's mixer cleanup.
                 norm_tol=None,
                 trunc_params=dict(chi_max=int(chi_max),
@@ -725,15 +676,10 @@ def idmrg_ground_state(spec, *, charge_sector=None, chi_max=128,
         environment_sweep_seconds=float(sum(environment_times)),
         environment_sweeps=len(environment_times), measurement_seconds=perf_counter()-before_measurements,
         total_seconds=perf_counter()-started,
-        mpo_bond_dimension=max(map(int, model.H_MPO.chi)), diag_method=diag_method,
+        mpo_bond_dimension=max(map(int, model.H_MPO.chi)),
         mpo_method=mpo_method, initial_environment=initial_environment,
+        **local_solver.performance(),
         **getattr(model, 'el_mpo_diagnostics', {}))
-    if cuda_device is not None:
-        result['performance'].update(cuda_device=str(cuda_device), cuda_local_updates=len(cuda_times),
-                                     cuda_local_seconds=sum(cuda_times))
-    if mixed_cuda:
-        result['performance'].update(cuda_mixed_accepted=mixed_accepted,
-                                     cuda_mixed_fallbacks=len(cuda_times) - mixed_accepted)
     if return_state or checkpoint_out is not None:
         state = dict(kind='infinite_mps', backend='tenpy', version=1,
                      backend_version=__version__, psi=psi, space=space, space_id=space_id,

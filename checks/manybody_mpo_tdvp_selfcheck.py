@@ -48,8 +48,7 @@ def main():
 
     # 产品路径与拒绝面
     from src.core import protocol
-    p = {'manybody.calib': cal, 'dynamic.mode': 2, 'dynamic.t_max': 1.0,
-         'dynamic.npts': 2, 'manybody.want': '', 'manybody.solver': 'tdvp-mpo',
+    p = {'manybody.calib': cal, 'dynamic.mode': 2, 'dynamic.time_ns': {'end': 1.0, 'samples': 2}, 'manybody.want': '', 'manybody.solver': 'tdvp-mpo',
          'manybody.psi0': 'rggg', 'manybody.chi_max': 16,
          'manybody.max_step_ns': 1.0}
     out = protocol.evolve_run(protocol.build_run(None, p))

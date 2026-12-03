@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""mixed 引擎契约自检（2026-09-22）：`psi_amp` / `_BW_STATS` / diag 写入端。
+"""mixed 引擎契约自检（2026-09-22）：`psi_amp` / 带宽诊断 / diag 写入端。
 
 覆盖三条**已修但原先无判据**的缺陷（手册 §8.2/§8.3/§8.4/§8.8）——没有判据的修复
 下次改动就会悄悄退化，故每条都带**致死性**（把修复改回去必须变红）。
@@ -17,10 +17,8 @@
      A4 两体 mixed：scipy 对照路径也必须能 `record_amp`（另一半的同类坑）。
      A5 两体 mixed：`|psi_amp|²` == 末态 pops。
 
-  B. `_BW_STATS` 跨运行独立（P1-3）
-     原实现唯一清零口在 `if diag:` 块内 ⇒ `diag=False` 的运行仍然累积，
-     随后任一 `diag=True` 的运行报出"本进程至今所有运行之和"（实测 16/32/48）。
-     致死：去掉 `_reset_bw_stats()` ⇒ B2 变红（第 4 次报 4×）。
+  B. 带宽诊断跨运行独立（P1-3）
+     单次运行报告自己的剔除次数。连续运行与单次报告的计数相等。
 
   C. diag 写入端（P1-4）
      `diag.summarize/warnings` 读的 `meta.keep/n_drop_cap/n_drop_phase`、
@@ -123,23 +121,20 @@ C.check('A scipy 路径 psi_amp 亦为 N²',
         ampS is not None and ampS.shape == (len(stB) ** 2,),
         f'shape={None if ampS is None else ampS.shape}')
 
-# ======================= B. _BW_STATS 跨运行独立 =======================
+# ======================= B. 带宽诊断跨运行独立 =======================
 # 场景：光学场 + 40 GHz 能级差 ⇒ 光场对 |ΔD| ≥ BW_OPT(20 GHz) 被丢 ⇒ n_drop_bw>0
 stC = _levels(40000.0)
 fC = EM_group(stC, Wave('光', 295.7237e6, GaussianEnv(0.25, 30.0), pol='π',
                         intensity_mwcm2=1e3))
 tC = np.linspace(0.0, 0.5, 3)
 
-# 前 3 次 **diag=False**（原实现的累积来源），第 4 次 diag=True
+rD1 = EM.evolve_mixed_pair(stC, fC, fC, 0, 0, tC, diag=True)
+n_bw1 = rD1['diag']['meta'].get('n_drop_bw')
 for _ in range(3):
     EM.evolve_mixed_pair(stC, fC, fC, 0, 0, tC, diag=False)
 rD = EM.evolve_mixed_pair(stC, fC, fC, 0, 0, tC, diag=True)
 n_bw = rD['diag']['meta'].get('n_drop_bw')
-# 单次运行的真值（干净进程状态下的独立测量）
-EM._reset_bw_stats()
-rD1 = EM.evolve_mixed_pair(stC, fC, fC, 0, 0, tC, diag=True)
-n_bw1 = rD1['diag']['meta'].get('n_drop_bw')
-C.group('B _BW_STATS 每次运行独立（不跨运行累积）', [
+C.group('B 带宽诊断每次运行独立', [
     (f'确有 BW 丢弃（n_drop_bw={n_bw1} > 0，场景有效）',
      n_bw1 is not None and int(n_bw1) > 0),
     (f'3 次 diag=False 后 diag=True 仍报单次值（{n_bw} == {n_bw1}，'
@@ -151,7 +146,7 @@ C.group('B _BW_STATS 每次运行独立（不跨运行累积）', [
 # 场景：微波对**仅因成本窗**被剔除（Θ 判据本会保留）⇒ n_drop_cap>0 且告警可触发
 stE = _levels(1000.0)
 w_mw = Wave('微波', 900.0, SquareEnv(0.0, 1.0, 1.0, 100.0), pol='π',
-            intensity_mwcm2=1.0)
+            a_plus=10.0 * A2)
 fE = EM_group(stE, w_mw)
 tE = np.linspace(0.0, 100.0, 3)
 rE = EM.evolve_mixed(stE, fE, 0, tE, diag=True, phase_budget=1.0)

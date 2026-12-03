@@ -81,7 +81,7 @@ def _normalize(calib, delta):
 
 
 def compile_fixed_charge(calib, number, *, storage='auto', memory_budget_mb=None,
-                         krylov_vectors=32, n_eigenpairs=2, copies=1):
+                         krylov_vectors=32, n_eigenpairs=2, copies=1, shared_structure=False):
     """Compile once for a fixed site order, particle number and set of pairs.
 
     Choose `csr` to reuse its sparsity pattern, `indexed` to cache only
@@ -113,8 +113,8 @@ def compile_fixed_charge(calib, number, *, storage='auto', memory_budget_mb=None
     estimates = {
         'matrix_free': copies * max(basis_peak, structure + matvec_peak + solve),
         'indexed': copies * max(basis_peak, structure + indexed + matvec_peak + solve),
-        'csr': copies * max(basis_peak, structure + (4 * index_bytes + 16) * nnz,
-                            structure + csr + (16 + index_bytes) * nnz + solve),
+        'csr': copies * max(basis_peak, structure + csr + 6 * index_bytes * dim,
+                            structure + csr + (16 + (0 if shared_structure else index_bytes)) * nnz + solve),
     }
     if storage not in ('auto', *estimates):
         raise ValueError('storage 必须为 auto/csr/indexed/matrix_free')
@@ -126,11 +126,11 @@ def compile_fixed_charge(calib, number, *, storage='auto', memory_budget_mb=None
         raise MemoryError(f'{storage} 固定荷 ED 预计需要 {estimates[storage]/2**20:.2f} MiB'
                           f'（维度 {dim}，含求解空间与 {copies} 份并发副本），超过预算')
     return FixedChargeED(n, number, ids, tuple(sorted(edges)), storage,
-                         estimates, per_edge, nnz, index_bytes)
+                         estimates, per_edge, nnz, index_bytes, shared_structure)
 
 
 class FixedChargeED:
-    def __init__(self, n, number, ids, edges, storage, estimates, per_edge, nnz, index_bytes):
+    def __init__(self, n, number, ids, edges, storage, estimates, per_edge, nnz, index_bytes, shared_structure):
         self.basis = number_sector_basis(n, number)
         self.basis.flags.writeable = False
         self.dim, self.n, self.number, self.nnz = len(self.basis), n, number, nnz
@@ -139,6 +139,8 @@ class FixedChargeED:
         self.storage_estimates = estimates.copy()
         self.structure_fingerprint = _digest(('el.fixed_charge.msb.v1', n, number, ids, edges))
         self._index_dtype = np.int32 if index_bytes == 4 else np.int64
+        self._shared_structure = shared_structure
+        self._per_edge = per_edge
         self._bits = np.empty((n, self.dim), np.int8)
         for i, bit in enumerate(self._bits):
             bit[:] = (self.basis >> (n - 1 - i)) & 1
@@ -157,25 +159,31 @@ class FixedChargeED:
 
     def _compile_csr(self):
         dim = self.dim
-        src = np.empty(self.nnz, self._index_dtype)
-        dst = np.empty_like(src)
-        src[:dim] = dst[:dim] = np.arange(dim, dtype=self._index_dtype)
+        counts = np.ones(dim, dtype=self._index_dtype)
+        for channel in self._channels:
+            rows, cols = self._indices(channel)
+            counts[rows] += 1
+            counts[cols] += 1
+        self._rowptr = np.empty(dim + 1, self._index_dtype)
+        self._rowptr[0] = 0
+        np.cumsum(counts, out=self._rowptr[1:])
+        cursor = self._rowptr[:-1].copy()
+        self._col = np.empty(self.nnz, self._index_dtype)
+        self._slot = np.empty(self.nnz, self._index_dtype)
+        self._col[cursor] = np.arange(dim, dtype=self._index_dtype)
+        self._slot[:dim] = cursor
+        cursor += 1
         offset = dim
         for channel in self._channels:
             rows, cols = self._indices(channel)
             size = len(rows)
-            src[offset:offset + size], dst[offset:offset + size] = cols, rows
-            offset += size
-            src[offset:offset + size], dst[offset:offset + size] = rows, cols
-            offset += size
-        order = np.lexsort((src, dst))
-        self._col = src[order]
-        self._rowptr = np.empty(dim + 1, self._index_dtype)
-        self._rowptr[0] = 0
-        np.cumsum(np.bincount(dst, minlength=dim), out=self._rowptr[1:])
-        self._slot = np.empty(self.nnz, self._index_dtype)
-        self._slot[order] = np.arange(self.nnz, dtype=self._index_dtype)
-        self._per_edge = (self.nnz - dim) // (2 * len(self.edges)) if self.edges else 0
+            for dest, source in ((rows, cols), (cols, rows)):
+                slots = cursor[dest]
+                self._slot[offset:offset+size] = slots
+                self._col[slots] = source
+                cursor[dest] += 1
+                offset += size
+        self._col.flags.writeable = self._rowptr.flags.writeable = False
 
     def _coefficients(self, calib, delta):
         ids, edges, delta = _normalize(calib, delta)
@@ -214,8 +222,11 @@ class FixedChargeED:
                     start = dim + 2 * k * size
                     data[self._slot[start:start + size]] = hop
                     data[self._slot[start + size:start + 2 * size]] = np.conjugate(hop)
-            return csr_matrix((data, self._col.copy(), self._rowptr.copy()),
-                              shape=(dim, dim))
+            # Shared buffers are consumed by numerical kernels as read-only.
+            indices, indptr = self._col, self._rowptr
+            if not self._shared_structure:
+                indices, indptr = indices.copy(), indptr.copy()
+            return csr_matrix((data, indices, indptr), shape=(dim, dim))
 
         def matvec(v):
             v = np.asarray(v).reshape(-1)

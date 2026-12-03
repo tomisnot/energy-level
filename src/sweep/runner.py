@@ -258,7 +258,7 @@ def _run_point(idx, delta):
             'elapsed_s': round(_now() - t0, 3),
             'two_body': bool(run['two_body']), 'method': run['method'],
             'basis_n': len(run['states']),
-            't_max_ns': run['t_max'], 'npts': run['npts'],
+            't_max_ns': float(run['t'][-1]), 'npts': len(run['t']),
             'summary': sm, 'npz': npz,
             'warnings': probs,
             'vdd_nnz': (None if run.get('vdd_matrix') is None

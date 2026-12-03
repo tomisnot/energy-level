@@ -32,10 +32,7 @@ from src.core import static_atom as SA                     # noqa: E402
 from src.core import atomic_levels as AL                   # noqa: E402
 from mecha.authority import Mode                           # noqa: E402
 from mecha.errors import GateDenied, MechaError            # noqa: E402
-from mecha.gate import Channel                             # noqa: E402
-from mecha.toolhost import LocalToolHost                   # noqa: E402
-
-from mecha_v2.bridge import V2Bridge, _build_gui_tools  # noqa: E402
+from mecha_v2.bridge import V2Bridge                       # noqa: E402
 
 EL_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 C = Checker('drive_wave')
@@ -45,14 +42,12 @@ br = V2Bridge.for_gui(el_root=EL_ROOT, data_root=_TMP)
 br.write_many({'groups.list': [dict(n=60, l=0, j=0.5), dict(n=60, l=1, j=1.5)],
                'field.B_gauss': 21.7, 'field.E_vpcm': 0.0,
                'dynamic.mode': 0, 'dynamic.method': 'mixed',
-               'dynamic.t_max': 50.0, 'dynamic.npts': 51,
+               'dynamic.time_ns': {'end': 50.0, 'samples': 51},
                'dynamic.decay_index': 0},
               reason='判据基组', actor='gui')
 
 # 工具面（AI 通道 + AI 模式——set_drive 走真门）
-ai = Channel("ai")
-tools = _build_gui_tools(br._engine, br._gate, br._authority, ai, br.jobs)
-_HOST = LocalToolHost(tools)          # 调用唯一路径（与 MCP 面同一层）
+_HOST = br._software.toolhost        # 与 MCP 使用同一工具注册表
 br.switch_mode(Mode.AI, actor='human')
 
 
@@ -123,15 +118,15 @@ RABI = 50.0
 wd = _call('set_drive', src=SRC_K, tgt=TGT_K, rabi_mhz=RABI, pulse='pi',
            mode='replace')['wave']
 # 独立路径：从落库光强用 static_atom 正向公式复算 Ω
-_om_back = SA.rabi_mhz(_D, SA.field_e0_sq(wd['intensity']), 1.0)
+_om_back = SA.rabi_mhz(_D, SA.field_e0_sq(wd['intensity_mwcm2']), 1.0)
 # 反向入口：给 intensity 应得同一 Ω 的波
-wi = _call('set_drive', src=SRC_K, tgt=TGT_K, intensity_mwcm2=wd['intensity'],
+wi = _call('set_drive', src=SRC_K, tgt=TGT_K, intensity_mwcm2=wd['intensity_mwcm2'],
            duration_ns=10.0, mode='replace')['wave']
 C.group('B Rabi↔光强往返 + SA 独立复算一致（两条路径互证）', [
-    ('落库 intensity > 0', wd['intensity'] > 0),
+    ('落库 intensity > 0', wd['intensity_mwcm2'] > 0),
     ('SA 复算 Ω 往返 == 目标（%.6f vs %.1f）' % (_om_back, RABI),
      abs(_om_back - RABI) < 1e-6),
-    ('intensity 入口与 rabi 入口落库逐位一致', wi['intensity'] == wd['intensity']),
+    ('intensity 入口与 rabi 入口落库逐位一致', wi['intensity_mwcm2'] == wd['intensity_mwcm2']),
 ])
 
 # ---------------- C. π/π2 时长 == 500/Ω、250/Ω ----------------
@@ -154,13 +149,13 @@ def _gate_rejects(wave):
         return True
 
 
-_bad_pol = _gate_rejects({'name': 'x', 'freq_mhz': 2e4, 'intensity': 1.0,
+_bad_pol = _gate_rejects({'name': 'x', 'freq_mhz': 2e4, 'intensity_mwcm2': 1.0,
                           'pol': 'x', 'offset_ns': 0.0,
                           'env': ['square', 0.0, 1.0, 1.0, 8.0]})
-_bad_env = _gate_rejects({'name': 'y', 'freq_mhz': 2e4, 'intensity': 1.0,
+_bad_env = _gate_rejects({'name': 'y', 'freq_mhz': 2e4, 'intensity_mwcm2': 1.0,
                           'pol': 'π', 'offset_ns': 0.0,
                           'env': ['square', 0.0, 1.0]})       # 元素不足（须 ≥4）
-_bad_freq = _gate_rejects({'name': 'z', 'freq_mhz': 'abc', 'intensity': 1.0,
+_bad_freq = _gate_rejects({'name': 'z', 'freq_mhz': 'abc', 'intensity_mwcm2': 1.0,
                            'pol': 'π', 'offset_ns': 0.0,
                            'env': ['square', 0.0, 1.0, 1.0, 8.0]})
 C.group('D 非法波形在 Gate **当场**被拒（validate_wave_list；I6/D5）', [
@@ -190,10 +185,10 @@ C.group('E append（默认）/ replace（整组替换）语义（扫描 P0 坑�
 _t = np.linspace(0, 100, 12001)
 _a = np.cos(2 * np.pi * _t / 50.0)
 br.write('dynamic.waves_single',
-         [{'name': 'big', 'freq_mhz': 2e4, 'intensity': 1.0, 'pol': 'π',
+         [{'name': 'big', 'freq_mhz': 2e4, 'intensity_mwcm2': 1.0, 'pol': 'π',
            'offset_ns': 0.0, 'env': ['file', _t.tolist(), _a.tolist()]}],
          reason='判据大 file 包络', actor='ai')
-gw = tools.execute('read_waves', {'atom': 'single'})
+gw = _HOST.call('read_waves', {'atom': 'single'})
 assert not gw.get('is_error'), gw
 _sum = gw['value']['waves'][0]
 C.group('F read_waves 摘要不内联大数组（file 包络只回形状，I3）', [

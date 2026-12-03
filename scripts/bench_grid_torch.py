@@ -44,14 +44,12 @@ TRAP_SPEC = dict(field='trap', max_modes=12, edge_tolerance=.05)
 
 def driven_box(n, **extra):
     """n³ 驱动传播：Gaussian 空间因子 ⇒ 每个格点一套局部传播子 ⇒ 批量 eigh。"""
-    return dict(n_xyz=[n, n, n], x_max_um=1.2, y_max_um=1.2,
-                z_min_um=-1.2, z_max_um=1.2, sigma_z_um=.22,
+    return dict(n_xyz=[n, n, n], box_um=[-1.2, 1.2], sigma_um=.22,
                 dt_ns=.05, keep_psi=True, M=4, detector=DETECTOR,
                 external_view=False, cache_mb=0.0, **extra)
 
 
-TRAP_BOX = dict(n_xyz=[10, 10, 12], x_max_um=.9, y_max_um=.9, z_min_um=-1.1,
-                z_max_um=1.1, dt_ns=2.e4, external_view=False)
+TRAP_BOX = dict(n_xyz=[10, 10, 12], box_um=[[-.9, .9], [-.9, .9], [-1.1, 1.1]], dt_ns=2.e4, external_view=False)
 
 
 class EighClock:

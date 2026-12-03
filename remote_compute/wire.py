@@ -75,7 +75,7 @@ def json_bytes(value, *, default=None):
 
 
 def encode_config_number(value):
-    # Local build_calib may store complex J/A values before an AI job takes its snapshot.
+    # Other numerical inputs can still carry Python/NumPy scalars.
     if isinstance(value, complex):
         return {"$el_complex": [value.real, value.imag]}
     if isinstance(value, np.generic) and not isinstance(value.item(), np.generic):

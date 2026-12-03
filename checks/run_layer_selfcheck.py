@@ -52,11 +52,11 @@ GROUPS = [dict(n=60, l=0, j=0.5, ms=[0.5]), dict(n=60, l=1, j=1.5, ms=[-0.5])]
 STATES = make_levels(cache, [dict(kind='mJ', n=g['n'], l=g['l'], j=g['j'], m=g['ms'][0])
                              for g in GROUPS])
 NU = STATES[1]['E_mhz'] - STATES[0]['E_mhz']
-WAVE = {'name': 'mw', 'freq_mhz': NU, 'intensity': 1.0, 'pol': 'σ-',
+WAVE = {'name': 'mw', 'freq_mhz': NU, 'intensity_mwcm2': 1.0, 'pol': 'σ-',
         'offset_ns': 0.0, 'env': ('gauss', 50.0, 15.0, 1.0),
         'drive': None, 'elliptical': None}
 BASE = {'groups.list': GROUPS, 'field.B_gauss': 21.7, 'field.E_vpcm': 0.0,
-        'dynamic.method': 'mixed', 'dynamic.t_max': 100.0, 'dynamic.npts': 51,
+        'dynamic.method': 'mixed', 'dynamic.time_ns': {'end': 100.0, 'samples': 51},
         'dynamic.decay_index': 1, 'dynamic.psi_single': state_key(STATES[0]),
         'dynamic.psi_A': state_key(STATES[1]), 'dynamic.psi_B': state_key(STATES[0]),
         'dynamic.pair.R_um': 6.0, 'dynamic.pair.theta_deg': 30.0,
@@ -68,7 +68,7 @@ CAL = {'atoms': [{'id': 0, 'pos': [0, 0, 0], 'Omega_mhz': 1.0, 'delta_mhz': 0.0,
                  {'id': 1, 'pos': [5, 0, 0], 'Omega_mhz': 1.0, 'delta_mhz': 0.0, 'gamma_mhz': 0.0}],
        'pairs': [{'i': 0, 'j': 1, 'V': 2.0, 'J': 0.5, 'A': 0.0}]}
 P_MANY = {'dynamic.mode': 2, 'manybody.calib': CAL, 'manybody.solver': 'ed',
-          'dynamic.t_max': 10.0, 'dynamic.npts': 11, 'manybody.psi0': 'gg'}
+          'dynamic.time_ns': {'end': 10.0, 'samples': 11}, 'manybody.psi0': 'gg'}
 P_EQ = dict(P_MANY, **{'manybody.want': 'gs', 'manybody.eq_backend': 'ed'})
 
 RUNS = {
@@ -81,9 +81,9 @@ RUNS = {
 # ---------------- B. 模型槽 ----------------
 fp_single = RM.model_fingerprint(RUNS['single']['model'])
 fp_pair = RM.model_fingerprint(RUNS['pair']['model'])
-p_same = dict(P_SINGLE, **{'dynamic.t_max': 250.0, 'dynamic.npts': 101})
+p_same = dict(P_SINGLE, **{'dynamic.time_ns': {'end': 250.0, 'samples': 101}})
 run_same = RS.build_run(cache, p_same)
-p_wave = dict(P_SINGLE, **{'dynamic.waves_single': [dict(WAVE, intensity=2.0)]})
+p_wave = dict(P_SINGLE, **{'dynamic.waves_single': [dict(WAVE, intensity_mwcm2=2.0)]})
 run_wave = RS.build_run(cache, p_wave)
 p_geo = dict(P_PAIR, **{'dynamic.pair.R_um': 8.0})
 run_geo = RS.build_run(cache, p_geo)
@@ -103,9 +103,9 @@ C.group('B 模型槽（calib 的泛化）：四种 kind 都有 model，指纹只
     ('改两体几何 R → 指纹变', RM.model_fingerprint(run_geo['model']) != fp_pair),
     ('两体模型带 geometry、单体不带',
      RUNS['pair']['model'].get('geometry') and 'geometry' not in RUNS['single']['model']),
-    ('payload 各装各的：many-eq 有 want、含时有 t_max',
+    ('payload 各装各的：many-eq 有 want、含时有 time_ns',
      'want' in RUNS['many-eq']['payload']
-     and 't_max' in RUNS['many-time']['payload']
+     and 'time_ns' in RUNS['many-time']['payload']
      and 'want' not in RUNS['many-time']['payload']),
 ])
 

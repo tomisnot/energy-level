@@ -25,7 +25,7 @@ from src.core.manybody.state import (checkpoint_dir, load_state_checkpoint,
 def _params(n, **kw):
     atoms = [dict(id=i, pos=[float(i), 0.0, 0.0]) for i in range(n)]
     pairs = [dict(i=i, j=i + 1, V=0.05, J=0.6, A=0.0) for i in range(n - 1)]
-    base = {'dynamic.mode': 2, 'dynamic.npts': 2,
+    base = {'dynamic.mode': 2,
             'manybody.calib': dict(atoms=atoms, pairs=pairs,
                                    terms=['I1', 'I2']),
             'manybody.chi_max': 32, 'manybody.max_step_ns': 0.05,
@@ -41,12 +41,12 @@ def _run(params):
 def main():
     n = 6
     for tag, solver in (('dense', 'tdvp-dense'), ('tenpy', 'tdvp')):
-        first = _run(_params(n, **{'manybody.solver': solver, 'dynamic.t_max': 0.3,
+        first = _run(_params(n, **{'manybody.solver': solver, 'dynamic.time_ns': {'end': 0.3},
                                    'manybody.checkpoint_out': tag + '_a.h5'}))
         meta = first['error_report'].get('checkpoint') or {}
         whole = _run(_params(n, **{'manybody.solver': solver,
-                                   'dynamic.t_max': 0.6, 'dynamic.npts': 3}))
-        rest = _run(_params(n, **{'manybody.solver': solver, 'dynamic.t_max': 0.3,
+                                   'dynamic.time_ns': {'end': 0.6, 'samples': 3}}))
+        rest = _run(_params(n, **{'manybody.solver': solver, 'dynamic.time_ns': {'end': 0.3},
                                   'manybody.psi0': None,
                                   'manybody.psi0_checkpoint': tag + '_a.h5'}))
         C.group('分段跑 = 一次跑通（%s）' % tag, [
@@ -66,7 +66,7 @@ def main():
     checks = []
     try:
         runspec_mb.build_run_manybody(None, _params(
-            n, **{'manybody.solver': 'tdvp-dense', 'dynamic.t_max': 0.1,
+            n, **{'manybody.solver': 'tdvp-dense', 'dynamic.time_ns': {'end': 0.1},
                   'manybody.psi0': None,
                   'manybody.psi0_checkpoint': 'bad_order.h5'}))
         checks.append(('order 不匹配被拒', False))
@@ -75,7 +75,7 @@ def main():
     # v4 B3：配置是持久的，残留 psi0 不该让下一跑直接失败；checkpoint 优先并告警。
     try:
         run_b3 = runspec_mb.build_run_manybody(None, _params(
-            n, **{'manybody.solver': 'tdvp-dense', 'dynamic.t_max': 0.1,
+            n, **{'manybody.solver': 'tdvp-dense', 'dynamic.time_ns': {'end': 0.1},
                   'manybody.psi0': 'grgrgg',
                   'manybody.psi0_checkpoint': 'dense_a.h5'}))
         checks.append(('残留 psi0 不阻塞（checkpoint 优先 + warning）',
@@ -84,7 +84,7 @@ def main():
         checks.append(('残留 psi0 不阻塞（checkpoint 优先 + warning）', False))
     try:
         runspec_mb.build_run_manybody(None, _params(
-            n, **{'manybody.solver': 'tdvp', 'dynamic.t_max': 0.1,
+            n, **{'manybody.solver': 'tdvp', 'dynamic.time_ns': {'end': 0.1},
                   'manybody.psi0': None,
                   'manybody.psi0_checkpoint': 'dense_a.h5'}))
         checks.append(('后端不匹配被拒', False))
@@ -92,7 +92,7 @@ def main():
         checks.append(('后端不匹配被拒（不隐式转换）', True))
     try:
         runspec_mb.build_run_manybody(None, _params(
-            n, **{'manybody.solver': 'ed', 'dynamic.t_max': 0.1,
+            n, **{'manybody.solver': 'ed', 'dynamic.time_ns': {'end': 0.1},
                   'manybody.psi0': None,
                   'manybody.psi0_checkpoint': 'dense_a.h5'}))
         checks.append(('ed 用 checkpoint 被拒', False))
@@ -123,7 +123,7 @@ def main():
                          ('charge_sector 不符', {'manybody.charge_sector': 3})):
         try:
             runspec_mb.build_run_manybody(None, _params(
-                n, **dict({'manybody.solver': 'tdvp', 'dynamic.t_max': 0.1,
+                n, **dict({'manybody.solver': 'tdvp', 'dynamic.time_ns': {'end': 0.1},
                            'manybody.psi0': None,
                            'manybody.psi0_checkpoint': 'charged.h5'}, **extra)))
             charge_checks.append((label + ' 被拒', False))
@@ -132,7 +132,7 @@ def main():
                                   'charge_sector' in str(exc)))
     try:
         runspec_mb.build_run_manybody(None, _params(
-            n, **{'manybody.solver': 'tdvp', 'dynamic.t_max': 0.1,
+            n, **{'manybody.solver': 'tdvp', 'dynamic.time_ns': {'end': 0.1},
                   'manybody.psi0': None, 'manybody.charge_sector': 2,
                   'manybody.psi0_checkpoint': 'charged.h5'}))
         charge_checks.append(('charge 一致时放行', True))
@@ -144,14 +144,14 @@ def main():
     path_checks = []
     try:
         runspec_mb.build_run_manybody(None, _params(
-            n, **{'manybody.solver': 'tdvp-dense', 'dynamic.t_max': 0.1,
+            n, **{'manybody.solver': 'tdvp-dense', 'dynamic.time_ns': {'end': 0.1},
                   'manybody.checkpoint_out': 'dense_a.h5'}))
         path_checks.append(('已存在拒绝覆盖', False))
     except ValueError:
         path_checks.append(('已存在拒绝覆盖', True))
     try:
         runspec_mb.build_run_manybody(None, _params(
-            n, **{'manybody.solver': 'tdvp-dense', 'dynamic.t_max': 0.1,
+            n, **{'manybody.solver': 'tdvp-dense', 'dynamic.time_ns': {'end': 0.1},
                   'manybody.checkpoint_out': '../escape.h5'}))
         path_checks.append(('越界路径被拒', False))
     except ValueError:

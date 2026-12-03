@@ -65,14 +65,18 @@ def fingerprint():
 BASELINE = fingerprint()
 
 
+class StaleSourceError(RuntimeError):
+    """The running process has a different source revision from disk."""
+
+
 def guard(stage='run'):
     """Raise when the files on disk changed since this process imported them."""
     current = fingerprint()
     if current == BASELINE:
         return current
-    raise RuntimeError(
+    raise StaleSourceError(
         'EL 进程比源码旧：磁盘指纹 %s… ≠ 进程指纹 %s…。'
-        '改动源码后必须重启 EL（close_software + open_software）再提交；'
+        '用 close_software + open_software 重启 EL，再从同一数据目录继续；'
         '远程设备还必须先 `python -m remote_compute sync <device>`，'
         '否则它会静默跑旧代码（本次拦截发生在此 %s 阶段）。'
         % (current[:12], BASELINE[:12], stage))

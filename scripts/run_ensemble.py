@@ -19,6 +19,7 @@ import numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.core.manybody import run_ensemble
+from src.core.time_axis import parse_time_axis
 
 
 def _plain(x):
@@ -55,13 +56,14 @@ def main():
     if not atoms:
         raise SystemExit('params 缺少 manybody.calib.atoms')
     n = len(atoms)
-    t_ns = float(params.get('dynamic.t_max') or 0.0)
+    axis = params.get('dynamic.time_ns')
+    t_ns = parse_time_axis(axis)[0] if axis is not None else 0.
     base_psi = params.get('manybody.psi0')
     if not isinstance(base_psi, str) or len(base_psi) != n:
         base_psi = 'g' * n
     approximation = None
     if a.sigma_vel_um_per_us > 0 and t_ns <= 0:
-        raise SystemExit('--sigma-vel-um-per-us 需要 params 里有正的 dynamic.t_max')
+        raise SystemExit('--sigma-vel-um-per-us 需要 params 提供 dynamic.time_ns')
     if a.sigma_vel_um_per_us > 0:
         # 静态 calib 表达不了时变位置：把 v*T/2 折进初始位移，并明确标注近似。
         approximation = ('velocity folded into the initial displacement (v*T/2); '

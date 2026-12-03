@@ -187,6 +187,9 @@ def start_monitor_endpoint(bridge, host="127.0.0.1", port=0, port_file=None,
         operation_list=getattr(getattr(software, 'monitor', None),
                                'list_operations', None),
         static_root=static_root)
+    groups = getattr(getattr(bridge, "_engine", None), "groups", None)
+    if groups is not None:
+        endpoint.add_route("/api/run-groups", lambda query: {"groups": groups.list(limit=100)})
     endpoint.start()
     return endpoint
 
@@ -256,10 +259,7 @@ def make_v2_bridge(el_root, *, data_root=None, data_dir_name=".mecha-v2",
         pf = mcp_port_file or str(Path(el_root) / ".mcp-port")
         # MCP 端点：框架实现（mecha.providers.mcp，第 3 段薄壳化）；实际端口回读、
         # 起完即已 listen、端口文件由框架按"启动前清 / 收尾按内容清"管理。
-        mcp_host, port = bridge.serve_mcp(port_file=pf)
-        bridge._mcp_host = mcp_host
-        bridge._mcp_server = mcp_host.server
-        bridge._mcp_port = port
+        _, port = bridge.serve_mcp(port_file=pf)
         # 监控端点：框架实现（mecha.cockpit）；**动态端口**（port=0）+ 端口文件
         # 发现。端点对象留给调用方取 .port / 收尾 .stop()。
         mpf = monitor_port_file or str(Path(el_root) / MONITOR_PORT_FILE)

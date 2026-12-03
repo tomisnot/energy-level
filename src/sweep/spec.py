@@ -9,7 +9,7 @@ N 个配置、再把 N 个结果归并回一张表。这两件事完全可以由
 
 轴键就是**登记册全路径**（`list_params()` 的那套名字），可选带索引路径：
 
-    'dynamic.t_max'                 → 标量参数
+    'dynamic.time_ns[end]'          → 均匀时间轴的结束时刻
     'field.lights[0].intensity'     → 结构化参数的第 0 项字段
     'dynamic.waves_A[0].env'        → 波形包络（整条替换）
     'groups.list'                   → 整表替换
@@ -39,7 +39,7 @@ __all__ = ['parse_path', 'get_in', 'set_in', 'expand_axis', 'build_points',
 # 路径寻址
 # ---------------------------------------------------------------------
 def parse_path(path):
-    """'a.b[2].c' → ('a.b', [2, 'c'])。
+    """'a.b[2].c' → ('a.b', [2, 'c'])，'a.b[c]' → ('a.b', ['c'])。
 
     登记册的键**本身含点**（`dynamic.pair.R_um`），所以不能按点切：
     规则 = 「第一个 `[` 之前是登记册键，之后是索引/字段路径」。
@@ -53,14 +53,18 @@ def parse_path(path):
     segs = []
     while rest:
         if rest[0] != '[':
-            raise ValueError('轴键路径非法（期望 [索引] 或 .字段）：%r' % path)
+            raise ValueError('轴键路径非法（期望 [索引]、[字段] 或 .字段）：%r' % path)
         j = rest.find(']')
         if j < 0:
             raise ValueError('轴键路径非法（方括号未闭合）：%r' % path)
-        try:
-            segs.append(int(rest[1:j]))
-        except ValueError:
-            raise ValueError('轴键路径里的索引必须是整数：%r' % path)
+        item = rest[1:j]
+        if item.isidentifier():
+            segs.append(item)
+        else:
+            try:
+                segs.append(int(item))
+            except ValueError:
+                raise ValueError('轴键的方括号须包含整数索引或字段名：%r' % path) from None
         rest = rest[j + 1:]
         if rest.startswith('.'):
             k = rest.find('[', 1)

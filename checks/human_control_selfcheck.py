@@ -103,7 +103,7 @@ def main():
     # ---- C. GET /activity?since_seq：增量事件流 + actor 归因 ----
     # 先制造两条写：一条 human（A 里写过 field.B_gauss），再来一条 ai 模式下的写
     br.switch_mode(Mode.AI, actor='human')          # 人开闸（看门人语义）
-    br.write('dynamic.npts', 30.0, reason='AI 改点数', actor='ai')
+    br.write('dynamic.time_ns', {'end': 100., 'samples': 30}, reason='AI 改点数', actor='ai')
     st, body = _get(base + '/activity?since_seq=0')
     evs = body.get('events', [])
     C.group('C GET /activity?since_seq=0：全量事件流 + 归因正确', [
@@ -111,7 +111,7 @@ def main():
         ('human 侧写事件归因到细标签 actor=gui（通道钉死，不被端点抹平）',
          any(e['actor'] == 'gui' and e['target'] == 'field.B_gauss' for e in evs)),
         ('ai 写事件 actor=ai（归因不被端点抹平）',
-         any(e['actor'] == 'ai' and e['target'] == 'dynamic.npts' for e in evs)),
+         any(e['actor'] == 'ai' and e['target'] == 'dynamic.time_ns' for e in evs)),
         ('事件带 seq/call_id/target/value（面板渲染所需）',
          all({'seq', 'target', 'value', 'actor'} <= set(e) for e in evs)),
         ('seq 单调不减', [e['seq'] for e in evs] == sorted(e['seq'] for e in evs)),

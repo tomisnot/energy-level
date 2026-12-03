@@ -14,6 +14,7 @@ bit i ↔ 原子 i，MSB，bit=1↔|r⟩）。
 """
 import numpy as np
 import scipy.sparse as sp
+from scipy.linalg import eigh
 from scipy.sparse.linalg import eigsh, expm_multiply
 
 from .observables import bit_matrix, entropy_at_cut
@@ -34,7 +35,7 @@ def _to_array_dim(H):
 
 def ground_state(H, dense_max=2048, seed=0, k=2, v0=None,
                  sector=None, sector_labels=None, basis_indices=None,
-                 sector_check=True, return_evecs=False):
+                 sector_check=True, return_evecs=False, *, memory_budget_mb=None, tol=0):
     """基态：小维稠密 `eigh`（精确），大维 `eigsh`(Lanczos, which='SA')。
 
     返回 dict(E0, gap, vec, backend)。E0=最小本征值(MHz)，gap=第一激发−基态。
@@ -62,10 +63,21 @@ def ground_state(H, dense_max=2048, seed=0, k=2, v0=None,
     is_lo = isinstance(H, sp.linalg.LinearOperator)   # LinearOperator 只能稀疏路
     if dim <= 0 or int(k) < 1:
         raise ValueError('Hamiltonian 不能为空且 k 必须 >=1')
-    if (dim <= dense_max and not is_lo) or dim <= 3:
-        Hd = (np.column_stack([H @ np.eye(1, dim, j).ravel() for j in range(dim)])
-              if is_lo else np.asarray(H.todense()) if sp.issparse(H) else np.asarray(H))
-        w, V = np.linalg.eigh(Hd)
+    requested = min(int(k), dim)
+    is_complex = np.issubdtype(H.dtype, np.complexfloating)
+    # ARPACK's complex driver requires k < dim - 1. A near-full request
+    # needs dense work even if the preferred algorithm was Lanczos.
+    needs_dense = requested >= dim - int(is_complex)
+    if (dim <= dense_max and not is_lo) or dim <= 3 or needs_dense:
+        from .resources import require_workspace
+        if needs_dense and dim > max(64, dense_max) and memory_budget_mb is None:
+            raise ValueError('该本征值请求需要稠密分解，请减少 n_eig 或明确设置 memory_budget_mb')
+        require_workspace(dim * dim * 16 * 4, memory_budget_mb, '基态稠密分解')
+        Hd = H @ np.eye(dim) if is_lo else H.toarray() if sp.issparse(H) else np.asarray(H)
+        count = min(dim, max(2, requested))
+        from .runtime import blas_thread_limit
+        with blas_thread_limit('EL_ED_BLAS_THREADS', default=2):
+            w, V = np.linalg.eigh(Hd) if count == dim else eigh(Hd, subset_by_index=(0, count - 1))
         out = dict(E0=float(w[0]), gap=float(w[1] - w[0]) if len(w) > 1 else 0.0,
                    vec=V[:, 0], backend='eq-eigh', evals=w[:k])
         if return_evecs:
@@ -82,8 +94,9 @@ def ground_state(H, dense_max=2048, seed=0, k=2, v0=None,
         Hd = H
     else:
         Hd = H if sp.issparse(H) else sp.csr_matrix(H)
-    w, V = eigsh(Hd, k=min(k, dim - 1), which='SA', v0=v0, maxiter=dim * 20,
-                 tol=0)
+    from .runtime import blas_thread_limit
+    with blas_thread_limit('EL_ED_BLAS_THREADS', default=2):
+        w, V = eigsh(Hd, k=requested, which='SA', v0=v0, maxiter=dim * 20, tol=tol)
     order = np.argsort(w)
     w, V = w[order], V[:, order]
     out = dict(E0=float(w[0]),

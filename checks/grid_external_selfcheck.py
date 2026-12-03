@@ -24,12 +24,11 @@ else:
 
 # 本自检**固定**对照归档引擎（见 archive/README.md）：这些基线数字由它产生，
 # 生产引擎是 src/core/grid2（torch）；这里换引擎会让基线失去意义。
-from archive.evolve_grid_legacy import evolve_grid
+from src.core.grid2.selfcheck import _old as evolve_grid
 from src.core.grid_geometry import field_profile, grid_from_spec
 
 
-BOX = dict(n_xyz=[8, 8, 8], x_max_um=1., y_max_um=1.,
-           z_min_um=-1., z_max_um=1., sigma_z_um=0.2, external_view=False)
+BOX = dict(n_xyz=[8, 8, 8], box_um=[-1., 1.], sigma_um=0.2, external_view=False)
 
 
 def test_jumps(subspace='off'):
@@ -82,7 +81,7 @@ def test_beams(use_gpu=False, subspace='off'):
              edges_ns=(5.,))]
     states = [dict(E_mhz=0), dict(E_mhz=blue), dict(E_mhz=blue + red)]
     box = dict(BOX, n_xyz=[20, 20, 8], external_view=True,
-               dt_ns=.7, sigma_x_um=.25, sigma_y_um=.25, gpu=use_gpu,
+               dt_ns=.7, sigma_um=[.25, .25, .2], gpu=use_gpu,
                keep_psi=True, single_precision=use_gpu, subspace=subspace)
     out = evolve_grid(states, waves, 0, [0., 1.3, 10.], external=box)
     assert out['error_report']['gpu'] == use_gpu, out['warnings']
@@ -166,7 +165,7 @@ def test_subspace_jump(use_gpu=False):
 def test_grid_diagnostics(use_gpu=False):
     states = [dict(E_mhz=float(i) * 200) for i in range(6)]
     initial = np.array([0, 1j, 0, 0, 0, 2]) / np.sqrt(5)
-    options = dict(BOX, n_xyz=[8, 10, 12], x0_um=.1, z0_um=.2,
+    options = dict(BOX, n_xyz=[8, 10, 12], center_um=[.1, 0., .2],
                    k0_xyz_per_um=[3., -1., 2.], dt_ns=1., keep_psi=True,
                    gpu=use_gpu, single_precision=use_gpu, subspace='exact',
                    external_view=True)
@@ -212,7 +211,7 @@ def test_detector(use_gpu=False):
     region = [[-.5, .25], None, [.0, .5]]
     spec = dict(region_um=region, state_labels=['e'])
     readout = dict(source='detector', bright_if_event=.9, bright_if_no_event=.08)
-    options = dict(BOX, n_xyz=[8, 10, 12], x0_um=-.2, z0_um=.15,
+    options = dict(BOX, n_xyz=[8, 10, 12], center_um=[-.2, 0., .15],
                    detector=spec, calibrated_readout=readout, keep_psi=True, gpu=use_gpu)
     grid = grid_from_spec(options)
     for subspace in ('off', 'exact'):
@@ -328,8 +327,7 @@ def test_bound(subspace='off'):
                 A=np.array([[0., 490.], [490., 0.]]), waveform=lambda t: t * 0.,
                 space=dict(kind='gaussian', w0_um=.20, direction=[0, 0, 1]))
     spec = dict(field='trap', max_modes=12, edge_tolerance=.05)
-    box = dict(BOX, n_xyz=[16, 16, 20], x_max_um=.90, y_max_um=.90,
-               z_min_um=-1.1, z_max_um=1.1, dt_ns=2.e4,
+    box = dict(BOX, n_xyz=[16, 16, 20], box_um=[[-.90, .90], [-.90, .90], [-1.1, 1.1]], dt_ns=2.e4,
                prepare=spec, recapture=spec, subspace=subspace)
     direct = evolve_grid(states, [trap], 0, [0., .0001], external=box)
     released = evolve_grid(states, [trap], 0, [0., 4.e4], external=dict(
@@ -363,8 +361,7 @@ def test_bound_coupled_complement(subspace='off'):
                 waveform=lambda t: t * 0.,
                 space=dict(kind='gaussian', w0_um=.20, direction=[0, 0, 1]))
     spec = dict(field='trap', max_modes=16, edge_tolerance=.2)
-    box = dict(BOX, n_xyz=[10, 10, 12], x_max_um=.9, y_max_um=.9,
-               z_min_um=-1.1, z_max_um=1.1, dt_ns=2.e4, prepare=spec, recapture=spec,
+    box = dict(BOX, n_xyz=[10, 10, 12], box_um=[[-.9, .9], [-.9, .9], [-1.1, 1.1]], dt_ns=2.e4, prepare=spec, recapture=spec,
                subspace=subspace)
     result = evolve_grid(states, [trap], 0, [0., 200.], external=box)
     assert len(result['recapture_energies_mhz']) == 6
@@ -378,8 +375,7 @@ def test_bound_subspace():
     from src.core.grid_bound_modes import TrapBasis
 
     carrier = 380.e6
-    grid = grid_from_spec(dict(BOX, n_xyz=[10, 10, 12], x_max_um=.9, y_max_um=.9,
-                               z_min_um=-1.1, z_max_um=1.1))
+    grid = grid_from_spec(dict(BOX, n_xyz=[10, 10, 12], box_um=[[-.9, .9], [-.9, .9], [-1.1, 1.1]]))
     trap = dict(label='trap', omega_L_mhz=carrier,
                 A=np.array([[0., 490., 0., 0.], [490., 0., 50., 0.],
                             [0., 50., 0., 0.], [0., 0., 0., 0.]]),
@@ -428,8 +424,7 @@ def test_bound_subspace():
             assert abs(overlap[0])**2 > 1 - 1e-9
 
     spec = dict(field='trap', reduction=dict(tolerance=1e-4, window_ns=200.), **opts)
-    box = dict(BOX, n_xyz=[10, 10, 12], x_max_um=.9, y_max_um=.9,
-               z_min_um=-1.1, z_max_um=1.1, prepare=spec, recapture=spec,
+    box = dict(BOX, n_xyz=[10, 10, 12], box_um=[[-.9, .9], [-.9, .9], [-1.1, 1.1]], prepare=spec, recapture=spec,
                dt_ns=200., subspace='exact')
     result = evolve_grid([dict(E_mhz=e) for e in energies], [trap], 0, [0., 200.],
                          external=box)
@@ -475,7 +470,7 @@ def test_bound_shared_component():
                 waveform=lambda t: t * 0.,
                 space=dict(kind='gaussian', w0_um=.33, direction=[0, 0, 1]))
     recapture = dict(field='trap', state_labels=['g0'], max_modes=60, edge_tolerance=.8)
-    box = dict(BOX, x_max_um=.9, y_max_um=.9, z_min_um=-.9, z_max_um=.9,
+    box = dict(BOX, box_um=[-.9, .9],
                M=1, subspace='exact', keep_psi=True)
     times = [0., 300.]
     initial = np.array([1., 1j, 0., 0.]) / np.sqrt(2.)
@@ -544,7 +539,7 @@ def test_bound_far_schur():
                 waveform=lambda t: t * 0.,
                 space=dict(kind='gaussian', w0_um=.33, direction=[0, 0, 1]))
     recapture = dict(field='trap', state_labels=['g0'], max_modes=60, edge_tolerance=.8)
-    box = dict(BOX, x_max_um=.9, y_max_um=.9, z_min_um=-.9, z_max_um=.9,
+    box = dict(BOX, box_um=[-.9, .9],
                M=1, subspace='exact', keep_psi=True)
     initial = np.array([1., 1j, 0., 0.]) / np.sqrt(2.)
     times = [0., 300.]
@@ -611,14 +606,15 @@ def test_native_bound_projection(cache, subspace):
                               dict(n=5, l=1, j=1.5, Fs=[[2, 2], [3, 2]])],
               'field.B_gauss': 0., 'dynamic.method': 'grid',
               'dynamic.psi_single': ['F', 5, 0, .5, 2],
-              'dynamic.t_max': 12000., 'dynamic.npts': 2, 'dynamic.decay_index': 1,
+              'dynamic.time_ns': {'end': 12000., 'samples': 2}, 'dynamic.decay_index': 1,
+              'solve.N_XYZ': [12, 12, 14], 'solve.PER_FREQ_M': 1,
               'dynamic.waves_single': [dict(
-                  name='trap', freq_mhz=c / .84, pol='π', intensity=3e5,
+                  name='trap', freq_mhz=c / .84, pol='π', intensity_mwcm2=3e5,
                   env=['square', 30000., 0., 1., 31000.],
                   space=dict(kind='gaussian', direction=[1, 0, 0], w0_um=.2))],
-              'dynamic.external': dict(BOX, n_xyz=[12, 12, 14], x_max_um=.9, y_max_um=.9,
-                                       z_min_um=-1.1, z_max_um=1.1, sigma_z_um=.16,
-                                       M=1, subspace=subspace, recapture=recapture)}
+              'dynamic.external': dict(box_um=[[-.9, .9], [-.9, .9], [-1.1, 1.1]],
+                                       sigma_um=.16, external_view=False,
+                                       subspace=subspace, recapture=recapture)}
     reference = evolve_run(build_run(cache, params))
     recapture['projector'] = dict(orders=[16, 32, 64], tolerance=1e-4)
     run = build_run(cache, params)
@@ -684,14 +680,15 @@ def test_atomic_channels(subspace='off'):
             params = {'groups.list': [groups[0], groups[-1],
                                       dict(n=60, l=0, j=.5, ms=[.5])],
                       'field.B_gauss': 21.7, 'dynamic.method': 'grid',
-                      'dynamic.psi_single': state_key(initial), 'dynamic.t_max': 1.,
-                      'dynamic.npts': 3, 'dynamic.decay_index': 0,
+                      'dynamic.psi_single': state_key(initial),
+                      'dynamic.time_ns': {'end': 1., 'samples': 3}, 'dynamic.decay_index': 0,
+                      'solve.N_XYZ': 8, 'solve.BBR_N_MAX': 61, 'solve.DT_NS': .5,
                       'dynamic.waves_single': [
                           dict(name='blue', freq_mhz=713.28192e6, pol='π',
                                env=['square', 0., 0., 1., 1.],
                                space=dict(kind='uniform', direction=[1., 0., 0.]))],
-                      'dynamic.external': dict(BOX, bbr_temperature_K=300.,
-                                               bbr_n_max=61, dt_ns=.5, n_traj=1,
+                      'dynamic.external': dict(box_um=[-1., 1.], sigma_um=.2, external_view=False,
+                                               bbr_temperature_K=300., n_traj=1,
                                                subspace=subspace,
                                                detector=dict(region_um=[None] * 3),
                                                calibrated_readout=dict(source='detector',
@@ -718,7 +715,7 @@ def test_atomic_channels(subspace='off'):
             params.update({'groups.list': [dict(groups[0], Fs=[[2., 2.]])],
                            'dynamic.decay_index': 1,
                            'dynamic.waves_single': [dict(
-                               name='trap', freq_mhz=c / .84, pol='π', intensity=1.e8,
+                               name='trap', freq_mhz=c / .84, pol='π', intensity_mwcm2=1.e8,
                                env=['square', 0., 0., 1., 1.],
                                space=dict(kind='gaussian', direction=[1, 0, 0], w0_um=1.))],
                            'dynamic.external': dict(
@@ -727,7 +724,8 @@ def test_atomic_channels(subspace='off'):
                                                samples=3, repeats=2, detection_survival=.4),
                                calibrated_readout=dict(source='recapture', bright_if_event=.8,
                                                        bright_if_no_event=.1))})
-            run = build_run(cache, params, t_grid=[0., 40000.])
+            params['dynamic.time_ns'] = [0., 40000.]
+            run = build_run(cache, params)
             result = evolve_run(run)
             rr = result['thermal_rr']
             calibrated = result_summary(run, result)['calibrated_readout']

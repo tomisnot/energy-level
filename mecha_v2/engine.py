@@ -177,16 +177,13 @@ class ElEngine:
         return value
 
     def _run_fixed(self, spec, *, context, **opts):
-        snap = deepcopy(dict(spec))
         group = opts.get('group')
-        on_run_id = opts.get('on_run_id')
         # EL 的 progress_arr 三槽约定在**这里**适配（约定不外泄给框架）：
         # [0]=进度 [1]=取消标志 [2]=阶段。取消监视线程独立于引擎线程翻标志位。
         # stop 事件让 watcher 在 run 正常结束时也能退出（外部深研 P0：
         # 只等 cancel_event 的旧写法每次成功 run 泄漏一个等待线程）。
         # Single/two-body Numba drivers require a shared numeric buffer.
         # Remote progress is a mirror, so it can also display connection status.
-        import numpy as np
         device = opts.get("device", "local")
         # 一律 4 槽：第 4 槽是**阶段名**（含传输字节数）。以前只有多体/远程才给 4 槽，
         # 于是本地作业的阶段名全被丢掉，卡上只剩一个不动的百分比。
@@ -200,8 +197,8 @@ class ElEngine:
         try:
             operation = current_operation()
             reason = str(opts.get("reason") or (operation.reason if operation else "运行演化"))
-            args = (snap, progress_arr, reason, context.cancel_event, context, device,
-                    isolated, group, on_run_id)
+            args = (spec, progress_arr, reason, context.cancel_event, context, device,
+                    isolated, group)
             result = (self._run_on_engine(*args) if isolated
                       else self._on_engine(self._run_on_engine, *args))
             if result.get("ok"):
@@ -242,6 +239,9 @@ class ElEngine:
             return InvalidSpec(f"配置无法组装成运行规格：{message}", kind='build_failed',
                                hint='先 query_params 查看配置契约',
                                suggest='estimate_run 可先检查规模')
+        if kind == 'StaleSourceError':
+            return InvalidSpec(message, kind='stale_source',
+                               hint='MCP 配置与已保存的 run_id 会从同一数据目录恢复')
         if kind == 'TenpyInconsistencyError':
             return InvalidSpec(
                 f"DMRG 截断守卫中止：{message}", kind='truncation_guard',
@@ -263,28 +263,23 @@ class ElEngine:
 
     def _run_on_engine(self, snap: dict, progress_arr: list, reason='AI 运行',
                        cancel=None, context=None, device="local", isolated=False,
-                       group=None, on_run_id=None) -> Mapping[str, object]:
+                       group=None, *, prepared=None, cache=None, land_artifact=True) -> Mapping[str, object]:
         """Record one task; isolated jobs keep solver and allocator state in their worker."""
         p = self._protocol
         el = getattr(self, "el_results", None)
         op = current_operation()
         runs = getattr(self, "runs", None)
         external_run = str(getattr(context, "run_id", "") or "") if context is not None else ""
-        run_id = external_run
+        run_id = prepared['run_id'] if prepared is not None else external_run
         if runs is not None and not run_id:
             run_id = runs.begin(operation_id=op.id if op else "", capability="el.run")
         progress_stop = threading.Event()
         progress_thread = None
         try:
-            if el is not None:
+            if el is not None and prepared is None:
                 el.start(runs, run_id, snap, actor=op.actor if op else "ai", reason=reason,
                          group=group)
-            if run_id and on_run_id is not None:
-                try:
-                    on_run_id(run_id)
-                except Exception:                              # noqa: BLE001
-                    pass
-            if run_id:
+            if run_id and prepared is None:
                 runs.update(run_id, status="running", stage="running")
             if context is not None:
                 context.set_stage("running")
@@ -297,12 +292,14 @@ class ElEngine:
                                                    args=(runs, run_id, progress_arr, progress_stop),
                                                    name="el-run-progress", daemon=True)
                 progress_thread.start()
-            from remote_compute.execution import execute_run, prepare_inputs
+            from remote_compute.execution import execute_run, prepare_inputs, solve_run
 
-            if isolated and snap.get("manybody.build") and snap.get("manybody.calib") is None:
-                snap = self._on_engine(prepare_inputs, self._cache, snap)
-            else:
-                snap = prepare_inputs(self._cache, snap)
+            if prepared is None:
+                resolved = prepare_inputs(self._cache, snap,
+                                          on_arc=self._on_engine if isolated else None)
+                if el is not None and resolved is not snap:
+                    el.cards.resolve_spec(run_id, resolved)
+                snap = resolved
 
             def publish_input(data):
                 if el is not None:
@@ -311,7 +308,10 @@ class ElEngine:
             # 两个分支都要有：本地内联也走下面同一段回执收尾
             pid_box = {}
 
-            if device == "local" and not isolated:
+            if prepared is not None:
+                run = prepared['run']
+                data = solve_run(p, cache, run, snap, prepared['problems'], progress=progress_arr)
+            elif device == "local" and not isolated:
                 run, data = execute_run(
                     p, self._cache, snap, progress=progress_arr, cancel=cancel,
                     on_prepared=lambda run: publish_input(capture_input(run, snap)),
@@ -351,9 +351,11 @@ class ElEngine:
             if not summ.get('ok'):
                 summ['hint'] = '运行无有效结果；可检查取消状态或引擎诊断'
             if problems:
-                summ['warnings'] = problems
+                summ['warnings'] = [*(summ.get('warnings') or []), *problems]
+            if prepared is not None:
+                summ['problems'] = problems
             if el is not None:
-                summ['result_ref'] = el.publish(run_id, run, summ, res)
+                summ['result_ref'] = el.publish(run_id, run, summ, res, land_artifact=land_artifact)
                 if context is not None:
                     for reference in summ['result_ref']['items']:
                         context.publish_result(reference)
@@ -407,16 +409,20 @@ class ElEngine:
     def estimate(self, spec: Mapping[str, object]) -> Mapping[str, object]:
         out = dict(self._on_engine(self._protocol.estimate, self._cache, dict(spec)))
         if "est_sec" not in out:
+            if out.get('nbody') == 'many':
+                out['est_sec'] = None
+                out['est_note'] = '当前条件只支持规模预估'
+                return out
             n = int(out.get("n_states") or 0)
-            t_max = float(spec.get("dynamic.t_max") or 0)
-            npts = int(spec.get("dynamic.npts") or 0)
+            t_max = out.get("t_max_ns")
+            npts = out.get("npts")
             if n and t_max and npts:
                 # 锚点：6 态/50 点/5 ns ≈ 2.4 s（2026-09-23 实测），线性外推粗估
                 out["est_sec"] = round(0.4 * n * (npts / 50.0) * (t_max / 5.0), 1)
                 out["est_note"] = "单体粗估（实测锚点线性外推）；两体用 cost.py 标定"
             else:
                 out["est_sec"] = 30.0
-                out["est_note"] = "缺 t_max/npts/n_states——给保守上限 30 s"
+                out["est_note"] = "缺时间轴或基组规模，使用 30 s 的默认估计"
         return out
 
     # ---- 领域查询口（工具层经 Surface 注册项消费；都汇流到引擎线程）----
@@ -438,19 +444,21 @@ class ElEngine:
         return dict(self._on_engine(self._build_calib_on_engine, dict(payload)))
 
     def _build_calib_on_engine(self, payload: dict) -> Mapping[str, object]:
-        from src.core.manybody import runspec_mb as mb
+        from src.core.manybody.calib import calib_receipt, calib_summary, encode_calib
+        from src.core.manybody.calib_build import build_calib, normalize_build
         build = dict(payload.get('build') or {})
         # 显式参数优先，并归一成同一份 build（写回快照的就是它，不存第二份）
         if payload.get('file'):
             build = dict(build, source='file', file=str(payload['file']))
         if payload.get('atoms'):
             build = dict(build, source='arc', atoms=payload['atoms'])
-        if payload.get('arc'):
-            build = dict(build, source='arc', arc=dict(payload['arc']))
-        calib = mb.build_calib(self._cache, build)
-        return {'calib': calib, 'build': build,
-                'summary': mb.calib_summary(calib),
-                'receipt': mb.calib_receipt(calib)}
+        if payload.get('arc') is not None:
+            build = dict(build, source='arc', arc=payload['arc'])
+        build = normalize_build(build)
+        calib = build_calib(self._cache, build)
+        summary = calib_summary(calib)
+        return {'calib': encode_calib(calib), 'build': build,
+                'summary': summary, 'receipt': calib_receipt(calib, summary=summary)}
 
     # ---- 驱动手感（②b：set_drive 的物理换算，全程引擎线程，cache 亲和）----
 
@@ -465,20 +473,16 @@ class ElEngine:
     def _drive_wave(self, snap: dict, *, src, tgt, pol="π",
                     rabi_mhz=None, intensity_mwcm2=None, pulse="",
                     detuning_mhz=0.0, duration_ns=None, edge_ns=None,
-                    name="drive", offset_ns=0.0) -> dict:
-        # 延迟 import（同 import_el：路径注入后才碰 EL 领域层，库不猜路径）
+                    name="drive", offset_ns=0.0, elliptical=None, space=None) -> dict:
+        import numpy as np
         from src.core import atomic_levels as AL
-        from src.core import static_atom as SA
+        from src.core.field_build import build_fields_exact
+        from src.core.waveforms import SquareEnv, Wave, serialize_waves
         p = self._protocol
         if (rabi_mhz is None) == (intensity_mwcm2 is None):
             raise InvalidSpec("rabi_mhz 与 intensity_mwcm2 恰给其一",
                               kind="bad_drive",
                               hint="按 Rabi 频率给 rabi_mhz，或按光强给 intensity_mwcm2")
-        polq = {"π": 0, "σ+": 1, "σ-": -1}
-        if pol not in polq:
-            raise InvalidSpec(f"pol={pol!r} 不支持按 Rabi 换算",
-                              kind="bad_drive",
-                              hint="π/σ+/σ- 可给 rabi_mhz；椭圆偏请直给 intensity_mwcm2")
         groups = p._runspec.groups_from_params(snap)
         if not groups:
             raise InvalidSpec("基组为空，无法定位跃迁", kind="bad_drive",
@@ -491,16 +495,46 @@ class ElEngine:
             raise InvalidSpec("src/tgt 身份键不在当前基组", kind="bad_drive",
                               hint="身份键取自 query_levels，别猜索引")
         a, b = states[ia], states[ib]
-        d = abs(SA.dipole_amplitude(self._cache, a, b, polq[pol]))
+        if ia == ib:
+            raise InvalidSpec("src 和 tgt 须指定不同的能级", kind="bad_drive")
+        states, mapping = p._runspec.propagation_basis(self._cache, states, snap)
+        ids_a, ids_b = ((ia,), (ib,)) if mapping is None else (mapping[ia], mapping[ib])
+        projection = (snap.get('dynamic.external') or {}).get('initial_mI')
+        if projection is not None:
+            ids_a, ids_b = (tuple(i for i in ids if states[i].get('mI', projection) == projection)
+                            for ids in (ids_a, ids_b))
+        if not ids_a or not ids_b:
+            raise InvalidSpec("跃迁与指定核自旋投影不匹配", kind="bad_drive")
+        levels = [states[i] for i in (*ids_a, *ids_b)]
+        probe = Wave(name, 1., SquareEnv(0., 0.), pol=pol, intensity_mwcm2=1.,
+                     space=space, elliptical=elliptical, offset_ns=offset_ns)
+        fields = build_fields_exact(self._cache, levels, [probe])
+        gap, per_root_intensity = abs(b['E_mhz'] - a['E_mhz']), 0.
+        if fields:
+            matrix = fields[0]['A_plus']
+            lines = []
+            for i in range(len(ids_a)):
+                for j in range(len(ids_a), len(levels)):
+                    lo, hi = sorted((i, j), key=lambda idx: levels[idx]['E_mhz'])
+                    value = abs(matrix[hi, lo])
+                    if value:
+                        lines.append((levels[hi]['E_mhz'] - levels[lo]['E_mhz'], value))
+            if lines:
+                gap, per_root_intensity = lines[0]
+                if not np.allclose(lines, lines[0], rtol=0., atol=1e-7):
+                    raise InvalidSpec("跃迁包含不同的核自旋通道，请指定 initial_mI",
+                                      kind="ambiguous_drive")
         if rabi_mhz is not None:
-            if d <= 0:
+            if per_root_intensity <= 0:
                 raise InvalidSpec(f"{a['label']}→{b['label']} {pol} 偶极为零（禁戒跃迁）",
                                   kind="bad_drive", hint="换偏振或态；禁戒跃迁无 Rabi")
-            inten = SA.intensity_mwcm2_from_rabi(d, float(rabi_mhz), 1.0)
             om = float(rabi_mhz)
+            inten = (om / per_root_intensity) ** 2
         else:
             inten = float(intensity_mwcm2)
-            om = SA.rabi_mhz(d, SA.field_e0_sq(inten), 1.0)
+            om = per_root_intensity * np.sqrt(max(inten, 0.))
+        if not np.isfinite(inten) or inten <= 0. or (rabi_mhz is not None and om <= 0.):
+            raise InvalidSpec("光强或 Rabi 频率须为有限正数", kind="bad_drive")
         if pulse in ("pi", "pi2"):
             if om <= 0:
                 raise InvalidSpec("脉冲时长需非零 Rabi", kind="bad_drive",
@@ -513,10 +547,12 @@ class ElEngine:
                               kind="bad_drive",
                               hint="π/π2 脉冲用 pulse；任意时长用 duration_ns")
         edge = float(edge_ns) if edge_ns is not None else round(dur * 0.1, 6)
-        freq = abs(float(b["E_mhz"]) - float(a["E_mhz"])) + float(detuning_mhz)
-        return {"name": name or "drive", "freq_mhz": freq, "intensity": inten,
-                "pol": pol, "offset_ns": float(offset_ns), "elliptical": None,
-                "env": ("square", 0.0, edge, 1.0, dur)}
+        if not np.all(np.isfinite([edge, dur, offset_ns])) or not 0. <= edge <= dur or dur <= 0.:
+            raise InvalidSpec("脉宽须为有限正数，边沿时长须在 [0, 脉宽] 内", kind="bad_drive")
+        probe.freq_mhz = float(gap) + float(detuning_mhz)
+        probe.intensity_mwcm2 = inten
+        probe.envelope = SquareEnv(0., edge, fall_start_ns=dur)
+        return serialize_waves([probe])[0]
 
 
 def make_validator(engine: ElEngine):
@@ -559,7 +595,8 @@ def make_validator(engine: ElEngine):
         # 传输层 413（框架的 body limit 不归本仓），在门前就挡掉并给出紧凑规格的出路。
         import json as _json
         try:
-            raw = _json.dumps(value, ensure_ascii=False).encode('utf-8')
+            raw = _json.dumps(value, ensure_ascii=False,
+                              allow_nan=(key != 'manybody.calib')).encode('utf-8')
         except (TypeError, ValueError) as exc:
             raise GateDenied(
                 f"{key} 不可 JSON 序列化：{exc}", kind="not_serializable",
@@ -580,6 +617,17 @@ def make_validator(engine: ElEngine):
                 raise GateDenied(f"manybody.drive_segments 不合法：{exc}",
                                  kind="bad_drive_segments") from None
             return
+        if key == 'manybody.delta_mhz':
+            from src.core.manybody.calib import real_value
+            values = value.values() if isinstance(value, dict) else value if isinstance(value, list) else [value]
+            for item in values:
+                if type(item) not in (int, float):
+                    raise _gate_err('manybody.delta_mhz 须为 MHz 数值、数组或子晶格映射')
+                try:
+                    real_value(item, key)
+                except ValueError as exc:
+                    raise _gate_err(str(exc)) from exc
+            return
         rec = schema.get(key) or {}
         tname = rec.get("type")
         enum = rec.get("enum")
@@ -596,27 +644,41 @@ def make_validator(engine: ElEngine):
             raise _gate_err(f"{key} 须是数值，收到 {type(value).__name__}")
         if tname == "str" and not isinstance(value, str):
             raise _gate_err(f"{key} 须是字符串")
+        if tname == "bool" and not isinstance(value, bool):
+            raise _gate_err(f"{key} 须是布尔值")
         if tname == "list" and not isinstance(value, (list, tuple)):
             raise _gate_err(f"{key} 须是列表")
         if tname == "dict" and not isinstance(value, Mapping):
             raise _gate_err(f"{key} 须是映射")
+        if tname == "int_or_list":
+            integers = value if isinstance(value, (list, tuple)) else [value]
+            if any(type(item) is not int or item <= 0 for item in integers):
+                raise _gate_err(f"{key} 须是正整数或正整数列表")
+            if key == 'solve.N_XYZ' and (len(integers) != (3 if isinstance(value, (list, tuple)) else 1)
+                                          or any(item < 8 or item % 2 for item in integers)):
+                raise _gate_err(f"{key} 须是单个或三个偶数，每维至少 8 点")
         if tname == "wave_list":
             p.validate_wave_list(value, err=_gate_err)
+        if tname == "time_axis":
+            try:
+                p.parse_time_axis(value)
+            except (ValueError, OverflowError) as exc:
+                raise _gate_err(str(exc)) from None
         if key == "manybody.calib" and value is not None:
             # calib 的真契约在 build 阶段本来就校验；这里提前到 set，让"结构写错"
             # 当场被点名（而不是等到 run_sim 才报）。与 atom_list 同一分工：
             # 结构校验在门上，物理适用性（U(1)、后端能力）仍在 build/evolve。
             try:
-                from src.core.manybody.runspec_mb import validate_calib
+                from src.core.manybody.calib import validate_calib
                 validate_calib(value)
             except ValueError as exc:
                 raise GateDenied(f"manybody.calib 不合法：{exc}", kind="bad_calib",
-                                 hint="结构：atoms[{id,pos}] + pairs[{i,j,V,J,A}] + terms⊆{I1,I2,I3}") from None
+                                 hint="atoms[{id,pos}] + pairs[{i,j,V,J,A}]，J/A 可用 [实部,虚部]") from None
         lo, hi = rec.get("lo"), rec.get("hi")
         if isinstance(value, (int, float)) and not isinstance(value, bool):
-            if lo is not None and value < lo:
+            if lo is not None and (value < lo or (rec.get("exclusive_lo") and value == lo)):
                 raise _gate_err(f"{key}={value} 低于下限 {lo}")
-            if hi is not None and value > hi:
+            if hi is not None and (value > hi or (rec.get("exclusive_hi") and value == hi)):
                 raise _gate_err(f"{key}={value} 高于上限 {hi}")
 
     return validate

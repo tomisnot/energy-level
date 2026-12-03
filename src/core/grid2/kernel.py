@@ -31,6 +31,7 @@ import numpy as np
 import torch
 
 from src.core.evolve_util import CONV
+from src.core.grid_geometry import frozen_unitary, kinetic_axis
 
 SPATIAL = (1, 2, 3)          # 批处理张量里的空间三轴（0 是轨迹维）
 
@@ -101,7 +102,7 @@ class Grid2Space:
         for ai, name in enumerate('xyz'):
             k = np.asarray(g['k' + name], float)
             self.kin.append(torch.as_tensor(
-                coeff * (k[:, None] + recoil[None, :, ai]) ** 2,
+                kinetic_axis(coeff, k, recoil[:, ai]),
                 dtype=self.real, device=device))
             if self.K and np.any(recoil[:, ai]):
                 r = self.axes[ai]
@@ -316,10 +317,7 @@ class LocalKernel:
                 continue
             # minus 就是 plus.conj().T（构造时按 _assemble_grid_fields 的约定算好）
             H = H + float(env) * plus + float(env) * minus
-        energy, vectors = torch.linalg.eigh(H)          # c128
-        phase = torch.exp(-1j * (CONV * float(dt)) * energy)
-        W = ((vectors * phase.unsqueeze(-2)) @ vectors.conj().transpose(-1, -2)
-             ).to(self.dtype)
+        W = frozen_unitary(H, float(dt)).to(self.dtype)
         self._matrix_cache = {key: W}
         return W
 
@@ -362,10 +360,7 @@ class LocalKernel:
                 field = float(env) * profile[lo:hi]
                 H = H + field.view(c, 1, 1) * plus.unsqueeze(0)
                 H = H + field.conj().view(c, 1, 1) * minus.unsqueeze(0)
-        energy, vectors = torch.linalg.eigh(H)          # c128
-        phase = torch.exp(-1j * (CONV * float(dt)) * energy)
-        return ((vectors * phase.unsqueeze(-2))
-                @ vectors.conj().transpose(-1, -2)).to(self.dtype)
+        return frozen_unitary(H, float(dt)).to(self.dtype)
 
     def step_spatial(self, psi, envs, dt, damp_flat=None, lost=None):
         key = (tuple(envs), float(dt))

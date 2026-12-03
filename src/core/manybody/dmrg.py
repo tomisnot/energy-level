@@ -159,20 +159,20 @@ def ladder_model(length, V_r=0.0, J_r=0.0, A_r=0.0,
     return _LadderModel(dict(lattice='Ladder', L=int(length), bc_MPS='finite'))
 
 
-def _run_dmrg(M, chi_max=200, truncerr=1e-10, max_sweeps=60):
+def _run_dmrg(M, chi_max=200, truncerr=1e-10, max_sweeps=60, **options):
     """均匀阶梯旧入口：收敛到 `dmrg_run`（单一引擎调用实现）。"""
-    out = dmrg_run(M, chi_max=chi_max, truncerr=truncerr, max_sweeps=max_sweeps)
+    out = dmrg_run(M, chi_max=chi_max, truncerr=truncerr, max_sweeps=max_sweeps, **options)
     out['backend'] = 'tenpy-dmrg-ladder'
     return out
 
 
 def dmrg_ladder(length, V_r=0.0, J_r=0.0, A_r=0.0, V_l=0.0, J_l=0.0,
                         A_l=0.0, delta=0.0, Omega=0.0, chi_max=200,
-                        truncerr=1e-10, max_sweeps=60):
+                        truncerr=1e-10, max_sweeps=60, *, diag_method='default', device='cuda'):
     """一般复耦合二能级 ladder的 DMRG 基态（含 σ⁺σ⁻/σ⁺σ⁺/复耦合）。"""
     _require_tenpy()
     M = ladder_model(length, V_r, J_r, A_r, V_l, J_l, A_l, delta, Omega)
-    return _run_dmrg(M, chi_max, truncerr, max_sweeps)
+    return _run_dmrg(M, chi_max, truncerr, max_sweeps, diag_method=diag_method, device=device)
 
 
 def ladder_full_hamiltonian(length, V_r=0.0, J_r=0.0, A_r=0.0,
@@ -401,7 +401,8 @@ _UNSET = object()     # 区分“不传（用 TeNPy 严格默认）”与“显�
 
 def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
              max_trunc_err=_UNSET, product_state=None, *, initial_state=None,
-             mps_dtype='auto', progress_arr=None, orthogonal_to=None):
+             mps_dtype='auto', progress_arr=None, orthogonal_to=None,
+             diag_method='default', device='cuda'):
     """在任意 TeNPy 模型上跑 TwoSiteDMRG → dict(E0, chi, S_mid, truncerr, n_sites, [psi])。
 
     `max_trunc_err`：TeNPy 的可靠性守卫——它比对的是**全部 sweep 的最大**截断误差
@@ -413,10 +414,13 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
     from tenpy.networks.mps import MPS
     from tenpy.algorithms.dmrg import TwoSiteDMRGEngine
     from tenpy.tools.optimization import temporary_level
+    from time import perf_counter
     n = M.lat.N_sites
+    from .idmrg_local import LocalDmrgSolver
     from .mps_dtype import select_mps_dtype
     from .runtime import blas_thread_limit, check_cancel, report_progress
     check_cancel(progress_arr)
+    local_solver = LocalDmrgSolver(diag_method, device)
     # 构造参数（不是 opts：放进 opts 会被 TeNPy 静默忽略，返回的还是基态）。
     # 与热启动语义冲突：一个是"从这里继续优化"，一个是对一组态正交，混用会互相污染。
     if initial_state is not None and orthogonal_to:
@@ -436,6 +440,7 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
     # mixer 只在最前两个 sweep 用来长键维/出局部极小；之后关掉，省掉每步的
     # mix+SVD 额外开销（收敛能量不变，见 DMRG 基准）。
     opts = dict(max_sweeps=max_sweeps, min_sweeps=2, mixer=True, combine=True,
+                diag_method=local_solver.tenpy_method,
                 trunc_params=dict(chi_max=chi_max, trunc_cut=truncerr))
     if max_trunc_err is not _UNSET:
         opts['max_trunc_err'] = (None if max_trunc_err is None
@@ -446,6 +451,9 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
         mixer_off_after = 2
 
     class CancellableDMRG(TwoSiteDMRGEngine):
+        def diag(self, theta_guess):
+            return local_solver.diag(self, theta_guess, super().diag)
+
         def update_local(self, theta, optimize=True):
             # 与 TDVP 的两站点步边界检查对齐：取消不用等整条 sweep。
             check_cancel(progress_arr)
@@ -466,10 +474,12 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
         opt_level = int(os.environ.get('EL_DMRG_OPT_LEVEL', '2'))
     except ValueError:
         opt_level = 2
+    start = perf_counter()
     with temporary_level(opt_level), blas_thread_limit('EL_DMRG_BLAS_THREADS'):
         eng = CancellableDMRG(psi, M, opts,
                               orthogonal_to=list(orthogonal_to or []))
         E0, psi = eng.run()
+    dmrg_seconds = perf_counter() - start
     # Sweep-limited/mixer outputs can retain a noncanonical gauge. Measure a
     # canonical copy, preserving the physical norm and the optimizer's state.
     psi = psi.copy()
@@ -483,6 +493,7 @@ def dmrg_run(M, chi_max=200, truncerr=1e-10, max_sweeps=60, want_state=False,
     out = dict(E0=float(E0), E0_per_site=float(E0) / n, n_sites=n,
                chi=int(max(psi.chi)) if len(psi.chi) else 1, S_mid=S_mid,
                truncerr=terr, entropy_cut=(cut if n >= 2 else None),
+               performance=dict(dmrg_seconds=dmrg_seconds, **local_solver.performance()),
                error_report=dict(solver_converged=bool(eng.is_converged()),sweeps=int(eng.sweeps),
                    max_trunc_err=terr,final_trunc_err=float(eng.sweep_stats['max_trunc_err'][-1]),
                    # 每 sweep 的累计墙钟与两站点更新数：定位“哪一步慢”用。
@@ -543,7 +554,8 @@ def dmrg_cluster(calib, Om=None, delta=None, chi_max=200,
                          truncerr=1e-10, max_sweeps=60, max_trunc_err=_UNSET,
                          charge_sector=None, return_state=False, *, psi0=None, order=None,
                          mps_dtype='auto', diagnostics=None, memory_budget_mb=None,
-                         pauli_strings=None, progress_arr=None, n_excited=0):
+                         pauli_strings=None, progress_arr=None, n_excited=0,
+                         diag_method='default', device='cuda'):
     """任意点云（多腿/无周期）的二能级簇 DMRG 基态 —— 直接吃引擎 calib。
 
     ``pauli_strings``：``[{'label','terms':[(原子下标, 轴),…]}]``（原子**原序**）→
@@ -606,7 +618,8 @@ def dmrg_cluster(calib, Om=None, delta=None, chi_max=200,
             M, chi_max, truncerr, max_sweeps, want_state=True,
             max_trunc_err=max_trunc_err, product_state=product,
             initial_state=(initial if level == 0 else None),
-            mps_dtype=mps_dtype, orthogonal_to=found, progress_arr=inner)
+            mps_dtype=mps_dtype, orthogonal_to=found, progress_arr=inner,
+            diag_method=diag_method, device=device)
         found.append(level_result.pop('psi'))
         raw.append(float(level_result['E0']))
         level_results.append(level_result)
@@ -692,6 +705,7 @@ def dmrg_cluster(calib, Om=None, delta=None, chi_max=200,
     return dict(E0=r['E0'], n_atom=n_atom, chi=r['chi'], S_mid=r['S_mid'],
                 truncerr=r['truncerr'],
                 entropy_cut=r['entropy_cut'],
+                performance=r['performance'],
                 **excited_fields,
                 **({'state': state} if return_state else {}),
                 **({'corr': analysis['corr']} if 'corr' in analysis else {}),

@@ -19,7 +19,7 @@ ROOT=Path(__file__).resolve().parents[1]
 
 def parameters():
     cal=json.loads((ROOT/'checks/fixtures/kagome_n24.json').read_text(encoding='utf-8'))
-    return {'manybody.calib':cal,'dynamic.mode':2,'dynamic.t_max':2.,'dynamic.npts':3,
+    return {'manybody.calib':cal,'dynamic.mode':2,'dynamic.time_ns': {'end': 2., 'samples': 3},
             'manybody.solver':'tdvp-cuda','manybody.psi0':'rg'*12,
             'manybody.chi_max':16,'manybody.max_step_ns':1.,'manybody.dtype':'float32',
             'manybody.svd_device':'cpu','manybody.return_state':True,
@@ -99,7 +99,7 @@ def main():
             direct=evolve_tdvp_cuda(run['calib'],psi0=state,t_grid=[2.,3.],Om=run['Om'],delta=run['delta'],
                                    chi_max=16,max_step_ns=1.,dtype='float32',mps_order=state['order'],
                                    svd_device='cpu', want_observables=False)
-        whole=protocol.evolve_run(protocol.build_run(None,dict(p,**{'dynamic.t_max':3.,'dynamic.npts':4})))
+        whole=protocol.evolve_run(protocol.build_run(None,dict(p,**{'dynamic.time_ns': {'end': 3., 'samples': 4}})))
         # c64 重启是重建一份规范（环境不复用），与直跑不是逐位同轨迹；
         # 末态偏差按 complex64 的 1e-5 量级判，不拿 c128 的 2e-6 卡。
         C.check('N24 HDF5 continuation',np.max(np.abs(direct['pops_atom'][-1]-whole['pops_atom'][-1]))<2e-5)

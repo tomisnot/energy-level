@@ -102,13 +102,13 @@ _h = _a = None
 try:
     bridge.switch_mode('human', actor='human')
     try:
-        bridge.write('dynamic.npts', 30, reason='A4 越权', actor='ai')
+        bridge.write('dynamic.time_ns', {'end': 100., 'samples': 30}, reason='A4 越权', actor='ai')
         _h = '竟然放行（缺陷）'
     except GateDenied as e:
         _h = getattr(e, 'kind', '?')
     bridge.switch_mode('ai', actor='human')
     try:
-        bridge.write('dynamic.npts', 31, reason='A4 越权', actor='gui')
+        bridge.write('dynamic.time_ns', {'end': 100., 'samples': 31}, reason='A4 越权', actor='gui')
         _a = '竟然放行（缺陷）'
     except GateDenied as e:
         _a = getattr(e, 'kind', '?')

@@ -280,6 +280,10 @@ def describe_drive(segments, Om, delta, n, t_max, *, n_trace=160, max_traces=3,
         eta = np.asarray(segments.get('eta'), float).reshape(-1)
         if eta.size != n:
             raise ValueError('describe_drive: compact eta 长度必须等于 n')
+        if segments.get('kind') == 'linear':
+            delta0_max = max(abs(float(value)) for _, value in segments['points'])
+        else:
+            delta0_max = abs(float(segments.get('delta0_mhz') or 0.0))
         out = {'kind': 'compact:%s' % (segments.get('kind'),),
                'n_segments': 1, 'interp': 'analytic',
                'segments': [{'t0': float(segments.get('t0_ns') or 0.0),
@@ -287,11 +291,8 @@ def describe_drive(segments, Om, delta, n, t_max, *, n_trace=160, max_traces=3,
                              'tau_ns': segments.get('tau_ns'),
                              't_max_ns': segments.get('t_max_ns'),
                              'eta_nonzero': int(np.count_nonzero(eta)),
-                             # 预览层按旧整表的口径读这三个键；紧凑规格里
-                             # Ω/φ 是常量标量、δ 由 delta0·eta 给出，这里补上等价最大值，
-                             # 否则 preview_run 会 KeyError('omega_max')。
                              'omega_max': abs(float(segments.get('omega_mhz') or 0.0)),
-                             'delta_max': 2.0 * abs(float(segments.get('delta0_mhz') or 0.0)),
+                             'delta_max': 2.0 * delta0_max * float(np.max(np.abs(eta), initial=0.0)),
                              'phase_max': abs(float(segments.get('phase_rad') or 0.0))}],
                'traces': []}
     else:
@@ -312,7 +313,7 @@ def describe_drive(segments, Om, delta, n, t_max, *, n_trace=160, max_traces=3,
                 delta_max=float(np.max(np.abs(de))) if n else 0.0,
                 phase_max=float(np.max(np.abs(ph))) if n else 0.0))
     end = _finite(t_max)
-    if end is None or end <= 0 or not n:
+    if end is None or end <= 0 or not n or n_trace <= 0:
         return out
     t = np.linspace(0.0, end, int(max(2, n_trace)))
     drive = ([segment_drive(float(x), segments, n, interp=interp) for x in t]

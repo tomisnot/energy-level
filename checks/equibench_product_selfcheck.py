@@ -48,7 +48,7 @@ CALIB.pop('terms', None)  # The public RunSpec infers active terms from the nume
 
 
 def _params(want, betas=None):
-    p = {'dynamic.mode': 2, 'dynamic.t_max': 50.0, 'dynamic.npts': 51,
+    p = {'dynamic.mode': 2, 'dynamic.time_ns': {'end': 50.0, 'samples': 51},
          'manybody.calib': CALIB, 'manybody.want': want,
          'manybody.eq_backend': 'kpm' if want == 'thermal' else 'auto'}
     if betas is not None:

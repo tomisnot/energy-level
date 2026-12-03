@@ -62,6 +62,11 @@ from .engine import ElEngine
 #: 查询项复用同一份 execute（一份实现两处用，不造第二真值）。
 DOMAIN_QUERY_OPS = ("read_config", "query_params", "preview_run", "query_levels",
                     "read_waves")
+RUN_INPUTS = {
+    "system": {"type": "object", "description": "物理输入（沿用登记册键），省略取当前配置"},
+    "solve": {"type": "object", "description": "求解设置，如 dynamic.method、groups.list、"
+              "solve.PER_FREQ_M 和 dynamic.external 网格参数"},
+}
 
 #: set_drive 的 atom 参数 → 写回的配置键（②b，ADR 2026-09-23-EL驱动手感）。
 _WAVE_KEY = {"single": "dynamic.waves_single",
@@ -70,7 +75,7 @@ _WAVE_KEY = {"single": "dynamic.waves_single",
 
 def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                         authority: Authority, channel: Channel,
-                        jobs: JobRegistry) -> ToolRegistry:
+                        jobs: JobRegistry, *, registry=None) -> ToolRegistry:
     """Declare EL capabilities once and project them to AI tools.
 
     The domain handlers stay here; lifecycle, operation identity, run records,
@@ -87,9 +92,9 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     commands.runs = getattr(engine, "runs", None)
     commands.jobs = jobs
 
-    reg = ToolRegistry()
+    reg = ToolRegistry() if registry is None else registry
     schema = engine.schema()
-    settable = list(schema["settable_keys"])
+    settable = set(schema["settable_keys"])
 
     def _coerce(rec: dict, value):
         tname = (rec or {}).get("type")
@@ -112,7 +117,7 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
 
     def _build_calib(build=None, file=None, atoms=None, arc=None,
                      reason="ai build_calib"):
-        if not build and not (file or atoms or arc):
+        if build is None and file is None and atoms is None and arc is None:
             build = dict(gate.snapshot.get('manybody.build') or {})
         out = engine.build_calib({'build': build, 'file': file,
                                   'atoms': atoms, 'arc': arc})
@@ -129,6 +134,49 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         return {"kind": "el_config", "namespace": "el", "id": "current",
                 "revision": hashlib.sha256(payload).hexdigest()[:16]}
 
+    def snapshot(system=None, solve=None, *, base=None, patch=None):
+        for part in (system, solve, patch):
+            if part is not None and not isinstance(part, Mapping):
+                raise MechaError("system、solve 和 spec_patch 须为对象", kind="bad_run_input")
+            for key, value in (part or {}).items():
+                gate.validate_only(key, value)
+        config = dict(system if system is not None else (gate.snapshot if base is None else base))
+        if patch:
+            external = patch.get('dynamic.external')
+            patch = dict(patch)
+            if external is not None:
+                patch['dynamic.external'] = {**(config.get('dynamic.external') or {}), **external}
+            for key in ('manybody.build', 'manybody.twist', 'manybody.cylinder', 'manybody.delta_mhz'):
+                old, new = config.get(key), patch.get(key)
+                if isinstance(old, dict) and isinstance(new, dict):
+                    if key != 'manybody.build' or new.get('source', old.get('source')) == old.get('source'):
+                        patch[key] = merge_objects(old, new)
+            if 'manybody.calib' not in patch and (patch.get('manybody.build') is not None or (
+                    patch.get('manybody.cylinder') is not None and
+                    (config.get('manybody.build') or {}).get('source') == 'lattice')):
+                # A patched geometry selects a new model. A supplied numerical
+                # calib takes precedence when the caller gives both together.
+                config.pop('manybody.calib', None)
+            config.update(patch)
+        try:
+            return deepcopy(engine._protocol.run_params(config, solve))
+        except (TypeError, ValueError) as exc:
+            raise MechaError(str(exc), kind="bad_run_input") from exc
+
+    def invoke(name, kwargs, *, context=None, mode="inline", input_ref=None):
+        out = commands.invoke(name, kwargs, context=context or ExecutionContext(),
+                              gate=gate, channel=channel, execution=mode, input_ref=input_ref)
+        if out.get("is_error"):
+            error = out.get("error") or {}
+            info = error.get("info") or {}
+            raise MechaError(error.get("message", f"{name} failed"),
+                             kind=info.get("kind", "tool_error"),
+                             hint=info.get("hint", ""), suggest=info.get("suggest", ""))
+        value = dict(out.get("value") or {})
+        if out.get("operation_id"):
+            value.setdefault("operation_id", out["operation_id"])
+        return value
+
     def _add(name, description, properties, required, output_required, handler,
              *, side_effect, execution="inline", overrides=None):
         spec = CommandSpec(
@@ -141,18 +189,8 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         commands.register(spec, handler)
 
         def tool_execute(**kwargs):
-            out = commands.invoke(name, kwargs, context=ExecutionContext(),
-                                  gate=gate, channel=channel,
-                                  input_ref=_input_ref() if side_effect else None)
-            if out.get("is_error"):
-                error = out.get("error") or {}
-                info = error.get("info") or {}
-                raise MechaError(error.get("message", f"{name} failed"),
-                                 kind=info.get("kind", "tool_error"))
-            value = dict(out.get("value") or {})
-            if out.get("operation_id"):
-                value.setdefault("operation_id", out["operation_id"])
-            return value
+            return invoke(name, kwargs, mode=execution,
+                          input_ref=_input_ref() if side_effect else None)
 
         reg.register(project(spec, execute=tool_execute, overrides=overrides))
 
@@ -160,6 +198,14 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
         def handler(*, context, **kwargs):
             return fn(**kwargs)
         return handler
+
+    def invoke_run(config, *, mode="inline", device="local", context=None,
+                   cancel_after_sec=None, group=None):
+        args = dict(device=device, cancel_after_sec=cancel_after_sec,
+                    _submission=dict(snapshot=config, isolated=mode == "job", group=group))
+        result = invoke("run", args, mode=mode, context=context, input_ref=_input_ref(config))
+        result.setdefault("device", device)
+        return result
 
     def _add_run():
         from remote_compute.device import device_names
@@ -172,16 +218,19 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
             parameters={"type": "object", "properties": {
                 "device": {"type": "string", "enum": devices, "default": "local",
                            "description": "本次运行设备，默认 local（本机）"},
-                "cancel_after_sec": {"type": "number",
-                                     "description": "可选：超过此秒数自动请求取消"}},
+                 "cancel_after_sec": {"type": "number",
+                                      "description": "可选：超过此秒数自动请求取消"},
+                 **RUN_INPUTS},
                         "required": []},
             output_schema={"type": "object", "required": ["ok"]},
-            side_effect=True, execution="inline", recording="minimal", run_record=True)
+             side_effect=True, execution="inline", recording="minimal",
+             run_record=True, cancel_supported=True)
         # mecha captures the command arguments in each job's closure. Keep the
         # frozen snapshot there, while projecting only public inputs to AI.
         internal = replace(spec, parameters={
             **spec.parameters, "properties": {
-                **spec.parameters["properties"], "_submission": {"type": "object"},
+                **{key: prop for key, prop in spec.parameters["properties"].items()
+                   if key not in RUN_INPUTS}, "_submission": {"type": "object"},
             },
         })
 
@@ -189,28 +238,13 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
             submission = _submission or {}
             return _run_sim(engine, gate, context, cancel_after_sec,
                             spec=submission.get("snapshot"), device=device,
-                            isolated=submission.get("isolated", False))
+                            isolated=submission.get("isolated", False), group=submission.get("group"))
 
         commands.register(internal, run)
 
         def make_execute(mode):
-            def tool_execute(**kwargs):
-                snapshot = deepcopy(dict(gate.snapshot))
-                args = {**kwargs, "_submission": {"snapshot": snapshot, "isolated": mode == "job"}}
-                out = commands.invoke("run", args, context=ExecutionContext(),
-                                      gate=gate, channel=channel, execution=mode,
-                                      input_ref=_input_ref(snapshot))
-                if out.get("is_error"):
-                    error = out.get("error") or {}
-                    info = error.get("info") or {}
-                    raise MechaError(error.get("message", "run failed"),
-                                     kind=info.get("kind", "tool_error"),
-                                     hint=info.get("hint", ""), suggest=info.get("suggest", ""))
-                value = dict(out.get("value") or {})
-                value.setdefault("device", kwargs.get("device", "local"))
-                if out.get("operation_id"):
-                    value.setdefault("operation_id", out["operation_id"])
-                return value
+            def tool_execute(system=None, solve=None, **kwargs):
+                return invoke_run(snapshot(system, solve), mode=mode, **kwargs)
             return tool_execute
 
         for name, mode, desc in (
@@ -223,95 +257,59 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
                 overrides=ProjectionOverrides(
                     rename={spec.name: name}, description=desc)))
 
-    def _submit_group(name=None, axis=None, points=None, metric=None, plan=None,
-                      group_id=None, reason='AI 编排', device='local', note=None):
-        """一次提交一组参数扫描，跑完把组清单写回每条成员卡片。"""
-        from mecha.surface import ExecutionContext
-        from mecha_v2.groups import PLANS, manifest, metric_value
-        ctx = ExecutionContext()
-        pts = list(points or [])
-        if not pts:
-            raise MechaError('points 为空：至少给一个点', kind='bad_group',
-                             hint='每点 {label, x, spec_patch}；spec_patch 覆盖当前配置')
-        preset = dict(PLANS.get(str(plan or '')) or {})
-        axis = dict(axis or preset.get('axis') or {})
-        metric = dict(metric or preset.get('metric') or
-                      dict(path='final_top_pop', key=None, label='末态布居', unit='1'))
-        name = str(name or preset.get('label') or '参数扫描')
-        gid = str(group_id or '') or None
-        base = deepcopy(dict(gate.snapshot))
-        results = []
-        from mecha_v2.groups import new_id
-        gid = gid or new_id()
-        for i, raw in enumerate(pts):
-            p = dict(raw or {})
-            patch = dict(p.get('spec_patch') or p.get('spec') or {})
-            snap = {**base, **patch}
-            label = str(p.get('label') or ('点 %d' % (i + 1)))
-            meta = dict(id=gid, label=name, plan=plan, index=i,
-                        axis=dict(axis), value=p.get('x'),
-                        n_points=len(pts), point_label=label)
-            row = dict(x=p.get('x'), label=label, run_id=None, status='failed',
-                       y=None, error=None)
-            try:
-                out = engine.run(snap, context=ctx, device=device, reason=reason,
-                                 group=meta)
-            except Exception as exc:                                # noqa: BLE001
-                row['error'] = str(exc)[:200]
-                results.append(row)
-                continue
-            row['run_id'] = out.get('run_id')
-            row['status'] = 'completed' if out.get('ok') else 'failed'
-            if not out.get('ok'):
-                row['error'] = str(out.get('hint') or out.get('msg') or '运行无有效结果')[:200]
-            row['y'] = metric_value(out, metric)
-            results.append(row)
-        group = manifest(name, axis, metric, results, plan=plan, group_id=gid, note=note)
-        el = getattr(engine, 'el_results', None)
-        if el is not None:
-            for row in results:
-                if row.get('run_id'):
-                    try:
-                        el.cards.set_group(row['run_id'], group)
-                    except (OSError, ValueError):
-                        pass
-        return dict(ok=all(r['status'] == 'completed' for r in results),
-                    group_id=group['id'], label=name, plan=plan,
-                    n_points=len(results), counts=group['counts'],
-                    points=[{k: r[k] for k in ('x', 'label', 'run_id', 'status', 'y', 'error')}
-                            for r in results],
-                    axis=group['axis'], metric=group['metric'])
+    from .groups import PLANS, ScanGroups, grid_points, merge_objects
 
-    _add('submit_group',
-         '一次提交一组参数扫描（编排）：points 里每点给 {label, x, spec_patch}，'
-         'EL 顺序跑完并把组清单写回每条成员卡片，供组卡片折叠展示。'
-         '适合固定形态的扫描（超参数网格）；需要按中间结果自适应补点，'
-         '就在自己的沙箱里循环调用本工具，用同一个 group_id 追加。',
-         {'name': {'type': 'string', 'description': '组名（显示在组卡片上）'},
-          'axis': {'type': 'object', 'description': '参数轴 {name, unit}'},
-          'points': {'type': 'array', 'description':
-                     '[{label, x, spec_patch}]；spec_patch 覆盖当前配置的键'},
-          'metric': {'type': 'object', 'description':
-                     '取哪个标量 {path, key?, label?, unit?}；缺省取 final_top_pop 最大值'},
-          'plan': {'type': 'string', 'enum': sorted(['rr_curve', 'stirab']),
-                   'description': '已知形态的预设（可省：再传 metric/axis 覆盖）'},
-          'group_id': {'type': 'string', 'description': '追加到已有组时传它'},
-          'note': {'type': 'string', 'description': '一句话备注（写在组卡片上）'},
-          'device': {'type': 'string', 'default': 'local'}},
-         ['points'],
-         ['ok', 'group_id', 'points'],
-         _call(_submit_group), side_effect=True)
+    el = getattr(engine, 'el_results', None)
+    if el is not None:
+        engine.groups = ScanGroups(el.cards.root.parent / 'groups', jobs, commands,
+                                   lambda config, **opts: invoke_run(config, mode="job", **opts))
+
+    def scans():
+        if el is None:
+            raise MechaError("结果层未就绪", kind="no_results")
+        return engine.groups
+
+    def submit_group(points=None, axes=None, system=None, solve=None, **options):
+        if (points is None) == (axes is None):
+            raise MechaError('请提供 points 或 axes 其中一种', kind='bad_group')
+        if axes is not None:
+            points = grid_points(axes)
+        if not isinstance(points, list) or not points or not all(isinstance(point, Mapping) for point in points):
+            raise MechaError("points 须为非空对象列表", kind="bad_group")
+        base = snapshot(system, solve)
+        configs = [snapshot(base=base, patch=point.get("spec_patch", point.get("spec")),
+                            solve=point.get("solve")) for point in points]
+        if options.get('metric') is None and options.get('plan') is None and not options.get('group_id'):
+            if all(config.get('manybody.want') == 'gs' and config.get('dynamic.mode') == 2 for config in configs):
+                path = 'E_per_site' if all(config.get('manybody.eq_backend') == 'idmrg' for config in configs) else 'E0'
+                options['metric'] = {'path': path, 'unit': 'MHz'}
+        return scans().submit(points, configs, **options)
+
+    _add("submit_group",
+         "后台顺序运行扫描点，先返回组 ID。支持 points 或 axes 笛卡尔网格。组结束后可用同一 group_id 追加。",
+         {**RUN_INPUTS, "name": {"type": "string"}, "axis": {"type": "object"},
+          "points": {"type": "array", "items": {"type": "object"},
+                     "description": "每点 {label,x,spec_patch?,solve?}，可覆盖 manybody.build/twist/delta_mhz"},
+          "axes": {"type": "array", "items": {"type": "object"},
+                   "description": "扫描轴 {key,values,path?,name?}，path 是对象键内的字段名列表"},
+          "metric": {"type": "object", "description": "观测量 {path, key?, label?, unit?}"},
+          "plan": {"type": "string", "enum": sorted(PLANS)},
+          "group_id": {"type": "string", "description": "追加到已结束的组"},
+          "note": {"type": "string"}, "device": {"type": "string", "default": "local"},
+          "max_wall_s": {"type": "number", "description": "到点请求取消整组，单位秒"}},
+         [], ["ok", "accepted", "group_id"], _call(submit_group), side_effect=True)
+
     _add("build_calib",
-         "把外部模型**转换成 calib**：写出 manybody.calib，并把这次真正用掉的入参写进 "
-         "manybody.build（同一份数据，不存副本）。两种来源："
-         "build={source:\"file\", file:\"x.json\"}（读 <EL>/.mecha-v2/calib/ 下的 JSON）或 "
+         "把文件、晶格或 ARC 原子表装配成 JSON calib。配置保存 manybody.calib 和本次 manybody.build。"
+         "build={source:\"file\", file:\"x.json\"} 读取 calib 目录下的 JSON，也可用 "
          "build={source:\"arc\", atoms:[…g/r 原子…], arc:{B_gauss,n_window,r_cut_um,"
-         "second_order,guard_mhz,periods_um}}；也可以直接给 file / atoms+arc 参数。"
-         "不传任何参数时读已有的 manybody.build 重跑一次装配。返回 calib 摘要与回执。",
-         {"build": {"description": "装配入参：{source:'file',file} 或 {source:'arc',atoms,arc}"},
+         "second_order,guard_mhz,periods_um,terms}}。arc.terms 省略时使用 I1/I2/I3，"
+         "例如 [\"I1\",\"I2\"] 选择 V 和 J。source=lattice 可给棋盘晶格、sublattices 和 torus。"
+         "省略入参时重跑配置中的 manybody.build，返回模型摘要与回执。",
+         {"build": {"description": "装配入参与配置 manybody.build 相同"},
           "file": {"type": "string", "description": "calib JSON 文件名（相对 calib 目录）"},
           "atoms": {"description": "ARC 路的原子表：[{g,r,pos,…}]"},
-          "arc": {"description": "ARC 参数：{B_gauss,n_window,r_cut_um,second_order,guard_mhz,periods_um}"},
+          "arc": {"description": "ARC 参数 {B_gauss,n_window,r_cut_um,second_order,guard_mhz,periods_um,terms}"},
           "reason": {"type": "string", "default": "ai build_calib",
                      "description": "一句话说明这次转换的目的（进留痕）"}},
          [], ["ok", "calib_summary"], _call(_build_calib), side_effect=True)
@@ -320,7 +318,7 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
          "设置一个配置键的值。键必须是可写配置键（见 query_params 的清单）。"
          "改引擎内部常量会被拒。设置后立即可被 estimate_run/preview_run/run_sim 读到。"
          "reason 用一句中文写清这次改动的目的（会进操作留痕、供人监控）。",
-         {"key": {"type": "string", "description": "可写配置键，如 dynamic.t_max"},
+         {"key": {"type": "string", "description": "可写配置键，如 dynamic.time_ns"},
           "value": {"description": "新值（任意 JSON 形态），类型须匹配该键（见 query_params）"},
           "reason": {"type": "string", "default": "ai tool",
                      "description": "一句话中文说明改动目的（进留痕，如'把演化时长拉到 200ns 看完整拉比振荡'）"}},
@@ -337,31 +335,27 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
          {}, [], ["ok", "keys"], _call(lambda: {
              "ok": True,
              "keys": {k: {kk: vv for kk, vv in v.items()
-                          if kk in ("type", "unit", "lo", "hi", "enum", "desc", "default")}
-                      for k, v in dict(schema["config"]).items() if k in settable}
-             | {k: {kk: vv for kk, vv in v.items()
-                    if kk in ("type", "unit", "lo", "hi", "desc")}
-                for k, v in dict(schema["solve"]).items()},
+                          if kk in ("type", "unit", "lo", "hi", "exclusive_lo",
+                                    "enum", "desc", "default")}
+                      for k, v in {**schema["config"], **schema["solve"]}.items() if k in settable},
          }), side_effect=False)
 
     _add("estimate_run",
-         "预估按当前配置跑一次要花多久、规模多大（不真正演化）。"
-         "先看它决定要不要调小基组或时长。",
-         {}, [], ["ok", "est_sec"], _call(lambda: {"ok": True, **engine.estimate(gate.snapshot)}),
+         "预估当前配置的规模和耗时。多体使用有效基维度，首次 ARC 标定前报告已知原子数和待标定状态。",
+         RUN_INPUTS, [], ["ok", "est_sec"],
+         _call(lambda system=None, solve=None: {"ok": True, **engine.estimate(snapshot(system, solve))}),
          side_effect=False)
 
     _add("preview_run",
-         "预览当前配置会驱动哪些跃迁、基组够不够（不演化）。"
-         "多体时含分段驱动的段数/t0 与 Pauli 串计数；若报缺组，先补 groups.list "
-         "再 run_sim，否则结果失真。",
-         {}, [], ["ok", "basis_enough"], _call(lambda: {"ok": True, **engine.preview(gate.snapshot)}),
+         "预览跃迁或多体模型、有效基维度与驱动。多体可从 manybody.build 解析文件或首次标定 ARC。",
+         RUN_INPUTS, [], ["ok", "basis_enough"],
+         _call(lambda system=None, solve=None: {"ok": True, **engine.preview(snapshot(system, solve))}),
          side_effect=False)
 
     _add("query_levels",
-         "列出当前基组解析出的量子态（label + 身份键 + 能量 MHz）。"
-         "设初态 dynamic.psi_single 的身份键就从这里取，别猜索引。",
-         {}, [], ["ok", "n_states", "states"],
-         _call(lambda: {"ok": True, **engine.list_levels(gate.snapshot)}),
+         "列出单体或两体基组的量子态，也可查看多体原子或 iDMRG 单胞的站点身份。",
+         RUN_INPUTS, [], ["ok"],
+         _call(lambda system=None, solve=None: {"ok": True, **engine.list_levels(snapshot(system, solve))}),
          side_effect=False)
 
     _add_run()
@@ -379,13 +373,19 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
             except FileNotFoundError as exc:
                 raise MechaError(str(exc), kind="unknown_run") from exc
             if value.get("status") in ("succeeded", "failed", "cancelled", "unknown"):
-                return _run_status_view(value)
+                out = _run_status_view(value)
+                if el is not None and value['status'] == 'succeeded':
+                    try:
+                        out['result'] = el.cards.meta(job_id).get('result')
+                    except FileNotFoundError:
+                        out['result'] = None
+                return out
             if time.monotonic() >= deadline:
                 return _run_status_view(value)
             time.sleep(0.1)
 
     _add("read_job",
-         "查后台运行状态：给 run_id 查单个；不给则列最近运行。"
+         "按 run_id 查后台运行，完成时 result 给出摘要和数值结果。不给 ID 则列最近运行。"
          "wait_s>0 时等待终态或超时。",
          {"job_id": {"type": "string", "description": "兼容旧名；等同 run_id"},
           "run_id": {"type": "string", "description": "submit_job 返回的 run_id；省略则列最近运行"},
@@ -407,33 +407,31 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     _add("set_drive",
          "给一对量子态之间加一个驱动场。src/tgt 用 query_levels 的身份键。"
          "强度二选一：rabi_mhz 或 intensity_mwcm2；时长 pulse='pi'/'pi2' 或 duration_ns；"
-         "偏振 pol=π/σ+/σ-；默认追加，mode='replace' 整组替换。",
+         "偏振与光束几何按演化的场算符换算；默认追加，mode='replace' 整组替换。",
          {"src": {"description": "源态身份键"}, "tgt": {"description": "目标态身份键"},
           "rabi_mhz": {"description": "拉比频率 MHz"}, "intensity_mwcm2": {"description": "光强 mW/cm²"},
-          "pol": {"type": "string", "default": "π", "description": "偏振 π/σ+/σ-"},
+          "pol": {"type": "string", "default": "π", "enum": ["π", "σ+", "σ-", "椭圆偏"]},
+          "elliptical": {"type": "object", "description": "椭圆偏振参数，角度单位为度"},
+          "space": {"type": "object", "description": "光束类型、方向、束腰、原点及相位"},
           "pulse": {"type": "string", "default": "", "description": "pi / pi2；省略用 duration_ns"},
           "duration_ns": {"description": "脉冲时长 ns"},
+          "edge_ns": {"type": "number", "description": "方脉冲上升与下降沿的时长 ns"},
+          "offset_ns": {"type": "number", "default": 0.0, "description": "脉冲起始时刻 ns"},
           "detuning_mhz": {"default": 0.0, "description": "失谐 MHz"},
           "mode": {"type": "string", "default": "append", "description": "append / replace"},
           "atom": {"type": "string", "default": "single", "description": "single / A / B"},
           "name": {"type": "string", "default": "drive", "description": "波形名"},
           "reason": {"type": "string", "default": "ai set_drive", "description": "目的说明"}},
          ["src", "tgt"], ["ok", "key", "wave"],
-         _call(lambda src, tgt, rabi_mhz=None, intensity_mwcm2=None,
-               pol="π", pulse="", duration_ns=None, detuning_mhz=0.0,
-               mode="append", atom="single", name="drive", reason="ai set_drive":
-               _set_drive(engine, gate, channel, src, tgt, pol=pol,
-                          rabi_mhz=rabi_mhz, intensity_mwcm2=intensity_mwcm2,
-                          pulse=pulse, duration_ns=duration_ns,
-                          detuning_mhz=detuning_mhz, mode=mode, atom=atom,
-                          name=name, reason=reason)),
+         _call(lambda src, tgt, **kw: _set_drive(engine, gate, channel, src, tgt, **kw)),
          side_effect=True)
 
     _add("read_waves",
          "看当前挂了哪些驱动波（名字/频率/光强/偏振/包络/时长/起始时刻）。"
          "两体演化 atom 取 A / B；单体默认 single。",
-         {"atom": {"type": "string", "default": "single", "description": "single / A / B"}},
-         [], ["ok", "atom", "waves"], _call(lambda atom="single": _read_waves(gate, atom)),
+         {**RUN_INPUTS, "atom": {"type": "string", "default": "single", "enum": ["single", "A", "B"]}},
+         [], ["ok", "atom", "waves"],
+         _call(lambda atom="single", system=None, solve=None: _read_waves(snapshot(system, solve), atom)),
          side_effect=False)
 
     _add("reset_config",
@@ -452,14 +450,16 @@ def build_tool_registry(engine: ElEngine, gate: Gate, surface: Surface,
     _add("run_actions",
          "一次提交一串动作按序执行。每步 {op,args}：op 可为 estimate/summary/"
          "run/schema，或 " + " / ".join(DOMAIN_QUERY_OPS) + "。"
-         "run/estimate 支持 spec、spec_patch；pick 只回关注量；失败即停。",
-         {"actions": {"type": "array", "description": "动作列表"},
+         "run/estimate 可以指定 system、solve 或 spec_patch；pick 只回关注量；失败即停。",
+         {**RUN_INPUTS, "actions": {"type": "array", "items": {"type": "object"},
+                                    "description": "动作列表"},
           "spec": {"type": "object", "description": "run/estimate 的整表配置"},
           "spec_patch": {"type": "object", "description": "在现有配置上覆写"},
           "pick": {"type": "array", "description": "只回这些键路径"}},
          ["actions"], ["ok", "steps", "stopped_at"],
-         _call(lambda actions, spec=None, spec_patch=None, pick=None:
-               _run_actions(engine, surface, gate, channel, actions, spec, spec_patch, pick)),
+         lambda *, context, actions, spec=None, spec_patch=None, pick=None, system=None, solve=None:
+         _run_actions(engine, surface, gate, channel, actions, snapshot, invoke_run, context=context,
+                      spec=spec, spec_patch=spec_patch, pick=pick, system=system, solve=solve),
          side_effect=True)
 
     # ---- 只读探针 / 组 / 存档 / 写权（与运行能力同层，都是薄包装） ----
@@ -527,81 +527,23 @@ print(json.dumps(out))
                      "description": "local 或 devices.json 里登记的名字"}},
          [], ["ok", "device", "reachable"], _call(_remote_probe), side_effect=False)
 
-    def _read_group(group_id=None):
-        from mecha_v2 import groups
-        el = getattr(engine, "el_results", None)
-        if el is None:
-            raise MechaError("结果层未就绪", kind="no_results")
-        root = el.cards.root.parent / "groups"
-        if not group_id:
-            import glob
-            files = sorted(glob.glob(str(root / "*.json")),
-                           key=lambda p: -os.path.getmtime(p))
-            out = []
-            for f in files[:20]:
-                try:
-                    out.append(groups.read(root, os.path.basename(f)[:-5]))
-                except Exception:
-                    pass
-            return {"ok": True, "group_id": None, "groups": out, "state": "list"}
-        try:
-            g = groups.read(root, str(group_id))
-        except FileNotFoundError:
-            raise MechaError("组不存在", kind="unknown_group")
-        return {"ok": True, "group_id": str(group_id),
-                "state": g.get("state"), "counts": g.get("counts"),
-                "axis": g.get("axis"), "metric": g.get("metric"),
-                "label": g.get("label"), "points": g.get("points") or [],
-                "running_point": g.get("running_point")}
+    def read_group(group_id=None):
+        manager = scans()
+        return ({"ok": True, "group_id": group_id, **manager.status(group_id)}
+                if group_id else {"ok": True, "group_id": None, "state": "list",
+                                  "groups": manager.list()})
 
     _add("read_group",
-         "查一个编排组的清单与进度：不给 group_id 则列出最近的组。",
-         {"group_id": {"type": "string", "description": "submit_group 返回的 group_id"}},
-         [], ["ok", "group_id", "state", "counts"], _call(_read_group), side_effect=False)
-
-    def _cancel_group(group_id):
-        from mecha_v2 import groups
-        el = getattr(engine, "el_results", None)
-        root = (el.cards.root.parent / "groups") if el is not None else None
-        if not group_id:
-            raise MechaError("缺少 group_id", kind="missing_group_id")
-        try:
-            g = groups.read(root, str(group_id))
-        except Exception:
-            g = {"id": group_id}
-        # 运行中取消由 jobs 层按 run_id 逐个请求；这里把组标记 + 成员卡片同步。
-        cancelled = []
-        for point in g.get("points", []):
-            rid = point.get("run_id")
-            if rid and point.get("status") in ("queued", "running", None):
-                try:
-                    cancelled.append({"run_id": rid,
-                                      **jobs.cancel(rid)})
-                except Exception as exc:
-                    cancelled.append({"run_id": rid, "error": str(exc)[:120]})
-            elif point.get("status") == "queued":
-                point["status"] = "cancelled"
-                point["error"] = "已取消（未开始）"
-        g["state"] = "cancelled"
-        groups.save(root, g)
-        if el is not None:
-            for p in g.get("points", []):
-                if p.get("run_id"):
-                    try:
-                        el.cards.set_group(p["run_id"], g)
-                    except Exception:
-                        pass
-        return {"ok": True, "group_id": group_id, "cancel_requested": True,
-                "cancelled": cancelled, "running_point": g.get("running_point")}
-
+         "查扫描清单与进度。省略 group_id 时列出最近的组。",
+         {"group_id": {"type": "string"}},
+         [], ["ok", "group_id", "state"], _call(read_group), side_effect=False)
     _add("cancel_group",
-         "取消一个编排组：队列里还没开始的点全部标记取消，正在跑的那点请求取消，"
-         "并且不再自动推进下一格。",
-         {"group_id": {"type": "string", "description": "submit_group 返回的 group_id"}},
+         "请求停止扫描队列并取消当前点，用 read_group 查询终态。",
+         {"group_id": {"type": "string"}},
          ["group_id"], ["ok", "group_id", "cancel_requested"],
-         _call(_cancel_group), side_effect=True)
+         _call(lambda group_id: scans().cancel(group_id)), side_effect=True)
 
-    def _read_spec(run_id):
+    def _read_spec(run_id, split=False, expanded=False):
         rid = str(run_id or "").strip()
         if not rid:
             raise MechaError("缺少 run_id", kind="missing_run_id")
@@ -613,14 +555,50 @@ print(json.dumps(out))
             meta = el.cards.meta(rid)
         except FileNotFoundError as exc:
             raise MechaError("该卡片没有保存 spec", kind="spec_unavailable") from exc
-        return {"ok": True, "run_id": rid, "spec": spec,
+        out = {"ok": True, "run_id": rid,
+                "spec": engine._protocol.split_run_params(spec) if split else spec,
                 "sha256": meta.get("spec_sha256"), "bytes": meta.get("spec_bytes")}
+        if expanded:
+            try:
+                out['calibration'] = el.cards.read_calibration(rid)
+            except FileNotFoundError as exc:
+                raise MechaError('该卡片没有已展开的多体模型', kind='calibration_unavailable') from exc
+        return out
 
     _add("read_spec",
-         "读回这次运行的完整 spec（当时真正落地的配置快照）。卡片上的 "
-         "input_view 只是投影；要复现光强、external、waves 必须用这里。",
-         {"run_id": {"type": "string", "description": "run_id（卡片 id）"}},
+         "读回完整输入。split=true 返回可提交的 {system,solve}。expanded=true 同时返回实际装配的 calib 和可用的 iDMRG cell/terms。",
+         {"run_id": {"type": "string", "description": "run_id（卡片 id）"},
+          "split": {"type": "boolean", "default": False},
+          "expanded": {"type": "boolean", "default": False}},
          ["run_id"], ["ok", "run_id", "spec"], _call(_read_spec), side_effect=False)
+
+    def _fit_entropy(run_ids, require_converged=True):
+        from src.core.manybody.infinite_workflows import extrapolate_entropy
+        if el is None:
+            raise MechaError('结果层未就绪', kind='no_results')
+        sweeps, runs = {}, {}
+        for run_id in run_ids:
+            try:
+                card = el.cards.meta(run_id)
+            except (FileNotFoundError, ValueError) as exc:
+                raise MechaError('没有对应运行卡片：' + run_id, kind='spec_unavailable') from exc
+            result = card.get('result') or {}
+            ly = (result.get('cylinder_receipt') or {}).get('L_y')
+            if ly is None or ly in sweeps or not result.get('chi_sweep'):
+                raise MechaError('每个 run_id 需有 iDMRG 圆柱 χ 序列，且 L_y 各不相同', kind='bad_entropy_input')
+            sweeps[ly], runs[ly] = result['chi_sweep'], run_id
+        try:
+            fit = extrapolate_entropy(sweeps, require_converged=require_converged)
+        except ValueError as exc:
+            raise MechaError(str(exc), kind='bad_entropy_input') from exc
+        for cylinder in fit['cylinders']:
+            cylinder['run_id'] = runs[cylinder['L_y']]
+        return {'ok': True, **fit}
+
+    _add('fit_entropy', '用圆柱 iDMRG 的 χ 序列先外推 S(χ)，再按 L_y 拟合 γ。',
+         {'run_ids': {'type': 'array', 'items': {'type': 'string'}},
+          'require_converged': {'type': 'boolean', 'default': True}},
+         ['run_ids'], ['ok', 'gamma', 'gamma_over_ln2'], _call(_fit_entropy), side_effect=False)
 
     return reg
 
@@ -653,28 +631,18 @@ def _run_status_view(value):
 
 
 def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
-                 channel: Channel, actions, spec=None, spec_patch=None,
-                 pick=None):
-    """把一串结构化动作交给 CodeAct 编排（逐子调用记日志，可归因）。
-
-    **审计落一份进程内临时 History，不混进账**（总纲 §5.2②：账
-    与操作者行为史是两份资产）。若把 `codeact.N` 写进域史，Gate 重启折叠快照
-    会把这些审计事件当域状态吃进去 ⇒ read_config 出噪声、存档 load 被 validate
-    当场拒。操作者行为史归宿主（dsh 按 call_id 记），这里逐步随回执如实返回。
-
-    实测第二轮 §4 的三处顺手感（都在编排入口做适配，CodeAct 内核不动）：
-    - **spec_patch**（4-1）：run/estimate 的配置支持"在现有配置上只改几个键"
-      （顶层或每步 args 均可，步级优先）——扫描不必每点重抄全量 spec。
-    - **op 别名**（4-2）：`estimate_run`/`run_sim` 直接映射到内置 `estimate`/`run`，
-      工具名与 op 名不再两套账。
-    - **pick**（4-4）：只回关注量（键路径投影每步 output），扫描 50 点不撑爆上下文。
-    """
+                 channel: Channel, actions, snapshot, invoke_run, *,
+                 context, spec=None, spec_patch=None, pick=None, system=None, solve=None):
+    """Execute the allowed actions using the same input and run command as MCP."""
     if not isinstance(actions, (list, tuple)):
         raise MechaError("actions 必须是列表", kind="bad_action",
                          hint='形如 [{"op": "estimate"}, {"op": "run"}]')
     if pick is not None and not isinstance(pick, (list, tuple)):
         raise MechaError("pick 必须是键路径列表", kind="bad_action",
                          hint='如 ["final_top_pop", "method"]；一层键用点分层')
+    user_system = system if system is not None else spec
+    base = snapshot(user_system, solve)
+    common_solve = engine._protocol.split_run_params(base)["solve"]
     acts = []
     for a in actions:
         if not isinstance(a, Mapping) or "op" not in a:
@@ -684,37 +652,24 @@ def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
         if op in _OP_ALIAS:
             op = _OP_ALIAS[op]
         args = dict(a.get("args") or {})
-        if op in ("run", "estimate"):
-            if "spec" not in args:
-                base = dict(spec) if spec else dict(gate.snapshot)
-                step_patch = args.pop("spec_patch", None)
-                if step_patch is None and spec is None and spec_patch:
-                    step_patch = spec_patch        # 顶层 patch（步没给才生效）
-                if step_patch is not None:
-                    if not isinstance(step_patch, Mapping):
-                        raise MechaError("spec_patch 必须是对象", kind="bad_action",
-                                         hint='形如 {"dynamic.t_max": 500}')
-                    base.update(step_patch)
-                args["spec"] = base
-            else:
-                args.pop("spec_patch", None)       # 整表优先，patch 不掺和
+        if op in ("run", "estimate", "preview_run", "query_levels", "read_waves"):
+            step_spec = args.pop("spec", None)
+            step_system = args.pop("system", None)
+            step_base = base if step_spec is None else snapshot(step_spec)
+            if step_system is not None:
+                step_base = snapshot(step_system, common_solve)
+            patch = args.pop("spec_patch", spec_patch if step_spec is None else None)
+            key = "spec" if op in ("run", "estimate") else "system"
+            args[key] = snapshot(base=step_base, solve=args.pop("solve", None), patch=patch)
         acts.append(Action(op=op, args=args))
     actor = channel.actor                      # 恒为 'ai'（通道钉死，改不了）
     audit = gate.history
     def _dispatch(op, args, ctx):
         if op == "run":
-            spec = args.get("spec")
-            if not isinstance(spec, Mapping):
-                raise MechaError("run 动作需要 args['spec'] 映射", kind="bad_action")
             with operation("el.scan.run", child=True, actor=actor,
-                           call_id=CURRENT_CALL_ID.get(), source="el.run_actions") as child:
-                output = dict(engine.run(deepcopy(spec), context=ctx,
-                                         device=args.get("device", "local")))
-                gate.record("scan.run", "", {"input": deepcopy(spec),
-                    "operation_id": child.id, "parent_id": child.parent_id,
-                    "result_ref": output.get("result_ref"), "ok": output.get("ok")},
-                    actor, "扫描单次运行", operation_id=child.id)
-                return output
+                           call_id=CURRENT_CALL_ID.get(), source="el.run_actions"):
+                return invoke_run(args["spec"], context=ctx, device=args.get("device", "local"),
+                                  cancel_after_sec=args.get("cancel_after_sec"))
         if op == "estimate":
             return engine.estimate(dict(args.get("spec", {})))
         if op == "summary":
@@ -724,7 +679,7 @@ def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
         raise UnknownOp(op, kind="unknown_action")
 
     codeact = CodeAct(surface, audit, lambda: actor, dispatcher=_dispatch)
-    res = codeact.run(acts, call_id=CURRENT_CALL_ID.get())
+    res = codeact.run(acts, context=context, call_id=CURRENT_CALL_ID.get())
     # 实测报告 P1-6：结果要**带名字、可自读**——每步回执 {index, op, ok,
     # detail, output}（output 直接挂进步里，不再靠 index 与位置数组对齐）；
     # 成功步 detail 给短摘要（回执首个标量键值），失败步 detail 是教学原因。
@@ -737,8 +692,7 @@ def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
         steps.append({"index": s.index, "op": s.op, "ok": s.ok,
                       "detail": detail, "output": out})
     refs = []
-    for step in steps:
-        output = step.get('output')
+    for output in res.outputs:
         if not isinstance(output, Mapping):
             continue
         ref = output.get('result_ref')
@@ -754,10 +708,8 @@ def _run_actions(engine: ElEngine, surface: Surface, gate: Gate,
            "steps": steps,
            "commit_policy": "completed_steps_retained",
            "stopped_at": res.stopped_at}
-    results = getattr(engine, 'results', None)
-    if refs and results is not None:
-        out['result_ref'] = {'namespace': results.namespace, 'kind': 'collection',
-                             'items': refs}
+    if refs:
+        out['result_ref'] = {'namespace': refs[0]['namespace'], 'kind': 'collection', 'items': refs}
     return out
 
 
@@ -808,7 +760,7 @@ def _step_digest(out) -> str:
 
 
 def _run_sim(engine: ElEngine, gate: Gate, context=None, cancel_after_sec=None,
-             spec=None, device="local", isolated=False):
+             spec=None, device="local", isolated=False, group=None):
     ctx = context or ExecutionContext()
     timer = None
     if cancel_after_sec:
@@ -817,7 +769,7 @@ def _run_sim(engine: ElEngine, gate: Gate, context=None, cancel_after_sec=None,
         timer.start()
     try:
         result = engine.run(spec if spec is not None else gate.snapshot, context=ctx,
-                            device=device, isolated=isolated)
+                            device=device, isolated=isolated, group=group)
     finally:
         if timer is not None:
             timer.cancel()
@@ -833,6 +785,8 @@ def _set_drive(engine: ElEngine, gate: Gate, channel: Channel, src, tgt, **kw):
     """
     atom = kw.pop("atom", "single")
     mode = kw.pop("mode", "append")
+    if mode not in ("append", "replace"):
+        raise MechaError("mode 须为 append 或 replace", kind="bad_drive")
     reason = kw.pop("reason", "ai set_drive")   # 不进 drive_wave（它只吃物理参数）
     key = _WAVE_KEY.get(atom)
     if key is None:
@@ -866,22 +820,19 @@ def _set_drive(engine: ElEngine, gate: Gate, channel: Channel, src, tgt, **kw):
     # 都可能是故意设计，提示让人/AI 自己确认）。
     env = wave.get("env")
     if isinstance(env, (list, tuple)) and len(env) >= 5:
-        pulse_end = float(wave.get("offset_ns") or 0.0) + float(env[4])
+        pulse_end = float(wave.get("offset_ns") or 0.0) + float(env[4]) + float(env[2])
         out["pulse_end_ns"] = round(pulse_end, 6)
-        t_max = gate.snapshot.get("dynamic.t_max")
-        try:
-            tm = float(t_max)
-        except (TypeError, ValueError):
-            tm = None
+        axis = gate.snapshot.get("dynamic.time_ns")
+        tm = None if axis is None else engine._protocol.parse_time_axis(axis)[0]
         if tm is not None and abs(tm - pulse_end) > 1e-9:
             if tm > pulse_end:
                 out["t_max_note"] = (
-                    f"当前 dynamic.t_max={tm} ns 晚于本波结束 {out['pulse_end_ns']} ns"
+                    f"当前演化结束时刻 {tm} ns 晚于本波结束 {out['pulse_end_ns']} ns"
                     "——run_sim 终态布居含脉冲后的自由演化；要读脉冲结束瞬间的"
-                    "布居，把 t_max 调到≈波结束")
+                    "布居，把时间轴的结束时刻调到波结束")
             else:
                 out["t_max_note"] = (
-                    f"当前 dynamic.t_max={tm} ns 早于本波结束 {out['pulse_end_ns']} ns"
+                    f"当前演化结束时刻 {tm} ns 早于本波结束 {out['pulse_end_ns']} ns"
                     "——演化窗口内脉冲被截断（只跑到平台中途）")
     return out
 
@@ -899,7 +850,7 @@ def _reset(gate: Gate, channel: Channel, reason: str):
     return {"ok": True, "cleared": keys, "n": len(keys)}
 
 
-def _read_waves(gate: Gate, atom: str = "single"):
+def _read_waves(config, atom: str = "single"):
     """read_waves：读某原子侧的驱动波摘要（不内联大数组）。
 
     纯读快照里的 wave_list，逐波回 name/频率/光强/偏振/包络形状/时长。要完整
@@ -910,13 +861,14 @@ def _read_waves(gate: Gate, atom: str = "single"):
         raise MechaError(f"atom={atom!r} 非法", kind="bad_drive",
                          hint="atom 取 single / A / B")
     out = []
-    for w in (gate.snapshot.get(key) or []):
+    for w in (config.get(key) or []):
         env = w.get("env")
         shape = {"kind": env[0], "duration_ns": (env[4] if len(env) > 4 else None)} \
             if isinstance(env, (list, tuple)) and env else {"kind": w.get("type")}
         out.append({"name": w.get("name"),
                     "freq_mhz": w.get("freq_mhz"),
-                    "intensity_mwcm2": w.get("intensity", w.get("intensity_mwcm2")),
+                    "intensity_mwcm2": w.get("intensity_mwcm2"),
                     "pol": w.get("pol"), "offset_ns": w.get("offset_ns"),
+                    "elliptical": w.get("elliptical"), "space": w.get("space"),
                     "envelope": shape})
     return {"ok": True, "atom": atom, "key": key, "waves": out}

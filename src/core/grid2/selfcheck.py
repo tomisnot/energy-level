@@ -23,16 +23,28 @@ def _grid2(*args, **kwargs):
     return evolve_grid2(*args, **kwargs)
 
 
-def _old(*args, **kwargs):
+def _old(*args, external, **kwargs):
     from archive.evolve_grid_legacy import evolve_grid  # 对照用，生产不导入
-    return evolve_grid(*args, **kwargs)
+
+    spec = dict(external)
+    bounds = np.broadcast_to(spec.pop('box_um'), (3, 2))
+    spec.update(x_max_um=bounds[0, 1], y_max_um=bounds[1, 1],
+                z_min_um=bounds[2, 0], z_max_um=bounds[2, 1])
+    for axis, width, center in zip('xyz', np.broadcast_to(spec.pop('sigma_um', 1.), (3,)),
+                                   spec.pop('center_um', [0., 0., 0.])):
+        spec['sigma_' + axis + '_um'] = width
+        spec[axis + '0_um'] = center
+    layer = spec.pop('absorber', None)
+    if layer is not None:
+        spec.update(absorber_frac=layer['fraction'], absorber_optical_depth=layer.get('speed_mm_s', 240.) / 20.)
+    return evolve_grid(*args, external=spec, **kwargs)
 
 
 # ---------------------------------------------------------------------
 # 1. 等价性：同一配置、同一初态、同一 dt 网格 ⇒ 末态布居逐列一致
 # ---------------------------------------------------------------------
-_BOX = dict(n_xyz=[8, 8, 8], x_max_um=1., y_max_um=1., z_min_um=-1., z_max_um=1.,
-            sigma_z_um=0.2, external_view=False, gpu=False)
+_BOX = dict(n_xyz=[8, 8, 8], box_um=[-1., 1.],
+            sigma_um=0.2, external_view=False, gpu=False)
 
 
 def _cases():
@@ -63,13 +75,13 @@ def _cases():
     cases.append(dict(name='beams-gauss-2carrier', states=st3, waves=waves,
                       psi0=0, times=[0., 1.3, 10.],
                       box=dict(_BOX, n_xyz=[20, 20, 8], dt_ns=.7,
-                               sigma_x_um=.25, sigma_y_um=.25)))
+                               sigma_um=[.25, .25, .2])))
 
     # (c) 同上，但走 compact 子空间（subspace="exact"）
     cases.append(dict(name='beams-compact', states=st3, waves=waves,
                       psi0=0, times=[0., 1.3, 10.],
                       box=dict(_BOX, n_xyz=[20, 20, 8], dt_ns=.7,
-                               sigma_x_um=.25, sigma_y_um=.25,
+                               sigma_um=[.25, .25, .2],
                                subspace='exact')))
 
     # (d) 两能级 + 高斯阱（专用 prepare/recapture 束缚模读出）
@@ -82,8 +94,7 @@ def _cases():
     spec = dict(field='trap', max_modes=12, edge_tolerance=.05)
     cases.append(dict(name='bound-prepare-recapture', states=st2, waves=[trap],
                       psi0=0, times=[0., 8.e3],
-                      box=dict(_BOX, n_xyz=[16, 16, 20], x_max_um=.90,
-                               y_max_um=.90, z_min_um=-1.1, z_max_um=1.1,
+                      box=dict(_BOX, n_xyz=[16, 16, 20], box_um=[[-.90, .90], [-.90, .90], [-1.1, 1.1]],
                                dt_ns=2.e3, prepare=spec, recapture=spec)))
     return cases
 
@@ -123,10 +134,9 @@ def test_equivalence(tol=1e-9, verbose=True):
 # 2. 与输出点数、子步划分、轨迹数无关（吸收层打开）
 # ---------------------------------------------------------------------
 def test_npts(tol=1e-9, verbose=True):
-    box = dict(n_xyz=[16, 16, 16], x_max_um=.5, y_max_um=.5,
-               z_min_um=-.5, z_max_um=.5,
-               sigma_z_um=.2, sigma_x_um=.2, sigma_y_um=.2,
-               absorber_frac=.5, absorber_optical_depth=12.0,
+    box = dict(n_xyz=[16, 16, 16], box_um=[-.5, .5],
+               sigma_um=.2,
+               absorber=dict(fraction=.5),
                external_view=False, gpu=False)
     states = [dict(E_mhz=0.0, label='g')]
     base = dict(box, dt_ns=8., seed=0, n_traj=1)
@@ -135,10 +145,8 @@ def test_npts(tol=1e-9, verbose=True):
         times = np.linspace(0., 2000., npts)
         for ntraj in (1, 8, 64):
             out = _grid2(states, [], 0, times, external=dict(base, n_traj=ntraj))
-            # absorbed_fraction 是 N 条轨迹的**总和**（旧引擎口径）⇒ 跨轨迹数比较时
-            # 要换成"每条轨迹的平均"，否则 n_traj=64 会天然大 64 倍。
             table[(npts, ntraj)] = (out['pops'][-1].copy(),
-                                    float(out['absorbed_fraction']) / ntraj,
+                                    float(out['absorbed_fraction']),
                                     float(out['survival_probability']))
             if verbose:
                 print('  npts=%3d ntraj=%2d  pops=%s  absorbed=%.12f'
@@ -186,7 +194,7 @@ def _dense_expm_survival(box, T_ns):
     H = CONV * K - 1j * np.diag(W)
     # 与引擎同一条初态：中心高斯包（k0=0）
     coords = [g[a] for a in 'xyz']
-    sig = float(box.get('sigma_z_um', 1.0))
+    sig = float(box.get('sigma_um', 1.0))
     rx, ry, rz = [(ax / (2 * sig)) for ax in coords]
     packet = np.exp(-(rx[:, None, None]**2 + ry[None, :, None]**2
                       + rz[None, None, :]**2)).astype(complex).reshape(-1)
@@ -197,9 +205,8 @@ def _dense_expm_survival(box, T_ns):
 
 def test_expm(verbose=True):
     import scipy.linalg  # noqa: F401  (缺 scipy 时这里会明确报错)
-    box = dict(n_xyz=[8, 8, 8], x_max_um=.5, y_max_um=.5, z_min_um=-.5,
-               z_max_um=.5, sigma_z_um=.25, external_view=False, gpu=False,
-               absorber_frac=.5, absorber_optical_depth=12.0, dt_ns=8.)
+    box = dict(n_xyz=[8, 8, 8], box_um=[-.5, .5], sigma_um=.25, external_view=False, gpu=False,
+               absorber=dict(fraction=.5), dt_ns=8.)
     states = [dict(E_mhz=0.0, label='g')]
     T = 20000.
     truth = _dense_expm_survival(box, T)
@@ -231,8 +238,7 @@ def test_bound(verbose=True):
                 waveform=lambda t: t * 0.,
                 space=dict(kind='gaussian', w0_um=.20, direction=[0, 0, 1]))
     spec = dict(field='trap', max_modes=12, edge_tolerance=.05)
-    box = dict(_BOX, n_xyz=[16, 16, 20], x_max_um=.90, y_max_um=.90,
-               z_min_um=-1.1, z_max_um=1.1, dt_ns=2.e4,
+    box = dict(_BOX, n_xyz=[16, 16, 20], box_um=[[-.90, .90], [-.90, .90], [-1.1, 1.1]], dt_ns=2.e4,
                prepare=spec, recapture=spec)
     direct_new = _grid2(states, [trap], 0, [0., .0001],
                         external=dict(box, single_precision=False))
@@ -283,8 +289,7 @@ def test_speed(n_traj=64, t_max=120000., dt=32., n_xyz=64, verbose=True,
         space = dict(kind='gaussian', w0_um=2.0, direction=[0, 0, 1])
     waves = [dict(omega_L_mhz=freq, A=a, A_plus=a, space=space,
                   waveform=lambda t: 1.0 + 0.0 * np.asarray(t))]
-    box = dict(n_xyz=[n_xyz] * 3, x_max_um=1.44, y_max_um=1.44,
-               z_min_um=-1.44, z_max_um=1.44, sigma_z_um=.2,
+    box = dict(n_xyz=[n_xyz] * 3, box_um=[-1.44, 1.44], sigma_um=.2,
                dt_ns=dt, n_traj=n_traj, seed=1, gpu=True, single_precision=True,
                M=1, external_view=False)
     short = [0., measure_t_max]
@@ -330,19 +335,17 @@ def test_speed(n_traj=64, t_max=120000., dt=32., n_xyz=64, verbose=True,
 # 6. 光子阶不足必须报错（同 sambe/mix 的连续共振链判据）
 # ---------------------------------------------------------------------
 def test_photon_guard(verbose=True):
-    """等间隔三能级梯子、同一载频连续两步共振：M=1 必须报错，M=2 才算得对。
+    """A directed resonant ladder needs two photon steps from its initial block."""
+    from scipy.linalg import expm
+    from src.core.evolve_util import CONV
 
-    这条判据**不是 grid2 新写的**：``_assemble_grid_fields``（grid2 与旧引擎共用
-    的装配入口）已经用 ``sambe._required_blocks`` 拦住"连续共振链 / 近简并装扮"，
-    执意用 M=1 会得到 O(1) 错误（范数守恒但定性错）。这里只验证 grid2 没有绕过它。
-    """
     omega = 1e6
     states = [dict(E_mhz=0.), dict(E_mhz=omega), dict(E_mhz=2. * omega)]
-    a = np.array([[0., 20., 0.], [0., 0., 20.], [0., 0., 0.]])
+    a = np.diag([20., 20.], k=-1)
     wave = dict(omega_L_mhz=omega, A=np.abs(a), A_plus=a,
                 space=dict(direction=[0, 0, 1]),
                 waveform=lambda t: 1.0 + 0.0 * np.asarray(t))
-    box = dict(_BOX, dt_ns=.5, gpu=False, single_precision=False)
+    box = dict(_BOX, dt_ns=.5, gpu=False, single_precision=False, mass_kg=1.)
     try:
         _grid2(states, [wave], 0, [0., 200.], external=dict(box, M=1))
     except ValueError as exc:
@@ -351,14 +354,11 @@ def test_photon_guard(verbose=True):
     else:
         raise AssertionError('M=1 没有报错：连续共振链会被静默截断')
     out = _grid2(states, [wave], 0, [0., 200.], external=dict(box, M=2))
-    old = _old(states, [wave], 0, [0., 200.], external=dict(box, M=2))
-    diff = float(np.max(np.abs(out['pops'][-1] - old['pops'][-1])))
-    if verbose:
-        print('  M=2 跑通，pops=%s，与旧引擎差 %.2e'
-              % (np.round(out['pops'][-1], 6), diff))
+    predicted = np.abs(expm(-0.5j * CONV * 200. * (a + a.T))[:, 0])**2
+    diff = float(np.max(np.abs(out['pops'][-1] - predicted)))
     assert out['error_report']['n_blocks'] == 5
-    assert diff < 1e-9, 'M=2 与旧引擎差 %.3e（同一条判据下不该有差别）' % diff
-    print('光子阶守卫：M 不足报错、M 足够后与旧引擎一致 ⇒ PASS')
+    assert diff < 1e-9, '三能级链与解析旋转系的差 %.3e' % diff
+    print('光子阶守卫与解析三能级链 ⇒ PASS，误差 %.3e' % diff)
     return diff
 
 
@@ -366,37 +366,23 @@ def test_photon_guard(verbose=True):
 # 7. 0D 对拍 evolve_mixed：内态是不是同一套物理
 # ---------------------------------------------------------------------
 def _mixed_case(w0, states, A_plus, times, M=3):
-    """同一个场 dict 同时喂 grid2 与 evolve_mixed（r_crit=1 关掉 AC 化）。"""
+    """Run a complete complex coupling at negligible recoil energy."""
     from src.core.evolve_mixed import evolve_mixed
     wf = lambda t: 1.0 + 0.0 * np.asarray(t)      # noqa: E731
     field = dict(kind='exact', omega_L_mhz=w0, A=np.abs(A_plus),
                  A_plus=np.asarray(A_plus, complex), waveform=wf,
                  space=dict(direction=[0, 0, 1], kind='uniform'),
                  label='mw', edges_ns=())
-    box = dict(n_xyz=[8, 8, 8], x_max_um=.5, y_max_um=.5, z_min_um=-.5,
-               z_max_um=.5, sigma_z_um=1e4, sigma_x_um=1e4, sigma_y_um=1e4,
-               external_view=False, gpu=False, single_precision=False, dt_ns=.5)
+    box = dict(n_xyz=[8, 8, 8], box_um=[-.5, .5], sigma_um=1e4,
+               external_view=False, gpu=False, single_precision=False, dt_ns=.5, mass_kg=1.)
     new = _grid2(states, [field], 0, list(times), external=dict(box, M=M))
-    old = evolve_mixed(states, [dict(field, A=np.abs(A_plus))], 0, list(times),
-                       tol=1e-13, r_crit=1.0, driver='scipy')
+    old = evolve_mixed(states, [field], 0, list(times), tol=1e-12, driver='scipy',
+                       full_couplings=True, mw_max=0., per_freq_M=M)
     return new, old
 
 
 def test_mixed(verbose=True):
-    """0D（空间均匀、k0=0、无动能）对拍 ``evolve_mixed``。
-
-    微波载频 17 GHz：光子反冲 k=3.6e-4 rad/µm ⇒ 反冲能 ~1e-11 MHz，可忽略，
-    于是 grid2 的外部自由度退化成"一个常数"，剩下的纯粹是内态动力学。
-    这是"两个引擎对同一内态问题给同一个答案"的直接检验。
-
-    ⚠ 已知差：**偏离共振**时 grid2 与 mix 会差到 1e-4 量级，根因已定位为
-    **反向旋转项（Bloch–Siegert）的符号**：`field_build` 给 sambe/mix 的
-    ``A = |A_plus|``（两个方向同号），而 grid 拿到复的 ``A_plus``
-    （``A_plus[lo,hi] = -conj(A_plus[hi,lo])``）。BS 位移 ~ Ω²/(4ω)：
-    光学载频（ω≈3e8 MHz）时 ~1e-8 MHz（可忽略），微波 Ω=10/ω=1.7e4 时
-    ~1.5e-3 MHz ⇒ 失谐 ~Ω 时布居差 1e-4。这条是 **grid 与 sambe 的既有差别**，
-    不是 grid2 引入的（grid2 与旧 grid 逐位相同）。
-    """
+    """Complete complex Sambe dynamics in the point-atom limit."""
     w0 = 17000.
     # (a) 三能级梯子、共振、弱驱动（Ω=1 ⇒ BS 位移 Ω²/4ω = 1.5e-5 MHz 可忽略）
     states = [dict(E_mhz=0.), dict(E_mhz=w0), dict(E_mhz=2. * w0)]
@@ -408,7 +394,7 @@ def test_mixed(verbose=True):
     A2 = np.array([[0., -10.], [10., 0.]])
     new2, old2 = _mixed_case(w0, states2, A2, [0., 50., 100., 200., 300.])
     d_res = float(np.max(np.abs(new2['pops'][-1] - old2['pops'][-1])))
-    # (c) 两能级、失谐 Δ=10（BS 项符号差异会被放大，仅作记录不作断言）
+    # (c) 两能级、失谐 Δ=10
     states3 = [dict(E_mhz=0.), dict(E_mhz=w0 + 10.)]
     new3, old3 = _mixed_case(w0, states3, A2, [0., 50., 100., 200., 300.])
     d_det = float(np.max(np.abs(new3['pops'][-1] - old3['pops'][-1])))
@@ -417,12 +403,12 @@ def test_mixed(verbose=True):
               % (np.round(new['pops'][-1], 8), np.round(old['pops'][-1], 8),
                  d_ladder))
         print('  两能级 Ω=10 共振    : diff=%.3e' % d_res)
-        print('  两能级 Ω=10 失谐 10 : diff=%.3e（Bloch–Siegert 符号，见 docstring）'
+        print('  两能级 Ω=10 失谐 10 : diff=%.3e'
               % d_det)
     assert d_ladder < 1e-8, '0D 对拍 mix 差 %.3e > 1e-8' % d_ladder
     assert d_res < 1e-8, '共振强驱动对拍 mix 差 %.3e > 1e-8' % d_res
-    assert d_det < 1e-3, '失谐对拍差 %.3e 超出 BS 项能解释的范围' % d_det
-    print('0D 对拍 evolve_mixed：共振 1e-9 量级、失谐差由 BS 项解释 ⇒ PASS')
+    assert d_det < 1e-8, '失谐对拍差 %.3e > 1e-8' % d_det
+    print('0D 完整复耦合对照 ⇒ PASS')
     return dict(ladder=d_ladder, resonant=d_res, detuned=d_det)
 
 
@@ -451,8 +437,7 @@ def test_phase_space(tol=1e-6, verbose=True):
                 space=dict(kind='gaussian', w0_um=.20, direction=[0, 0, 1]))
     rec = dict(field='trap', state_labels=['e'],
                phase_space=dict(temperature_K=3.6968e-6, samples=96))
-    box = dict(n_xyz=[16, 16, 20], x_max_um=.90, y_max_um=.90, z_min_um=-1.1,
-               z_max_um=1.1, sigma_z_um=.2, external_view=False, gpu=False,
+    box = dict(n_xyz=[16, 16, 20], box_um=[[-.90, .90], [-.90, .90], [-1.1, 1.1]], sigma_um=.2, external_view=False, gpu=False,
                single_precision=False, dt_ns=.5, recapture=rec)
     times = [0., 2.5, 100., 1000.]
     old = _old(states, [drive, trap], 0, times, external=dict(box))
@@ -489,8 +474,7 @@ def test_harmonic(verbose=True):
                 space=dict(kind='gaussian', w0_um=20.0, direction=[0, 0, 1]))
     prep = dict(kind='harmonic', field='trap', state_labels=['e'],
                 temperature_K=0.0)
-    box = dict(n_xyz=[16, 16, 16], x_max_um=.9, y_max_um=.9, z_min_um=-.9,
-               z_max_um=.9, sigma_z_um=.2, external_view=False, gpu=False,
+    box = dict(n_xyz=[16, 16, 16], box_um=[-.9, .9], sigma_um=.2, external_view=False, gpu=False,
                single_precision=False, dt_ns=1., n_traj=4, seed=20261180,
                thermal_K=3.6968e-6, prepare=prep)
     times = [0., 2000.]
@@ -546,8 +530,7 @@ def test_sync(verbose=True):
             _torch.Tensor.cpu = real_cpu
         return counter['n'], out['error_report']['n_steps']
 
-    box = dict(n_xyz=[8, 8, 8], x_max_um=.5, y_max_um=.5, z_min_um=-.5,
-               z_max_um=.5, sigma_z_um=.15, external_view=False, gpu=False,
+    box = dict(n_xyz=[8, 8, 8], box_um=[-.5, .5], sigma_um=.15, external_view=False, gpu=False,
                single_precision=False, dt_ns=2., n_traj=2)
     states = [dict(E_mhz=0., label='g')]
     n6, steps6 = run_counted([0., 200., 400., 600., 800., 1000.])
@@ -577,10 +560,9 @@ def test_cpu_cuda(tol=1e-4, verbose=True):
     if not _torch.cuda.is_available():
         print('  无 CUDA，跳过')
         return None
-    box = dict(n_xyz=[16, 16, 16], x_max_um=.5, y_max_um=.5, z_min_um=-.5,
-               z_max_um=.5, sigma_z_um=.2, external_view=False,
+    box = dict(n_xyz=[16, 16, 16], box_um=[-.5, .5], sigma_um=.2, external_view=False,
                single_precision=True, dt_ns=8., n_traj=2, seed=3,
-               absorber_frac=.3, absorber_optical_depth=12.)
+               absorber=dict(fraction=.3))
     states = [dict(E_mhz=0., label='g')]
     out_cpu = _grid2(states, [], 0, [0., 2000.], external=dict(box, device='cpu'))
     t0 = time.perf_counter()
@@ -617,10 +599,9 @@ def test_norm_guard(tol=2e-6, verbose=True):
                 space=dict(kind='gaussian', w0_um=.20, direction=[0, 0, 1]))
     rec = dict(field='trap', state_labels=['e'],
                phase_space=dict(temperature_K=3.6968e-6, samples=96))
-    box = dict(n_xyz=[16, 16, 20], x_max_um=.90, y_max_um=.90, z_min_um=-1.1,
-               z_max_um=1.1, sigma_z_um=.2, external_view=False, gpu=False,
+    box = dict(n_xyz=[16, 16, 20], box_um=[[-.90, .90], [-.90, .90], [-1.1, 1.1]], sigma_um=.2, external_view=False, gpu=False,
                dt_ns=8., n_traj=2, seed=11, recapture=rec,
-               absorber_frac=.5, absorber_optical_depth=12.)
+               absorber=dict(fraction=.5))
     times = [0., 2.5, 1000., 3000.]
     out = {}
     for single in (False, True):
@@ -667,8 +648,7 @@ def test_pops_compact(verbose=True):
                   A_plus=np.tril(A).astype(complex),
                   waveform=lambda t: (t < 2.5).astype(float), edges_ns=(2.5,),
                   space=dict(kind='uniform', direction=[0, 0, 1]))]
-    box = dict(n_xyz=[8, 8, 8], x_max_um=.5, y_max_um=.5, z_min_um=-.5,
-               z_max_um=.5, sigma_z_um=.2, external_view=False, gpu=False,
+    box = dict(n_xyz=[8, 8, 8], box_um=[-.5, .5], sigma_um=.2, external_view=False, gpu=False,
                single_precision=False, dt_ns=.5, n_traj=1, seed=1,
                subspace='exact', M=1)
     out = _grid2(states, waves, 0, [0., 5.], external=box)
@@ -697,8 +677,7 @@ def test_mixed_profile(verbose=True):
                 A=np.array([[0., 1.e5], [1.e5, 0.]]),
                 waveform=lambda t: t * 0., edges_ns=(),
                 space=dict(kind='gaussian', w0_um=.20, direction=[0, 0, 1]))
-    box = dict(n_xyz=[16, 16, 16], x_max_um=.5, y_max_um=.5, z_min_um=-.5,
-               z_max_um=.5, sigma_z_um=.2, external_view=False, gpu=False,
+    box = dict(n_xyz=[16, 16, 16], box_um=[-.5, .5], sigma_um=.2, external_view=False, gpu=False,
                single_precision=False, dt_ns=.5, n_traj=1, seed=1, M=1)
     old = _old(states, [drive, trap], 0, [0., 5.], external=dict(box))
     new = _grid2(states, [drive, trap], 0, [0., 5.], external=dict(box))
@@ -723,8 +702,7 @@ def test_rabi(verbose=True):
                 A_plus=np.tril(A).astype(complex),
                 waveform=lambda t: 1.0 + 0.0 * np.asarray(t),
                 space=dict(kind='uniform', direction=[0, 0, 1]))
-    box = dict(n_xyz=[8, 8, 8], x_max_um=.5, y_max_um=.5, z_min_um=-.5,
-               z_max_um=.5, sigma_z_um=1e4, sigma_x_um=1e4, sigma_y_um=1e4,
+    box = dict(n_xyz=[8, 8, 8], box_um=[-.5, .5], sigma_um=1e4,
                external_view=False, gpu=False, single_precision=False,
                dt_ns=1., n_traj=1, seed=1)
     times = [0., 250., 500., 750., 1000.]
@@ -765,8 +743,7 @@ def test_stirap(tol=1e-6, verbose=True):
                   space=dict(kind='uniform', direction=[0, 0, 1]))
     for w in (pump, stokes):
         w['A_plus'] = np.tril(w['A']).astype(complex)
-    box = dict(n_xyz=[8, 8, 8], x_max_um=.5, y_max_um=.5, z_min_um=-.5,
-               z_max_um=.5, sigma_z_um=1e4, sigma_x_um=1e4, sigma_y_um=1e4,
+    box = dict(n_xyz=[8, 8, 8], box_um=[-.5, .5], sigma_um=1e4,
                external_view=False, gpu=False, single_precision=False,
                dt_ns=.5, n_traj=1, seed=1)
     times = [0., 100., 200., 300., 400., 500.]
@@ -799,7 +776,7 @@ def test_drive_frame(device='cpu'):
     a = np.array([[0., 0.], [omega, 0.]])
     wave = dict(omega_L_mhz=freq, A=a, A_plus=a, waveform=np.ones_like)
     box = dict(_BOX, device=device, mass_kg=1e-12, M=1, dt_ns=7.,
-               sigma_z_um=1e5, keep_psi=True)
+               sigma_um=1e5, keep_psi=True)
     times = np.array([0., 2., 7., 14.])
     expected = np.sin(CONV * omega * times / 2)**2
     for channels in ([], [{'from': 1, 'to': 0, 'gamma_mhz': 1e-12}]):
@@ -827,8 +804,8 @@ def test_capture_loss(device='cpu'):
     states = [dict(E_mhz=0), dict(E_mhz=100)]
     a = np.array([[0., 0.], [25., 0.]])
     wave = dict(omega_L_mhz=100., A=a, A_plus=a, waveform=np.ones_like)
-    box = dict(_BOX, device=device, mass_kg=1e-12, M=1, dt_ns=10., z0_um=-.95,
-               sigma_z_um=.12, absorber_frac=.3, n_traj=3, traj_batch=2,
+    box = dict(_BOX, device=device, mass_kg=1e-12, M=1, dt_ns=10., center_um=[0., 0., -.95],
+               sigma_um=.12, absorber=dict(fraction=.3), n_traj=3, traj_batch=2,
                keep_psi_all=True)
     grid = grid_from_spec(box)
     x, y, z = np.ix_(*(grid[a] for a in 'xyz'))
@@ -850,7 +827,71 @@ def test_capture_loss(device='cpu'):
         assert np.isfinite(out['observables']['k2_mean_per_um2']).all()
         np.testing.assert_allclose(out['pops'][-1].sum(), exact[-1] if target == 0 else 0.,
                                    atol=2e-6)
+        basis_loss = out['radiative_loss'][-1]
+        np.testing.assert_allclose(out['loss'][-1], basis_loss + out['absorbed_fraction'], atol=2e-6)
+        assert (basis_loss > 0.) == (target is None)
     print('Position absorber, jump weights and batched snapshots on', device, 'PASS')
+
+
+def test_coherent_decay():
+    """An indistinguishable photon couples a bright state and leaves a dark state."""
+    from src.core.evolve_mixed import evolve_mixed
+    from src.core.tn.engine import evolve_tn
+
+    states = [dict(E_mhz=e, label=label) for e, label in ((0., 'g'), (1000., 'a'), (1000., 'b'))]
+    decays = [{'from': i, 'to': 0, 'gamma_mhz': 1000., 'q': 0, 'phase': phase}
+              for i, phase in ((1, 1j), (2, -1j))]
+    box = dict(_BOX, dt_ns=.25, seed=0, subspace='exact', mass_kg=1e-12)
+    tn_box = {key: value for key, value in box.items() if key not in ('n_xyz', 'dt_ns', 'external_view')}
+    for engine in (evolve_mixed, _grid2, evolve_tn):
+        options = {} if engine is evolve_mixed else dict(external=box)
+        if engine is evolve_tn:
+            options = dict(external=tn_box, n_xyz=8, dt_ns=.25)
+        for phase, expected in ((1., [0., .5, .5]), (-1., [1., 0., 0.])):
+            initial = np.array([0., 1., phase]) / np.sqrt(2.)
+            out = engine(states, [], initial, [0., 10.], decays=decays, **options)
+            np.testing.assert_allclose(out['pops'][-1], expected, atol=1e-7)
+            np.testing.assert_array_equal(out['radiative_loss'], 0.)
+    print('Coherent spontaneous decay on mix, grid2 and TN PASS')
+
+
+def test_tn_controls():
+    """One reported propagation step limit and one state compression target."""
+    from src.core import protocol, runspec
+    from src.core.tn.engine import evolve_tn
+
+    assert 'solve.LOCAL_DT_NS' not in protocol.solve_schema()
+    legacy = {'dynamic.method': 'tn', 'solve.DT_NS': .2, 'solve.LOCAL_DT_NS': .1,
+              'dynamic.external': {'dt_ns': .3}}
+    with np.testing.assert_raises_regex(ValueError, 'solve.DT_NS'):
+        runspec.run_params(legacy)
+    with np.testing.assert_raises_regex(ValueError, 'dt_ns'):
+        runspec.run_params({'dynamic.external': {'dt_ns': .2}})
+    settings = {'dynamic.method': 'tn', 'solve.DT_NS': .1}
+    inputs = dict(settings, **{'dynamic.time_ns': [0., .033, .2],
+                               'dynamic.external': {'thermal_K': 0., 'box_um': [-1., 1.]}})
+    split = runspec.split_run_params(inputs)
+    assert runspec.run_params(split['system'], split['solve']) == inputs
+
+    states = [dict(E_mhz=0., label='g'), dict(E_mhz=100., label='e')]
+    a = np.array([[0., 0.], [20., 0.]])
+    field = dict(A=a, A_plus=a, omega_L_mhz=100., waveform=np.ones_like,
+                 space=dict(kind='gaussian', w0_um=.55))
+    external = dict(box_um=[-1., 1.], sigma_um=.2, gpu=False)
+    short = evolve_tn(states, [field], 0, [0., .2], external=external, n_xyz=8)
+    dense = evolve_tn(states, [field], 0, [0., .033, .077, .2], external=external, n_xyz=8)
+    np.testing.assert_allclose(short['pops'][-1], dense['pops'][-1], atol=1e-13, rtol=0.)
+    assert short['error_report']['n_steps'] == dense['error_report']['n_steps']
+    assert short['error_report']['chi_max'] is None
+    assert short['error_report']['truncerr_met']
+    assert short['error_report']['max_profile_abs_error'] < 1e-12
+
+    capped = evolve_tn(states, [field], 0, [0., .2],
+                       external=external, n_xyz=8, dt_ns=.1, chi_max=1)
+    report = capped['error_report']
+    assert report['dt_limit_ns'] == .1 and report['n_steps'] == 2
+    assert report['chi_actual_max'] == 1 and not report['truncerr_met']
+    print('TN step, output sampling, and compression controls PASS')
 
 
 def test_decay_closure():
@@ -905,7 +946,7 @@ def test_gibbs_trace():
     axes = np.ix_(*(grid['k'+a] for a in 'xyz'))
     k2 = sum(k**2 for k in axes)
     model = _Grid2Run(states, [trap], 0, [0., 5.], box, [], None, None, None).setup()
-    depth = model.ps_depth_t.cpu().numpy()[..., 0]
+    depth = model.phase_space.depth_per_point_mhz[..., 0]
     # Diagonalize the same small grid directly and filter the identical probes.
     from scipy.linalg import eigh
     sampler = model.gibbs_sampler
@@ -979,12 +1020,14 @@ def main(argv=None):
                  norm=test_norm_guard, pops=test_pops_compact,
                  mixprof=test_mixed_profile, rabi=test_rabi,
                  stirap=test_stirap, frame=test_drive_frame, capture=test_capture_loss,
-                 closure=test_decay_closure, gibbs=test_gibbs_trace, cache=test_spatial_cache)
+                 closure=test_decay_closure, coherent=test_coherent_decay, tn_controls=test_tn_controls,
+                 gibbs=test_gibbs_trace, cache=test_spatial_cache)
     selected = [a[2:] for a in argv if a.startswith('--') and a[2:] in tests]
     if not selected:
         selected = ['equiv', 'npts', 'expm', 'bound', 'photon', 'mixed', 'ps',
                     'harmonic', 'sync', 'devices', 'norm', 'pops', 'mixprof',
-                    'rabi', 'stirap', 'frame', 'capture', 'closure', 'gibbs', 'cache']
+                    'rabi', 'stirap', 'frame', 'capture', 'closure', 'coherent', 'tn_controls',
+                    'gibbs', 'cache']
     for name in selected:
         print('\n=== %s ===' % name)
         tests[name]()

@@ -42,7 +42,7 @@ groups.list = [
 - 420 nm：`intensity = 59914.3`，`env = gauss(1260 ns, 212.13 ns)`，载频 `713281458.675359 MHz`
 - 1013 nm：`intensity = 1.0962830e7`，`env = gauss(870 ns, 176.78 ns)`，载频 `295723628.24455 MHz`
 - `field.B_gauss = 21.7`，两束均为 `pol=椭圆偏, alpha=90, theta=90, eps=0`，方向 `[±1,0,0]`
-- `dynamic.t_max = 1600`，`npts = 2`，`decay_index = 1`（关衰变），`dt_ns = 64`
+- `dynamic.time_ns = [0, 1600]`，`dynamic.decay_index = 1`（关衰变），`solve.DT_NS = 64`
 - `dynamic.external`: `n_xyz=[8,8,8]`、`x/y_max_um=0.18`、`z=±0.18`、`subspace="exact"`、`initial_mI=1.5`
 
 ## 观测
@@ -80,7 +80,7 @@ groups.list = [
 
 可疑方向（按可能性排序）：
 
-1. `_assemble_grid_fields` 在多里德堡组存在时，`reference_k` / 频率分组或 `M` 的选择是否变化（虽然 `dynamic.external.M=1` 已显式给定）；
+1. `_assemble_grid_fields` 在多里德堡组存在时，核对 `reference_k`、频率分组和显式 `solve.PER_FREQ_M=1` 的使用情况。
 2. `build_fields_exact(spatial=True)` 里 `A_plus` 的 `lo/hi` 排序在跨大 n 差（6P↔60P）时是否自洽；
 3. `ReachableBlocks` 的边来自 `|A|+|Aᵀ|` 的布尔化 —— 若某个巨大的里德堡元把整块连成一片，`packed` 内的"有效"耦合可能被 layout 的分块方式改变（当前 `debug_blocks` 只报了块大小，未报每块的**局域子算子**实际包含哪些场项）；
 4. `uniform_step` 的 `lru_cache(maxsize=8)` 在 envs 相近但 dt 不同的情形下的键冲突。

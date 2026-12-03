@@ -52,13 +52,11 @@ PARAMS = {
     'field.B_gauss': 21.7,
     'field.lights': [{'frequency_hz': 295.7e12, 'intensity': 1.0,
                       'polarization': 'π', 'enabled': True}],
-    'dynamic.t_max': 150.0, 'dynamic.npts': 1501,
+    'dynamic.time_ns': {'end': 150.0, 'samples': 1501},
     'dynamic.method': 'mixed', 'dynamic.mode': 0,
     'dynamic.waves_single': [{'name': 'w', 'freq_mhz': 7380.0,
-                              'intensity': 5.0, 'pol': '椭圆偏',
-                              'elliptical': {'alpha_deg': 0.0,
-                                             'theta_deg': 0.0,
-                                             'eps_deg': 0.0},
+                              'intensity_mwcm2': 5.0, 'pol': '椭圆偏',
+                              'elliptical': {'theta_deg': 0.0, 'eps_deg': 0.0},
                               'offset_ns': 0.0,
                               'env': ['gauss', 50.0, 17.0, 1.0],
                               'drive': None}],
@@ -70,7 +68,7 @@ PARAMS = {
 # ---------------------------------------------------------------
 print('A) 登记册路径寻址')
 _bad = []
-for p in ('a[', 'a[x]', 'a[0]x'):
+for p in ('a[', 'a[x-y]', 'a[0]x'):
     try:
         SP.parse_path(p)
         _bad.append(p)
@@ -91,8 +89,8 @@ try:
 except KeyError:
     _idx_oob = True
 C.group('A 路径寻址（parse/get/set + 非法报错）', [
-    ('扁平键 parse → 无索引段', SP.parse_path('dynamic.t_max') ==
-     ('dynamic.t_max', [])),
+    ('时间轴中的结束时刻可作为扫描轴', SP.parse_path('dynamic.time_ns[end]') ==
+     ('dynamic.time_ns', ['end'])),
     ('索引后字段 parse', SP.parse_path('field.lights[0].intensity') ==
      ('field.lights', [0, 'intensity'])),
     ('取列表内字段', _ok_get == 1.0),
@@ -139,18 +137,18 @@ C.group('C 网格展开', [
 
 # ---------------------------------------------------------------
 print('D) apply_delta 不改原快照')
-before = SP.get_in(PARAMS, 'dynamic.t_max')
-p2 = SP.apply_delta(PARAMS, {'dynamic.t_max': 999.0,
+before = SP.get_in(PARAMS, 'dynamic.time_ns[end]')
+p2 = SP.apply_delta(PARAMS, {'dynamic.time_ns[end]': 999.0,
                              'field.lights[0].intensity': 42.0})
 C.group('D 深拷贝语义（N 点共用一份 params 的前提）', [
-    ('原快照标量未变', SP.get_in(PARAMS, 'dynamic.t_max') == before),
+    ('原快照标量未变', SP.get_in(PARAMS, 'dynamic.time_ns[end]') == before),
     ('原快照嵌套字段未变',
      SP.get_in(PARAMS, 'field.lights[0].intensity') == 1.0),
-    ('派生快照已改', SP.get_in(p2, 'dynamic.t_max') == 999.0 and
+    ('派生快照已改', SP.get_in(p2, 'dynamic.time_ns[end]') == 999.0 and
      SP.get_in(p2, 'field.lights[0].intensity') == 42.0),
     ('两次派生互不影响',
-     SP.get_in(SP.apply_delta(PARAMS, {'dynamic.t_max': 1.0}),
-               'dynamic.t_max') == 1.0),
+     SP.get_in(SP.apply_delta(PARAMS, {'dynamic.time_ns[end]': 1.0}),
+               'dynamic.time_ns[end]') == 1.0),
 ])
 
 # ---------------------------------------------------------------
@@ -188,6 +186,12 @@ print('F) runspec 纯函数（kwargs 映射 / 改道规则）')
 ek = RS.god_kwargs_from_params(PARAMS, diag=False)
 ekd = RS.god_kwargs_from_params(PARAMS, diag=True)
 ekp = RS.god_kwargs_from_params(PARAMS, pair=True)
+try:
+    RS.parse_per_freq_m('3')
+except ValueError:
+    rejected_photon_string = True
+else:
+    rejected_photon_string = False
 C.group('F runspec 纯函数', [
     ('engine.* 只读、不再映射 param_overrides（点1：运行级覆写已删）',
      'param_overrides' not in ek),
@@ -203,9 +207,9 @@ C.group('F runspec 纯函数', [
      RS.effective_method('mixed', [[_Arb()]])[0] == 'mixed'),
     ('无任意波形 → 原样',
      RS.effective_method('sambe', [[]])[0] == 'sambe'),
-    ('parse_per_freq_m：[1] / 2 / "3" / 坏值',
+    ('parse_per_freq_m 接受整数和列表，拒绝字符串',
      RS.parse_per_freq_m([1]) == [1] and RS.parse_per_freq_m(2) == 2 and
-     RS.parse_per_freq_m('3') == 3 and RS.parse_per_freq_m('xx') is None),
+     rejected_photon_string),
 ])
 
 # ---------------------------------------------------------------

@@ -10,6 +10,7 @@
 """
 from ..param import Param
 from .backends import time_backend_names, equilibrium_backend_names, MPS_DTYPES
+from .idmrg_local import DIAG_METHODS
 
 __all__ = ['CONFIG_SCHEMA_MB', 'SOLVE_META_MB', 'mb_get',
            'validate_drive_segments', 'validate_loops', 'validate_link_pairs',
@@ -30,19 +31,35 @@ MB_ED_MAX_DIM = Param(1 << 20, 'ED 有效基维度上限（solver=auto 据此判
 CONFIG_SCHEMA_MB = {
     'manybody.calib': dict(
         type='dict', default=None,
-        desc='**多体唯一的模型输入**：{atoms:[{id, pos:(x,y,z)µm, 可选 Omega_mhz/'
+        desc='有限多体的行内模型 {atoms:[{id, pos:(x,y,z)µm, 可选 Omega_mhz/'
              'Omega_phase_rad/delta_mhz/gamma_mhz}], '
-             'pairs:[{i,j,V,J,A}](MHz)}。'
-             '活跃通道由 pairs 的数值推导（V≠0→I1，J≠0→I2，A≠0→I3），不接受 terms；'
-             '也不接受 file/arc——文件名或 ARC 参数请先用 el_build_calib 转成这里的数。'),
+             'pairs:[{i,j,V,J,A}](MHz)}。V 为实数，J/A 可用数字或 [实部,虚部]。'
+             '活跃通道由非零系数推导。文件和 ARC 输入使用 manybody.build。'),
     'manybody.build': dict(
         type='dict', default=None,
         desc='**装配入参**（与 el_build_calib 的参数**同一份**，不是备注）：'
              '{source:"file", file:"x.json"} 或 '
              '{source:"arc", atoms:[{g,r,pos,…}], arc:{B_gauss,n_window,r_cut_um,'
-             'second_order,guard_mhz,periods_um}}。'
-             '正式提交未提供 manybody.calib 时，提交端用它构造行内 calib；已提供 calib 时以 calib 为准。'
+             'second_order,guard_mhz,periods_um,terms}}，或 {source:"lattice", '
+             'lattice:"checkerboard_coplanar"|"checkerboard_bilayer", a_um,h_over_a,'
+             'nm,nn,periodic?,torus?:{L1,L2},sublattices:{A,B},arc}。ARC 默认选 I1/I2/I3，'
+             '可用 arc.terms 选择子集，例如 ["I1","I2"] 只含 V 和 J。'
+             '预览和提交优先使用行内 calib，缺省时按 build 构造模型。'
              '回执（指纹/尾界/丢对…）由 calib 现算，不另存，避免与真实产物漂移。'),
+    'manybody.twist': dict(type='dict', default=None,
+        desc='有限周期模型的扭角 {theta1_rad,theta2_rad}，按有向绕周数给交换键乘相位'),
+    'manybody.twist_grid': dict(type='dict', default=None,
+        desc='周期模型的扭角网格 {shape:[n1,n2],rank:2}，求低谱及低能子空间 Chern 数'),
+    'manybody.n_eig': dict(type='int', default=None, lo=1,
+        desc='ED/Lanczos 的最低本征值数（缺省 2，至多取基空间维度），单位 MHz'),
+    'manybody.delta_mhz': dict(type='detuning', default=None,
+        desc='在已有 onsite δ 上加的 MHz 偏置，接受标量、逐站点数组或子晶格映射 {A,B}'),
+    'manybody.cylinder': dict(type='dict', default=None,
+        desc='从周期 calib 或晶格 build 装配 iDMRG 圆柱 {L_y,axis_cells?,periodic_dir?:0|1,cell?:{L1,L2}}。'
+             '缺省绕周沿 (1,1)，轴向沿 (1,-1)。manybody.idmrg 可同时指定 cut、mixer 和 solver_options'),
+    'manybody.density_scan': dict(type='dict', default=None,
+        desc='iDMRG 密度扫描 {mu_mhz:[...],charge_sectors?:[...]}。每个候选荷求一次基态，'
+             '按 E_cell−μN_cell 比较。省略候选荷时覆盖单胞所有整数荷'),
     'manybody.label': dict(
         type='str', default=None,
         desc='一句话任务名（**只用于卡片标题/检索**，不参与运行）。别塞长文本，'
@@ -112,7 +129,7 @@ CONFIG_SCHEMA_MB = {
              'path={phis:[...], checkpoint_prefix?, resume?, reverse?} 做守恒泵浦，'
              '逐个对交换项的 winding 乘 exp(i·winding·phi)。'
              'solver_options 可设置 diag_method、mpo_method、initial_environment、check_every、'
-             'environment_sweeps、energy_tol、entropy_tol、stationarity_frac 与 verify_energy。守恒模型可用 '
+             'environment_sweeps、energy_tol、entropy_tol、stationarity_frac、verify_energy 与 device。可用 '
              'diag_method="cuda_lanczos" 或 "cuda_lanczos_mixed" 在 CUDA 上求大块局部本征对。'
              '混合精度用双精度核算残差，必要时回退 CPU。默认用精确稀疏 MPO；'
              '收敛按「能量密度在截断噪声地板内驻定」判断（阈值 = max(energy_tol·|E|, '
@@ -122,10 +139,15 @@ CONFIG_SCHEMA_MB = {
     'manybody.eq_backend': dict(
         type='str', enum=equilibrium_backend_names(),
         default='auto',
-        desc='**平衡态**求解后端：auto=按规模路由 / ed=稠密对角 / gpu-batch=批量本征 / '
+        desc='**平衡态**求解后端：auto=按规模路由 / ed=小维度稠密或大维度稀疏精确低谱 / gpu-batch=批量本征 / '
              'gpu-lanczos=CUDA 矩阵自由 Lanczos / lanczos=稀疏迭代 / kpm=Chebyshev 谱 / dmrg=TeNPy 有限 MPS DMRG / idmrg=无限 MPS iDMRG / '
              'gpu-kpm=CUDA 分块 KPM / free-fermion=适用范围内二次费米子 / qmc=stoquastic SSE（带统计误差）'
              '（**任意点云**：多腿/无周期/逐键复耦合，自写 autoMPO）。'),
+    'manybody.dmrg_diag_method': dict(
+        type='str', enum=list(DIAG_METHODS), default=None,
+        desc='有限或无限 DMRG 的两站点局部求解。cuda_lanczos 使用 PyTorch CUDA 双精度，'
+             'cuda_lanczos_mixed 使用单精度收缩并用 CPU 双精度残差验收。小局部问题走 CPU。'
+             '缺省沿用各后端 CPU 策略，也可在 manybody.idmrg.solver_options 中指定 diag_method。'),
     'manybody.want': dict(
         type='str', enum=['', 'gs', 'thermal', 'dos', 'spectrum'], default='',
         desc="''=含时演化（默认）；gs=基态、thermal=有限温（配 manybody.betas）、"
@@ -213,7 +235,8 @@ CONFIG_SCHEMA_MB = {
              '仅 ED / CPU MPS / tdvp-dense / tdvp-cuda 消费；其它后端会在 build 阶段显式拒绝。'),
     'manybody.distance_cutoff_um': dict(
         type='float', default=None, lo=0.0,
-        desc='可选的距离截断（µm，按 calib 显式 pos 的欧氏距离，不做周期最小像）：只保留 R≤cutoff 的原子对，丢弃项写进 calib.dropped/'
+        desc='可选距离截断（µm）：逐像标定按三维像距离，其他模型按键距离或 pos。'
+             '只保留 R≤cutoff 的键，丢弃项写进 calib.dropped/'
              'warnings；这是近似，会改变 ξ/χ_bulk，必须由调用方自查。None=不截断。'),
     'manybody.constraint': dict(
         type='dict', default=None,
@@ -252,7 +275,7 @@ CONFIG_SCHEMA_MB = {
     'manybody.memory_budget_fraction': dict(
         type='float', default=None, lo=0, hi=1,
         desc='CUDA 作业可用显存占设备物理总显存的比例（0 < 比例 ≤ 1）。'
-             '例如 0.4 表示 40%。支持 CUDA TDVP、GPU TEBD、GPU Lanczos/KPM。'),
+             '例如 0.4 表示 40%。支持 CUDA TDVP、GPU TEBD、GPU Lanczos/KPM 和 CUDA DMRG/iDMRG。'),
     'manybody.dtype': dict(
         type='str', enum=['float32', 'float64'], default='float32',
         desc='GPU 多体计算精度；tdvp-cuda 对应 complex64/complex128。'
@@ -289,8 +312,8 @@ CONFIG_SCHEMA_MB = {
              '给真实 chi_series / seconds_per_step）。0=跑全程。用于先量成本再决定是否长跑。'),
     'manybody.chi_sweep': dict(
         type='list', default=None,
-        desc='want="gs"+eq_backend="dmrg"+n_excited>0 时的 χ 收敛对照：如 [128,256]。'
-             '逐个 χ 重跑并给 gaps 相对差；超过 10% 写 warning。不是新求解器，只是同一求解器跑两遍。'),
+        desc='基态的 χ 收敛对照，如 [128,256]。有限 DMRG 在 n_excited>0 时比较 gaps；'
+             'iDMRG 固定切口，返回每个 χ 的熵、纠缠谱和收敛状态。'),
     'manybody.svd_driver': dict(
         type='str', enum=['auto', 'gesvdj', 'gesvd'], default='auto',
         desc='GPU MPS SVD 驱动；auto 使用 PyTorch 默认稳定路径，gesvdj 可尝试加速'),

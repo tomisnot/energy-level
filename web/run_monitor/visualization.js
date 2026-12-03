@@ -15,6 +15,7 @@ export class ResultView {
     this.root=root;this.data=data;this.datasets=data.datasets||[];this.summary=summary
     this.state={mode:this.datasets.some(d=>d.kind==='map')?'map':this.datasets.some(d=>d.kind==='levels')?'levels':this.datasets.some(d=>spatial.has(d.kind))?'array':this.datasets.some(d=>d.kind==='basis')?'basis':'curves',
       selected:0,edge:0,basis:0,plane:bestPlane(data.sites||[]),component:'real',fraction:1,
+      levelFrom:null,levelTo:null,
       zoom:1,panX:0,panY:0,
       playing:false,loop:true,threshold:0,reference:'all',
       // 色标三种口径：auto=数据实际范围；semantic=物理语义范围（占据 0–1、自旋 ±1）；
@@ -124,21 +125,40 @@ export class ResultView {
     this.canvas.onwheel=wheelZoom
     // 图例/标签覆盖在 canvas 上：整个 .plot-stage 都优先缩放，不能被卡片翻页截走。
     const stage=this.root.querySelector('.plot-stage');if(stage)stage.onwheel=wheelZoom
-    this.canvas.ondblclick=()=>{if(!['array','basis'].includes(this.state.mode))return;this.state.zoom=1;this.state.panX=0;this.state.panY=0;this.paint()}
+    this.canvas.ondblclick=e=>{
+      if(this.state.mode==='levels'){
+        const ax=this._lv&&this._lv.levelAxis
+        if(ax){
+          const b=this.canvas.getBoundingClientRect()
+          if(Math.abs(e.clientX-b.left-ax.x)<26){this.state.levelFrom=null;this.state.levelTo=null;this.paint();return}
+        }
+        return
+      }
+      if(!['array','basis'].includes(this.state.mode))return
+      this.state.zoom=1;this.state.panX=0;this.state.panY=0;this.paint()
+    }
     this.dragging=false;this.dragMoved=false;this.dragStart=null;this.suppressClick=false
     this.canvas.onmousedown=e=>{
       if(this.state.mode==='levels'&&e.button===0){
+        const axisHit=this.levelAxisHit(e)
+        if(axisHit){e.preventDefault();this.levelAxisDrag=axisHit;this.canvas.style.cursor='ns-resize';return}
         const hit=this.rulerHit(e)
         if(hit){e.preventDefault();this.rulerDrag=Object.assign({last:null},hit);this.canvas.style.cursor=hit.part==='end'?'ew-resize':'grabbing';return}
       }
       if(!['array','basis'].includes(this.state.mode)||e.button!==0)return
       e.preventDefault();this.dragging=true;this.dragMoved=false;this.dragStart=[e.clientX,e.clientY,this.state.panX||0,this.state.panY||0];this.canvas.style.cursor='grabbing'}
+    this.canvas.onmousemove=e=>{
+      if(this.state.mode!=='levels'||this.levelAxisDrag||this.rulerDrag)return
+      this.canvas.style.cursor=this.levelAxisHit(e)?'ns-resize':''
+    }
     this._dragMove=e=>{
+      if(this.levelAxisDrag){this.dragLevelAxis(e);return}
       if(this.rulerDrag){this.dragRuler(e);return}
       if(!this.dragging)return;const dx=e.clientX-this.dragStart[0],dy=e.clientY-this.dragStart[1]
       if(Math.abs(dx)+Math.abs(dy)>2)this.dragMoved=true
       this.state.panX=this.dragStart[2]+dx;this.state.panY=this.dragStart[3]+dy;this.paint()}
     this._dragEnd=()=>{
+      if(this.levelAxisDrag){this.levelAxisDrag=null;this.canvas.style.cursor='';return}
       if(this.rulerDrag){this.rulerDrag=null;this.canvas.style.cursor='';return}
       if(!this.dragging)return;this.dragging=false;this.canvas.style.cursor='';this.suppressClick=this.dragMoved
       setTimeout(()=>{this.dragMoved=false;this.suppressClick=false},0)}
@@ -456,6 +476,29 @@ export class ResultView {
    * 布局与老 GUI 的 EnergyPlotPanel 同构：x 是子能级列，y 是相对能量，
    * 驱动画成 i→j 的箭头，颜色/粗细随当前帧布居变化（可播放）。
    */
+  levelAxisHit(e){
+    const ax=this._lv&&this._lv.levelAxis
+    if(!ax)return null
+    const b=this.canvas.getBoundingClientRect(),px=e.clientX-b.left,py=e.clientY-b.top
+    if(px < ax.x-16 || px > ax.x+16)return null
+    if(Math.abs(py-ax.yHi)<=11)return {part:'hi'}
+    if(Math.abs(py-ax.yLo)<=11)return {part:'lo'}
+    return null
+  }
+  dragLevelAxis(e){
+    const ax=this._lv&&this._lv.levelAxis,d=this.levelAxisDrag
+    if(!ax||!d)return
+    const b=this.canvas.getBoundingClientRect(),py=e.clientY-b.top
+    const t=Math.max(0,Math.min(1,(ax.bottom-py)/(ax.bottom-ax.top||1)))
+    let idx=Math.round(t*(ax.n-1))
+    let from=this.state.levelFrom,to=this.state.levelTo
+    if(from===null||from===undefined)from=0
+    if(to===null||to===undefined)to=ax.n-1
+    if(d.part==='lo')from=Math.min(idx,to)
+    else to=Math.max(idx,from)
+    this.state.levelFrom=from;this.state.levelTo=to
+    this.paint()
+  }
   rulerHit(e){
     const lv=this._lv;if(!lv||!lv.rulers)return null
     const b=this.canvas.getBoundingClientRect(),px=e.clientX-b.left,py=e.clientY-b.top
@@ -464,6 +507,7 @@ export class ResultView {
       return Math.hypot(px-(x1+t*dx),py-(y1+t*dy))}
     for(let k=lv.rulers.length-1;k>=0;k--){
       const r=lv.rulers[k]
+      if(r.hidden)continue
       const x0=lv.X(r.m0)
       const yA=Math.max(lv.top,Math.min(lv.bottom,lv.Y(r.E0)))
       const yB=Math.max(lv.top,Math.min(lv.bottom,lv.Y(r.E0+Math.max(r.freq,0))))
@@ -473,7 +517,7 @@ export class ResultView {
   }
   dragRuler(e){
     const lv=this._lv,d=this.rulerDrag;if(!lv||!d)return
-    const r=lv.rulers[d.k];if(!r)return
+    const r=lv.rulers[d.k];if(!r||r.hidden)return
     const b=this.canvas.getBoundingClientRect(),px=e.clientX-b.left,py=e.clientY-b.top
     const ePerPx=(lv.t1-lv.t0)/(lv.bottom-lv.top||1)
     r.moved=true
@@ -573,52 +617,62 @@ export class ResultView {
     const box=canvasContext(this.canvas);if(!box)return
     const {ctx,w,h}=box
     ctx.clearRect(0,0,w,h)
-    const levels=ds.levels||[],drives=ds.drives||[]
-    if(!levels.length){ctx.fillStyle='#64748b';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('没有返回能级身份',w/2,h/2);return}
-    const popsDs=this.datasets.find(d=>d.id==='pops')
+    const allLevels=ds.levels||[],drives=ds.drives||[]
+    if(!allLevels.length){ctx.fillStyle='#64748b';ctx.textAlign='center';ctx.textBaseline='middle';ctx.fillText('没有返回能级身份',w/2,h/2);return}
+    // 能级图优先读全量布居包；旧卡片退回 pops 的 top16，并把未覆盖的能级画成细参考线。
+    const levelPops=this.datasets.find(d=>d.id==='level_pops')
+    const popsDs=levelPops||this.datasets.find(d=>d.id==='pops')
     const popOf={};let hasPop=false
     if(popsDs&&popsDs.axis&&popsDs.codes){
       const f=nearestFrame(popsDs.x,this.state.fraction),row=this.values(popsDs)[f]||[]
       popsDs.codes.forEach((code,k)=>{popOf[String(code)]=row[k]});hasPop=row.length>0
     }
-    const ys=levels.map(l=>Number(l.E_rel_mhz)||0)
-    const dLo=Math.min(...ys),dHi=Math.max(...ys)
-    const span=Math.max(dHi-dLo,1e-9)
+    // 能级范围按**能量排序后的离散能级下标**选；端点吸附到能级，而不是任意能量值。
+    const sorted=allLevels.map((l,idx)=>({...l,__idx:idx}))
+      .sort((a,b)=>(Number(a.E_rel_mhz)||0)-(Number(b.E_rel_mhz)||0))
+    const n=sorted.length
+    let from=this.state.levelFrom,to=this.state.levelTo
+    if(from===null||from===undefined||!Number.isFinite(Number(from)))from=0
+    if(to===null||to===undefined||!Number.isFinite(Number(to)))to=n-1
+    from=Math.max(0,Math.min(n-1,Math.round(Number(from))))
+    to=Math.max(0,Math.min(n-1,Math.round(Number(to))))
+    if(from>to){const tmp=from;from=to;to=tmp}
+    const levels=sorted.slice(from,to+1)
+    const dLo=Number(sorted[from].E_rel_mhz)||0,dHi=Number(sorted[to].E_rel_mhz)||0
+    const spanRaw=Math.max(0,dHi-dLo)
+    const span=Math.max(spanRaw,Math.max(1e-9,Math.abs(dHi||dLo)*1e-6))
     const unit=span>1e5?'THz':span>5e3?'GHz':'MHz'
     const div=unit==='THz'?1e6:unit==='GHz'?1e3:1
     const pad=span*0.10
     let t0=dLo-pad,t1=dHi+pad
-    if(dLo>=0&&t0<0)t0=0
-    const top=62,bottom=h-74
+    if(spanRaw<=0){const d=Math.max(1e-6,Math.abs(dLo)*1e-6);t0=dLo-d;t1=dLo+d}
+    else if(dLo>=0&&t0<0)t0=0
+    const top=62,bottom=h-58
     const Y=v=>bottom-((v-t0)/(t1-t0||1))*(bottom-top)
     const Eof=py=>t0+(bottom-py)/(bottom-top||1)*(t1-t0)
     const padL=Math.max(74,unit==='MHz'?96:86),padR=Math.max(160,Math.min(300,w*0.26))
     const plotW=Math.max(80,w-padL-padR)
     // 横轴 = m：同 m 的能级共列，尺子的横向拉伸就是 Δm
-    // m 优先取字段；旧卡片没有 m 时从标签解析（m_F= / m_J=），
-    // 这样即使卡片是上一版发布的，也能按静态页的 m 列排布。
     const mOfLabel=s=>{const t=String(s||'')
       const q=t.match(/m_F=\s*([+-]?[0-9.]+)/)||t.match(/m_J=\s*([+-]?[0-9.]+)/)
       return q?Number(q[1]):null}
-    const ms=levels.map(l=>{
+    const allMs=allLevels.map(l=>{
       const v=(l.m===null||l.m===undefined)?NaN:Number(l.m)
       return Number.isFinite(v)?v:mOfLabel(l.label)})
-    const hasM=ms.every(v=>v!==null&&Number.isFinite(v))
-    const mMin=hasM?Math.min(...ms):0,mMax=hasM?Math.max(...ms):levels.length-1
+    const hasM=allMs.every(v=>v!==null&&Number.isFinite(v))
+    const mMin=hasM?Math.min(...allMs):0,mMax=hasM?Math.max(...allMs):allLevels.length-1
     const colStep=plotW/Math.max(1,(mMax-mMin+1))
     const X=m=>padL+(m-mMin+0.5)*colStep
     const Mof=px=>mMin+(px-padL)/colStep-0.5
-    const groups=[...new Set(levels.map(l=>l.group||'—'))]
+    const groups=[...new Set(allLevels.map(l=>l.group||'—'))]
     const gcolor=groupColors(groups)
     const gc=g=>gcolor[String(g)]||palette[0]
-    // 组名 = n + 光谱字母(l)（静态页 auto_label 的口径，去掉 j 下标）
     const LETTERS='SPDFGHIK'
     const groupName=g=>{
       const m=String(g||'').match(/^\s*(\d+)\s*\/\s*l=(\d+)/)
       if(!m)return String(g||'')
       const l=Number(m[2]); return m[1]+(l<LETTERS.length?LETTERS[l]:('l='+l))
     }
-    // 网格 + 能量刻度
     const niceStep=s=>{const raw=(s||1)/4,p=10**Math.floor(Math.log10(raw)),e2=raw/p
       return (e2>=7.5?10:e2>=3.5?5:e2>=1.5?2:1)*p}
     const stepT=niceStep(t1-t0)||1
@@ -630,35 +684,48 @@ export class ResultView {
       ctx.moveTo(padL-10,yy);ctx.lineTo(w-padR+10,yy);ctx.stroke()
       ctx.fillStyle='#94a3b8';ctx.fillText(fmt(v/div,unit==='MHz'?0:2),padL-16,yy)
     }
-    ctx.textAlign='left';ctx.fillStyle='#64748b';ctx.font='10.5px "Segoe UI", sans-serif'
-    ctx.fillText('相对能量 / '+unit,padL-10,28)
-    // 横轴 m 刻度（静态页同口径：x 就是 m）
+    ctx.save();ctx.translate(12,(top+bottom)/2);ctx.rotate(-Math.PI/2);ctx.textAlign='center';ctx.textBaseline='middle'
+    ctx.fillStyle='#64748b';ctx.font='9.5px "Segoe UI", sans-serif';ctx.fillText('相对能量 / '+unit,0,0);ctx.restore()
     ctx.textAlign='center';ctx.font='10px "Segoe UI", sans-serif';ctx.fillStyle='#94a3b8'
-    const colsUsed=[...new Set((hasM?ms:levels.map((_,i)=>i)).map(v=>Number(v)))].sort((a,b)=>a-b)
+    // x 轴固定用**全部** m 列，切换 y 范围不改变横轴参照。
+    const colsUsed=[...new Set((hasM?allMs:allLevels.map((_,i)=>i)).map(v=>Number(v)))].sort((a,b)=>a-b)
     colsUsed.forEach(m=>{ctx.fillText((m>0?'+':'')+fmt(m,1),hasM?X(m):padL+(m-mMin+0.5)*colStep,bottom+16)})
     ctx.textAlign='left';ctx.fillText('m',padL-22,bottom+16)
-    // 能级线：按组着色，粗细/亮度随当前帧布居
+    const labelYs=[]
     levels.forEach((l,i)=>{
-      const y=Y(Number(l.E_rel_mhz)||0),x=hasM?X(ms[i]):X(i)
+      const y=Y(Number(l.E_rel_mhz)||0),x=hasM?X((l.m===null||l.m===undefined)?mOfLabel(l.label):Number(l.m)):X(l.__idx)
       const p=popOf[String(l.i)],frac=(hasPop&&Number.isFinite(Number(p)))?Math.max(0,Math.min(1,Number(p))):null
       const col=gc(l.group);const half=Math.min(colStep*0.30,42)
-      ctx.globalAlpha=frac===null?0.9:(0.30+0.70*frac)
-      ctx.strokeStyle=col;ctx.lineWidth=3+(frac===null?0:4.5*frac);ctx.lineCap='round'
+      const zeroish=frac!==null&&frac<=1e-12
+      const strength=frac===null?null:Math.pow(frac,0.62)
+      ctx.globalAlpha=frac===null?(hasPop?0.28:0.9):(0.16+0.84*Math.pow(frac,0.55))
+      ctx.strokeStyle=col;ctx.lineWidth=frac===null?(hasPop?1.25:3.4):(1.05+5.45*strength);ctx.lineCap='round'
       ctx.beginPath();ctx.moveTo(x-half,y);ctx.lineTo(x+half,y);ctx.stroke()
       ctx.globalAlpha=1
-      if(frac!==null){ctx.fillStyle=col;ctx.beginPath();ctx.arc(x,y,2.6+2.8*frac,0,Math.PI*2);ctx.fill()}
-      // 标注只给「组」一次：放在该组最左的能级左边（x 轴是 m，右侧留给图）
+      if(frac!==null&&!zeroish){
+        const r=0.9+3.5*Math.pow(frac,0.60)
+        ctx.fillStyle=col;ctx.beginPath();ctx.arc(x,y,r,0,Math.PI*2);ctx.fill()
+      }
       const first=levels.findIndex(o=>(o.group||'—')===(l.group||'—'))
       if(first===i){
+        const candidates=[0,-16,16,-32,32,-48,48]
+        let ly=Math.max(top+4,Math.min(bottom-4,y+4))
+        for(const off of candidates){
+          const candidate=Math.max(top+4,Math.min(bottom-4,y+4+off))
+          if(!labelYs.some(prev=>Math.abs(candidate-prev)<14)){ly=candidate;break}
+        }
+        labelYs.push(ly)
         ctx.fillStyle=col;ctx.font='12px "Segoe UI", sans-serif';ctx.textAlign='right'
-        ctx.fillText(groupName(l.group),x-half-8,y+4)
+        ctx.fillText(groupName(l.group),x-half-8,ly)
       }
     })
-    // 场尺：每束光一把。竖长 = hν（锁死）、横向 = Δm（由偏振定死）⇒ 整体刚性，只能平移。
+    // 场尺：竖长 = hν，且随 y 轴范围缩放；hν 超过当前显示的能级跨度时没有可耦合的能级对，直接隐藏。
     const rs=this.levelsFor(ds)
     const colorOf=freqPalette(rs.map(r=>r.freq))
     rs.forEach((r,k)=>{
       const Lmhz=Math.max(r.freq,0)
+      r.hidden=Lmhz>spanRaw+Math.max(1e-9,spanRaw*1e-9)
+      if(r.hidden)return
       if(!Number.isFinite(r.E0)){
         const room=(t1-t0)-Lmhz
         r.E0=t0+(room>0?room*0.06:0)
@@ -673,7 +740,6 @@ export class ResultView {
       r.dms.forEach(dm=>{
         ctx.beginPath();ctx.moveTo(x0,yA);ctx.lineTo(x0+dm*colStep,yB);ctx.stroke()
       })
-      // 一根尺子只标一次（放在最高那条的顶端旁边）
       ctx.globalAlpha=r.moved?1:0.8
       ctx.fillStyle=col;ctx.font='11px "Segoe UI", sans-serif';ctx.textAlign='left'
       const dmText=r.dms.length===1?`Δm=${r.dms[0]>0?'+':''}${r.dms[0]}`:'Δm=−1/0/+1'
@@ -683,18 +749,45 @@ export class ResultView {
       ctx.fillStyle='#94a3b8';ctx.font='10px "Segoe UI", sans-serif'
       ctx.fillText('hν = '+fmt(Lmhz/div,unit==='MHz'?1:3)+' '+unit,lx,ly+10)
     })
-
-
-    ctx.fillText('场尺：竖长 = hν、横宽 = Δm（都由物理定死），只能整体移动',padL-10,h-10)
+    // 画布内的离散 y 轴范围控制：两个手柄吸附到能量排序的能级；刻度是能级而非能量数值。
+    let levelAxis=null
+    if(n>1){
+      const axisX=w-92,axTop=top+6,axBot=bottom-6
+      const yAt=i=>n===1?(axTop+axBot)/2:axBot-(i/(n-1))*(axBot-axTop)
+      const yLo=yAt(from),yHi=yAt(to)
+      levelAxis={x:axisX,top:axTop,bottom:axBot,n,from,to,yLo,yHi}
+      ctx.fillStyle='#0f766e12';ctx.fillRect(axisX-7,Math.min(yLo,yHi),14,Math.max(1,Math.abs(yLo-yHi)))
+      ctx.strokeStyle='#cbd5e1';ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(axisX,yAt(0));ctx.lineTo(axisX,yAt(n-1));ctx.stroke()
+      sorted.forEach((l,i)=>{
+        const yy=yAt(i)
+        ctx.strokeStyle=gc(l.group);ctx.globalAlpha=.58;ctx.lineWidth=1
+        ctx.beginPath();ctx.moveTo(axisX-4,yy);ctx.lineTo(axisX+4,yy);ctx.stroke()
+      })
+      ctx.globalAlpha=1
+      const handle=y=>{
+        ctx.fillStyle='#ffffff';ctx.strokeStyle='#0f766e';ctx.lineWidth=1.5
+        ctx.beginPath();ctx.rect(axisX-8,y-3.5,16,7);ctx.fill();ctx.stroke()
+        ctx.fillStyle='#0f766e';ctx.beginPath();ctx.arc(axisX,y,2.1,0,Math.PI*2);ctx.fill()
+      }
+      handle(yLo);handle(yHi)
+      const shortLevel=l=>{
+        const mm=(l.m===null||l.m===undefined)?mOfLabel(l.label):Number(l.m)
+        const jj=Number(l.j),jt=Number.isFinite(jj)?(Math.abs(jj*2-Math.round(jj*2))<1e-9?(Math.round(jj*2)+'/2'):String(jj)):''
+        return groupName(l.group)+(jt?(' j'+jt):'')+(Number.isFinite(mm)?(' m'+((mm>0?'+':'')+fmt(mm,1))):'')
+      }
+      const lyHi=yHi,lyLo=yLo
+      const overlap=Math.abs(lyLo-lyHi)<12
+      ctx.fillStyle='#0f766e';ctx.font='8.5px "Segoe UI", sans-serif';ctx.textAlign='left'
+      ctx.fillText(shortLevel(sorted[to]),axisX+13,lyHi+(overlap?-8:3),w-axisX-16)
+      ctx.fillText(shortLevel(sorted[from]),axisX+13,lyLo+(overlap?8:3),w-axisX-16)
+      ctx.fillStyle='#94a3b8';ctx.font='8.5px "Segoe UI", sans-serif';ctx.textAlign='center'
+      ctx.fillText('能级范围',axisX,top-12)
+    }
     this.points=[]
-    this._lv={X,Y,Eof,Mof,colStep,t0,t1,top,bottom,rulers:rs}
+    this._lv={X,Y,Eof,Mof,colStep,t0,t1,top,bottom,rulers:rs,levelAxis}
     const labelBox=this.root.querySelector('.plot-label');if(labelBox)labelBox.classList.add('hidden')
     const note=this.root.querySelector('.result-note')
-    if(note)note.textContent=[ds.sampling,this.data.approximation?`近似：${this.data.approximation}`:'',this.data.notes?.[0]].filter(Boolean).join(' · ')
     const readout=this.root.querySelector('.node-readout')
-    // 这里**不要**把每一帧的全部能级布居拼成一行文本：110 个能级会铺满整张
-    // 图、盖住能级/驱动图案，而且信息和「能级布居」页重复。清空即可，
-    // 点击读数仍由 431 行那条路径写这个元素。
     if(readout)readout.textContent=''
     const play=this.root.querySelector('.play');if(play)play.textContent=this.state.playing?'Ⅱ':'▶'
     const scrubEl=this.root.querySelector('.scrub');if(scrubEl)scrubEl.value=String(Math.round(this.state.fraction*1000))
@@ -706,7 +799,10 @@ export class ResultView {
 
   drawChart(ds){
     this.points=[]
-    drawLines(this.canvas,this.curves(ds),{xLabel:ds.kind==='spectrum'?'能级序号':ds.kind==='histogram'?'跳跃次数':ds.kind==='basis'&&!ds.axis?'构型序号':unitOf(ds),spectrum:ds.kind==='spectrum',histogram:ds.kind==='histogram'||ds.kind==='basis'&&!ds.axis,cursor:ds.axis?ds.x[this.frame(ds)]:null})
+    const axisUnitX=unitOf(ds)
+    const xLabel=ds.kind==='spectrum'?'能级序号':ds.kind==='histogram'?'跳跃次数':ds.kind==='basis'&&!ds.axis?'构型序号':ds.axis==='time'?'时间 / '+axisUnitX:axisUnitX
+    const yLabel=ds.label+(ds.unit&&ds.unit!=='1'?' / '+ds.unit:'')
+    drawLines(this.canvas,this.curves(ds),{xLabel,yLabel,spectrum:ds.kind==='spectrum',histogram:ds.kind==='histogram'||ds.kind==='basis'&&!ds.axis,cursor:ds.axis?ds.x[this.frame(ds)]:null})
     // 图例文字并进左上角标签（原来是图框内单开一行，占地方）。
     const chartLabel=this.root.querySelector('.plot-label')
     chartLabel.classList.remove('hidden')
@@ -730,7 +826,7 @@ export class ResultView {
     let selected=ds,curves=this.curves(ds),title=ds.label
     if(!ds.axis){selected=this.datasets.find(d=>d.kind==='curve'&&d.axis==='time');curves=selected?this.curves(selected):[];title=selected?.label||'此观测量仅返回末态，没有含时序列'}
     if(ds.kind==='spins'&&ds.axis){const i=this.state.selected;curves=[0,1,2].map((k)=>({x:ds.x,y:ds.values.map(row=>row[i]?.[k]),label:['σˣ','σʸ','σᶻ'][k],color:palette[k]}))}
-    drawLines(this.trace,curves,{compact:true,cursor:selected?.axis?selected.x[this.frame(selected)]:null,xLabel:unitOf(selected)})
+    drawLines(this.trace,curves,{compact:true,cursor:selected?.axis?selected.x[this.frame(selected)]:null,xLabel:selected?.axis==='time'?'时间 / '+unitOf(selected):unitOf(selected)})
     this.root.querySelector('.trace-title').textContent=title
     this.root.querySelector('.trace-legend').innerHTML=curves.map((c,i)=>`<span style="color:${palette[i%palette.length]}">${escape(c.label)}</span>`).join(' · ')
   }

@@ -1,5 +1,7 @@
 """Two-level basis identity: site zero is the most significant bit."""
 from functools import lru_cache
+from math import comb
+from numbers import Real
 import numpy as np
 
 
@@ -21,11 +23,21 @@ def validate_edges(n, edges):
     return sorted(out)
 
 
-def independent_states(n, edges, max_states=1 << 20):
+def validate_charge_sector(n, number):
+    if isinstance(number, (bool, np.bool_)) or not isinstance(number, Real):
+        raise ValueError('charge_sector 必须是整数')
+    if not 0 <= number <= n or int(number) != number:
+        raise ValueError(f'charge_sector 须为 0..{n} 的整数')
+    return int(number)
+
+
+def independent_states(n, edges, max_states=1 << 20, *, number=None):
     """Enumerate only independent sets, with an explicit output-size limit."""
     n = int(n)
     if not 0 <= n <= 63:
         raise ValueError('位编码要求 0 <= N <= 63')
+    if number is not None:
+        number = validate_charge_sector(n, number)
     edges = validate_edges(n, edges)
     blocked = [0] * n
     for i, j in edges:
@@ -33,23 +45,28 @@ def independent_states(n, edges, max_states=1 << 20):
         blocked[j] |= 1 << i
     out = []
 
-    def visit(site, occupied, state):
+    def visit(site, occupied, state, remaining):
+        if remaining is not None and not 0 <= remaining <= n - site:
+            return
         if site == n:
             if len(out) >= int(max_states):
                 raise ValueError('受限基维度超过 max_states=%d；请减小系统或调整资源预算' % max_states)
             out.append(state)
             return
-        visit(site + 1, occupied, state)
+        visit(site + 1, occupied, state, remaining)
         if not blocked[site] & occupied:
-            visit(site + 1, occupied | (1 << site), state | (1 << (n - 1 - site)))
+            visit(site + 1, occupied | (1 << site), state | (1 << (n - 1 - site)),
+                  None if remaining is None else remaining - 1)
 
-    visit(0, 0, 0)
+    visit(0, 0, 0, number)
     return out
 
 
-def independent_set_count(n, edges, max_nodes=100000):
+def independent_set_count(n, edges, max_nodes=100000, *, number=None):
     """Deletion/contraction count; no list of 2**N configurations is built."""
     n = int(n)
+    if number is not None:
+        number = validate_charge_sector(n, number)
     adj = [0] * n
     for i, j in validate_edges(n, edges):
         adj[i] |= 1 << j
@@ -58,19 +75,26 @@ def independent_set_count(n, edges, max_nodes=100000):
     visited = 0
 
     @lru_cache(maxsize=100000)
-    def count(mask):
+    def count(mask, remaining):
         nonlocal visited
         visited += 1
         if visited > max_nodes:
             raise ValueError('约束图精确计数超过预算；需装配后确定有效维度')
+        size = mask.bit_count()
+        if remaining is not None:
+            if not 0 <= remaining <= size:
+                return 0
+            if remaining == 0:
+                return 1
         if not mask:
             return 1
         # Isolated vertices factor out, including an empty graph of large N.
         active = [i for i in range(n) if mask & (1 << i)]
         site = max(active, key=lambda i: (adj[i] & mask).bit_count())
         if not adj[site] & mask:
-            return 1 << len(active)
+            return 1 << size if remaining is None else comb(size, remaining)
         rest = mask & ~(1 << site)
-        return count(rest) + count(rest & ~adj[site])
+        return (count(rest, remaining)
+                + count(rest & ~adj[site], None if remaining is None else remaining - 1))
 
-    return count((1 << n) - 1)
+    return count((1 << n) - 1, number)

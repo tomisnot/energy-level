@@ -37,7 +37,7 @@ def mirror(n):
 
 
 def build(calib, psi0, solver='ed', extra=None):
-    snap = {"dynamic.mode": 2, "dynamic.t_max": 0.4, "dynamic.npts": 4,
+    snap = {"dynamic.mode": 2, "dynamic.time_ns": {"end": 0.4, "samples": 4},
             "manybody.calib": calib, "manybody.solver": solver,
             "manybody.psi0": psi0}
     snap.update(extra or {})

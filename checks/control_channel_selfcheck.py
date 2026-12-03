@@ -56,24 +56,14 @@ from mecha_v2.control import CONTROL_SERVER_NAME, wire_control  # noqa: E402
 app = QApplication.instance() or QApplication(sys.argv)
 if 'leak' in FAULTS:
     # 红证⑦：把控制操作**也注册进能力面**（AI 那条端点就该看见它们 ⇒ ⑦ 应红）。
-    # ⚠ 第一版这里引用了不存在的 `bridge._ability_registry` ⇒ 静默跳过、红证根本没生效
-    #   （"守卫不生效"的典型）。现在**自己建**能力面注册表，真注册进去。
-    from mecha.gate import Channel as _Ch
     from mecha.tools import define_tool as _define
-    from mecha_v2.bridge import _build_gui_tools as _build
-    from mecha_v2.hub import McpHost as _Host
-    _abl = _build(bridge._engine, bridge._gate, bridge._authority, _Ch('ai'),  # noqa: SLF001
-                  bridge.jobs, surface=bridge._surface)
     # 红证：把**改**写权那两个漏进能力面 ⇒ ⑦ 必须红（读本来就该在能力面）
     for _n in ('set_write_authority', 'open_manual_surface'):
-        _abl.register(_define(name=_n, description='（红证：故意泄漏到能力面）',
+        bridge.tools.register(_define(name=_n, description='（红证：故意泄漏到能力面）',
                               parameters={},
                               output_schema={'type': 'object', 'required': ['ok']},
                               execute=lambda: {'ok': True}))
-    ability_host = _Host(_abl, port_file=str(TMP / '.mcp-port'))
-    ability_port = ability_host.start()
-else:
-    ability_host, ability_port = bridge.serve_mcp(port_file=str(TMP / '.mcp-port'))
+ability_host, ability_port = bridge.serve_mcp(port_file=str(TMP / '.mcp-port'))
 
 import app_entry as _app_entry                                # noqa: E402
 
@@ -182,10 +172,10 @@ C.group('① 控制端点起来、`.control-port` 回读正确、能调 set_writ
 
 # ---- ② 立刻生效（跨端点：控制面切、能力面写）
 mcp(CTL, 'set_write_authority', {'mode': 'human'})
-_, e_human, t_human = mcp(ABL, 'set_config', {'key': 'dynamic.npts', 'value': 30,
+_, e_human, t_human = mcp(ABL, 'set_config', {'key': 'dynamic.time_ns', 'value': {'end': 100., 'samples': 30},
                                               'reason': '控制通道判据'})
 mcp(CTL, 'set_write_authority', {'mode': 'ai'})
-_, e_ai, _t = mcp(ABL, 'set_config', {'key': 'dynamic.npts', 'value': 31,
+_, e_ai, _t = mcp(ABL, 'set_config', {'key': 'dynamic.time_ns', 'value': {'end': 100., 'samples': 31},
                                       'reason': '控制通道判据'})
 C.group('② ⭐ 切完**立刻生效**（同一个控制端点切、能力面立刻受影响）', [
     ('切 human 后 AI 侧写**当场被拒**（is_error=%s kind=%s）'

@@ -17,7 +17,7 @@ _POL_Q = {'π': 0, 'σ+': +1, 'σ-': -1}
 def env_at(wf, t):
     """标量包络取值——收敛各引擎反复出现的
     float(np.asarray(wf(np.atleast_1d(t))[, float]).flat[0]) 惯用式。"""
-    return float(np.asarray(wf(np.atleast_1d(t)), float).flat[0])
+    return 1. if wf is None else float(np.asarray(wf(np.atleast_1d(t)), float).flat[0])
 
 
 def _onehot(N, i):

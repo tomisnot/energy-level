@@ -37,7 +37,7 @@ def _frame(value):
     return q
 
 
-def _link_phase(left, right):
+def _link_phase(left, right, *, allow_singular=False):
     """两正交框架之间的 Abelian/non-Abelian overlap 相位。"""
     if left.shape != right.shape:
         raise ValueError('所有扭转点必须返回相同维度和相同简并度的态')
@@ -45,6 +45,8 @@ def _link_phase(left, right):
     singular = np.linalg.svd(overlap, compute_uv=False)
     smin = float(singular[-1])
     if not np.isfinite(smin) or smin <= 1e-14:
+        if allow_singular and np.isfinite(smin):
+            return 1.0 + 0j, 0.0, smin
         raise ValueError('相邻扭转点的子空间重叠退化；请检查规范缝合、网格或能隙'
                          f'（最小奇异值 {smin:.3g}）')
     phase, log_abs_det = np.linalg.slogdet(overlap)
@@ -53,7 +55,8 @@ def _link_phase(left, right):
     return phase, float(np.exp(log_abs_det)), smin
 
 
-def fukui_chern(state_fn, grid=(8, 8), *, streaming=False, sewing=None):
+def fukui_chern(state_fn, grid=(8, 8), *, streaming=False, sewing=None,
+                frame_dir=None, allow_singular=False):
     """在二维扭转环面上计算离散 Chern 数。
 
     ``state_fn(theta_x, theta_y)`` 的参数范围为 ``[0,2π)``，可返回单个态矢
@@ -77,7 +80,17 @@ def fukui_chern(state_fn, grid=(8, 8), *, streaming=False, sewing=None):
     tys = 2.0 * np.pi * np.arange(ny) / ny
 
     def row(ix):
-        return [_frame(state_fn(txs[ix], ty)) for ty in tys]
+        if frame_dir is None:
+            return [_frame(state_fn(txs[ix], ty)) for ty in tys]
+        from pathlib import Path
+        # Retain the closing row and alternate the other two on disk.
+        slot = 0 if ix == 0 else 1 + ix % 2
+        frames = []
+        for iy, ty in enumerate(tys):
+            path = Path(frame_dir) / f'{slot}-{iy}.npy'
+            np.save(path, _frame(state_fn(txs[ix], ty)), allow_pickle=False)
+            frames.append(np.load(path, mmap_mode='r', allow_pickle=False))
+        return frames
 
     def sewn(fn, transverse_angle, frame):
         if fn is None:
@@ -100,11 +113,11 @@ def fukui_chern(state_fn, grid=(8, 8), *, streaming=False, sewing=None):
             target_y = (left[iy + 1] if iy + 1 < ny
                         else sewn(sew_y, txs[ix], left[0]))
             ux[ix, iy], determinants[0, ix, iy], singular_values[0, ix, iy] = (
-                _link_phase(left[iy], target_x))
+                _link_phase(left[iy], target_x, allow_singular=allow_singular))
             uy[ix, iy], determinants[1, ix, iy], singular_values[1, ix, iy] = (
-                _link_phase(left[iy], target_y))
+                _link_phase(left[iy], target_y, allow_singular=allow_singular))
 
-    if streaming:
+    if streaming or frame_dir is not None:
         first = left = row(0)
         for ix in range(nx - 1):
             right = row(ix + 1)
@@ -117,6 +130,12 @@ def fukui_chern(state_fn, grid=(8, 8), *, streaming=False, sewing=None):
         for ix, left in enumerate(frames):
             link_rows(ix, left, frames[(ix + 1) % nx], closing=ix == nx - 1)
     dim, ns = first[0].shape
+    if (singular_values <= 1e-14).any():
+        return dict(chern=None, chern_rounded=None, grid=(nx, ny), dim=int(dim), n_states=int(ns),
+                    min_link_overlap=float(determinants.min()),
+                    min_link_singular_value=float(singular_values.min()),
+                    link_determinant_abs=determinants, link_min_singular_values=singular_values,
+                    max_abs_curvature=None, curvature=None)
     curvature = np.angle(ux * np.roll(uy, -1, axis=0)
                          * np.conj(np.roll(ux, -1, axis=1)) * np.conj(uy))
     ch = float(curvature.sum() / (2.0 * np.pi))

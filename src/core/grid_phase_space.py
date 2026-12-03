@@ -18,40 +18,168 @@ targets would silently count untrappable atoms as captured.  The light shift is
 also nonlinear in the field, so the shift is tabulated as a function of the
 profile and interpolated on the grid.
 """
+from functools import cached_property, lru_cache
+
 import numpy as np
-from scipy.special import erf
+from scipy.constants import c
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import connected_components
+from scipy.special import gammainc
 
 HBAR = 1.054571817e-34
 KB = 1.380649e-23
 
 
-def _shift_table(diagonal, coupling, target, table):
-    """Light shift of the branch connected to ``target``, at each profile value."""
-    bare = np.diag(diagonal)
-    shifts = np.empty_like(table)
-    for i, value in enumerate(table):
-        energies, vectors = np.linalg.eigh(bare + coupling * float(value))
-        branch = int(np.argmax(np.abs(vectors[target, :]) ** 2))
-        shifts[i] = float(np.real(energies[branch]) - diagonal[target])
+def build_capture_field(cache, states, trap):
+    """Compile an independently specified capture beam with the run's atom."""
+    from .field_build import build_fields_exact
+    from .waveforms import POLS, SquareEnv, Wave
+
+    if 'intensity' in trap or not {'intensity_mwcm2', 'wavelength_nm'} <= trap.keys():
+        raise ValueError('recapture.trap 需要 intensity_mwcm2 与 wavelength_nm')
+    intensity, wavelength, waist = map(float, (trap['intensity_mwcm2'], trap['wavelength_nm'],
+                                               trap.get('waist_um', 1.)))
+    if not np.all(np.isfinite([intensity, wavelength, waist])) or min(intensity, wavelength, waist) <= 0.:
+        raise ValueError('recapture.trap 的光强、波长和腰斑须为有限正数')
+    pol = trap.get('pol', '椭圆偏')
+    if pol not in POLS:
+        raise ValueError('recapture.trap.pol 须为 %s 之一' % ', '.join(POLS))
+    space = dict(kind='gaussian', w0_um=waist)
+    for key in ('direction', 'origin_um', 'phase_rad'):
+        if key in trap:
+            space[key] = trap[key]
+    wave = Wave('trap', c * 1e3 / wavelength, SquareEnv(-1e12, 0., fall_start_ns=1e12),
+                pol=pol, intensity_mwcm2=intensity,
+                elliptical=trap.get('elliptical'), space=space)
+    compiled = build_fields_exact(cache, states, [wave])
+    if not compiled:
+        raise ValueError('重捕获阱在当前基组中没有偶极耦合')
+    return compiled[0]
+
+
+def capture_field(states, fields, spec):
+    """Select the named or independently compiled Gaussian beam."""
+    if '_compiled_trap' in spec:
+        return spec['_compiled_trap']
+    if spec.get('trap') is not None:
+        from .protocol import make_cache
+
+        trap = spec['trap']
+        return build_capture_field(make_cache(trap.get('atom', 'Rubidium87')), states, trap)
+    matches = [field for field in fields if field.get('label') == spec.get('field')]
+    if len(matches) != 1 or (matches[0].get('space') or {}).get('kind') != 'gaussian':
+        raise ValueError('recapture.field 须唯一指向一束高斯阱光')
+    return matches[0]
+
+
+def _trap_components(coupling):
+    interaction = coupling + coupling.getH()
+    interaction.eliminate_zeros()
+    _, groups = connected_components(interaction.astype(bool), directed=False)
+    return interaction, groups
+
+
+def _solve_shift_tables(diagonal, coupling, targets, table):
+    """Track all target branches using one eigensystem per connected block."""
+    interaction, groups = _trap_components(coupling)
+    targets = np.asarray(targets, dtype=int)
+    target_groups = groups[targets]
+    shifts = np.zeros((len(targets), len(table)))
+    for group in np.unique(target_groups):
+        columns = np.flatnonzero(groups == group)
+        rows = np.flatnonzero(target_groups == group)
+        local = columns.searchsorted(targets[rows])
+        block = interaction[columns][:, columns].toarray()
+        if not np.any(block.imag):
+            block = block.real
+        bare = np.diag(diagonal[columns])
+        for i, value in enumerate(table):
+            if value != 0.:
+                energies, vectors = np.linalg.eigh(bare + float(value) * block)
+                branches = np.argmax(np.abs(vectors[local]) ** 2, axis=1)
+                shifts[rows, i] = energies[branches] - diagonal[targets[rows]]
     return shifts
+
+
+@lru_cache(maxsize=8)
+def _cached_shift_tables(diagonal, row, col, data, targets, table):
+    diagonal = np.frombuffer(diagonal, dtype=np.float64)
+    coupling = csr_matrix((np.frombuffer(data, dtype=np.complex128),
+                           np.frombuffer(col, dtype=np.int32), np.frombuffer(row, dtype=np.int32)),
+                          shape=(len(diagonal), len(diagonal)))
+    return _solve_shift_tables(diagonal, coupling, targets, table)
+
+
+def _shift_tables(diagonal, coupling, targets, table):
+    """Reuse the trap spectrum when its Hamiltonian and sample amplitudes match."""
+    coupling = csr_matrix(coupling, dtype=np.complex128)
+    key_bytes = (diagonal.nbytes + coupling.indptr.nbytes + coupling.indices.nbytes
+                 + coupling.data.nbytes + 8 * (1 + len(targets)) * len(table))
+    if key_bytes > 4 * 1024**2:
+        return _solve_shift_tables(diagonal, coupling, targets, table)
+    return _cached_shift_tables(
+        diagonal.tobytes(), coupling.indptr.astype(np.int32, copy=False).tobytes(),
+        coupling.indices.astype(np.int32, copy=False).tobytes(), coupling.data.tobytes(),
+        tuple(targets), tuple(table)).copy()
+
+
+def _shift_table(diagonal, coupling, target, table):
+    return _shift_tables(diagonal, coupling, [target], table)[0]
 
 
 def derive_depth_mhz(diagonal, raising, target):
     """Depth at full field: one eigh of the local operator at profile = 1."""
     diagonal = np.asarray(diagonal, dtype=float)
-    coupling = raising.toarray() if hasattr(raising, 'toarray') else np.asarray(raising)
-    shift = _shift_table(diagonal, coupling.astype(complex), int(target),
-                         np.array([1.0]))[0]
+    shift = _shift_table(diagonal, raising, target, [1.0])[0]
     return float(-shift)
+
+
+class TrapShiftTables:
+    """Compute central-column shifts lazily using their full trap components."""
+
+    def __init__(self, diagonal, raising, targets, samples):
+        self.diagonal = np.asarray(diagonal, dtype=float)
+        self.raising = csr_matrix(raising, dtype=np.complex128)
+        self.targets = np.asarray(targets, dtype=int)
+        self.amplitudes = np.linspace(0., 1., max(int(samples), 8))
+        _, self.groups = _trap_components(self.raising)
+        self.target_groups = self.groups[self.targets]
+        self._shifts = {}
+
+    def depth(self, state, profile):
+        if state not in self._shifts:
+            group = self.target_groups[state]
+            columns = np.flatnonzero(self.groups == group)
+            states = np.flatnonzero(self.target_groups == group)
+            shifts = _shift_tables(
+                self.diagonal[columns], self.raising[columns][:, columns],
+                columns.searchsorted(self.targets[states]), self.amplitudes)
+            self._shifts.update(zip(states, shifts))
+        curve = self._shifts[state]
+        focus = float(max(-curve[-1], 0.))
+        if np.all(curve >= 0.):
+            return focus, None
+        return focus, _depth_on_grid(profile, self.amplitudes, curve)
+
+
+def _depth_on_grid(profile, amplitudes, shifts):
+    depth = np.interp(profile, amplitudes, shifts)
+    np.negative(depth, out=depth)
+    return np.maximum(depth, 0., out=depth)
+
+
+def thermal_acceptance(depth_mhz, temperature_K):
+    if not temperature_K:
+        return (depth_mhz > 0.).astype(float)
+    depth_j = depth_mhz * 6.62607015e-34 * 1e6
+    return gammainc(1.5, depth_j / (KB * temperature_K))
 
 
 class PhaseSpaceReadout:
     def __init__(self, grid, diagonal, raising, targets, profile, *,
                  temperature_K, mass_kg, samples=96):
         diagonal = np.asarray(diagonal, dtype=float)
-        coupling = raising.toarray() if hasattr(raising, 'toarray') else np.asarray(raising)
-        coupling = coupling.astype(complex)
-        if coupling.shape != (len(diagonal), len(diagonal)):
+        if np.shape(raising) != (len(diagonal), len(diagonal)):
             raise ValueError('grid phase_space 需要通道数与对角元一致')
         temperature = float(temperature_K)
         if not np.isfinite(temperature) or temperature < 0.0:
@@ -62,8 +190,7 @@ class PhaseSpaceReadout:
 
         table = np.linspace(0.0, 1.0, max(int(samples), 8))
         self.profile_table = table
-        self.shift_tables = np.stack(
-            [_shift_table(diagonal, coupling, t, table) for t in self.targets])
+        self.shift_tables = _shift_tables(diagonal, raising, self.targets, table)
         # depth_mhz: value at the focus, per target state (negative shift -> positive depth)
         self.depth_mhz = np.maximum(-self.shift_tables[:, -1], 0.0)
         if not np.any(self.depth_mhz > 0.0):
@@ -73,21 +200,18 @@ class PhaseSpaceReadout:
         # complex profile to real would discard its phase and make the potential
         # depend on an arbitrary carrier phase.
         profile_mag = np.abs(np.asarray(profile, dtype=complex))
-        shift_state = np.stack([np.interp(profile_mag, table, s)
-                                for s in self.shift_tables])          # (n_state, nx, ny, nz)
         # Per-state, per-point depth in MHz: same units as kinetic_coefficient*k^2.
         # Trailing state axis so it broadcasts against per-state densities.
-        self.depth_per_point_mhz = np.moveaxis(np.maximum(-shift_state, 0.0), 0, -1)
-        sigma_v = np.sqrt(KB * temperature / float(mass_kg))
-        depth_j = self.depth_per_point_mhz * 6.62607015e-34 * 1e6      # MHz -> J
-        threshold = np.sqrt(np.maximum(2.0 * depth_j / float(mass_kg), 0.0))
-        # Isotropic speed distribution: accept when the 3D speed is below v_th,
-        # i.e. the probability that all three components are inside the sphere
-        # (erf(v_th/(sigma sqrt2)))^3), not a per-axis threshold.
-        self.acceptance = np.moveaxis(
-            erf(threshold / (sigma_v * np.sqrt(2.0))) ** 3, 0, -1)
-        self.sigma_v = sigma_v
+        self.depth_per_point_mhz = np.empty((*profile_mag.shape, len(self.targets)))
+        for i, shifts in enumerate(self.shift_tables):
+            self.depth_per_point_mhz[..., i] = _depth_on_grid(profile_mag, table, shifts)
+        self.sigma_v = np.sqrt(KB * temperature / float(mass_kg))
         self.temperature_K = temperature
+
+    @cached_property
+    def acceptance(self):
+        """Thermal response used by the acceptance criterion."""
+        return thermal_acceptance(self.depth_per_point_mhz, self.temperature_K)
 
     def estimate(self, densities, dv, velocity_k_per_um=None, kinetic_coefficient=None):
         """Capture fraction.

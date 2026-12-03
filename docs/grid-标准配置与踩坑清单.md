@@ -30,22 +30,20 @@
   "dynamic.psi_single": ["F", 5, 0, 0.5, 2, -1010022299.555653],  // 5S F=2 mF=+2
 
   "dynamic.waves_single": [              // 全部来自 实验参数.md
-    { "name": "420 STIRAP",  "freq_mhz": 713281458.675359, "intensity": 59914.31350462835, ... },
-    { "name": "1013 STIRAP", "freq_mhz": 295723628.24455154, "intensity": 10962830.083347056, ... },
+    { "name": "420 STIRAP",  "freq_mhz": 713281458.675359, "intensity_mwcm2": 59914.31350462835, ... },
+    { "name": "1013 STIRAP", "freq_mhz": 295723628.24455154, "intensity_mwcm2": 10962830.083347056, ... },
     { "name": "1013 DEX",    "env": ["square", T-1800, 0, 1, T], ... },
     { "name": "840nm capture", "env": ["square", T+2000, 0, 1, T+3000], ... }  // 只在时窗外做读出场
   ],
 
-  "dynamic.t_max": <T ns>,
-  "dynamic.npts": 6,                     // 见 §3.13
+  "dynamic.time_ns": {"end": <T ns>, "samples": 6},                     // 见 §3.13
   "dynamic.decay_index": 0,              // 自发 + 300 K 黑体
 
+  "solve.N_XYZ": 64,
+  "solve.PER_FREQ_M": 2,                 // 见 §3.1
+  "solve.DT_NS": 8,                      // 见 §3.2 与 §3.6
   "dynamic.external": {
-    "n_xyz": [64, 64, 64], "x_max_um": 1.44, "y_max_um": 1.44,
-    "z_min_um": -1.44, "z_max_um": 1.44,  // 盒子 ≥ 2× 飞行距离，见 §3.4
-
-    "M": 2,                              // 见 §3.1 —— 这是最容易犯的错
-    "dt_ns": 8,                          // 见 §3.2 与 §3.6
+    "box_um": [-1.44, 1.44],             // 盒子 ≥ 2× 飞行距离，见 §3.4
     "subspace": "exact",
     "cache_mb": 128,
     "gpu": true, "single_precision": true, "n_traj": 8, "seed": <固定>,

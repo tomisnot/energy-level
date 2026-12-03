@@ -25,6 +25,7 @@ import numpy as np
 from scipy import sparse as sp
 
 from .. import static_pair as _sp
+from .couplings import PAIR_TERMS, terms_from_pairs
 
 _DD_CONV = _sp._DD_CONV          # MHz·µm³/(a.u.)²
 _QS = (1, 0, -1)                 # T 指标 a ∈ {0,1,2} ↔ 球分量 q
@@ -251,8 +252,9 @@ def dipole_exchange_kernel(cache, atoms, *, B_gauss=0.0):
 # =====================================================================
 # 模型级标定（逐对扫描 + 项开关 + 诊断）
 # =====================================================================
-def calibrate(cache, model, second_order=True, guard_mhz=1.0, log=None):
-    """ManyBodyModel → calib dict（可 JSON 序列化，H4 除外另存 npz）。
+def calibrate(cache, model, second_order=True, guard_mhz=1.0, log=None, *, boundary=None,
+              azimuth_sign=1):
+    """Compute the static numerical calibration of a ManyBodyModel.
 
     项开关 model.terms：I1=V·n_i n_j，I2=J 交换，I3=A 双激发翻转；
     未勾选的项在输出里置 0（raw_* 保留全值，供"被丢项最大幅值"报告）。
@@ -285,66 +287,75 @@ def calibrate(cache, model, second_order=True, guard_mhz=1.0, log=None):
 
     # 3) 逐对标定
     use = set(model.terms)
-    pairs, dropped = [], []
     n = len(model.atoms)
-    for i in range(n):
-        for j in range(i + 1, n):
-            ai, aj = model.atoms[i], model.atoms[j]
-            periods = getattr(model, 'periods_um', None)
-            R, th, ph, winding = geometry(ai['pos'], aj['pos'], periods,
-                                           return_winding=True)
-            if model.r_cut_um is not None and R > model.r_cut_um:
-                dropped.append(dict(i=i, j=j, R_um=R, reason='r_cut'))
-                continue
-            pair4 = ((atoms[i]['ig'], atoms[j]['ig']),
-                     (atoms[i]['ir'], atoms[j]['ig']),
-                     (atoms[i]['ig'], atoms[j]['ir']),
-                     (atoms[i]['ir'], atoms[j]['ir']))
-            res = calibrate_pair(cache, single, D, E, pair4, R, th, ph,
-                                 second_order=second_order,
-                                 guard_mhz=guard_mhz)
-            H4 = res['H4']
-            dg, dgr, drg, dr = (H4[0, 0].real, H4[1, 1].real,
-                                H4[2, 2].real, H4[3, 3].real)
-            rec = dict(i=i, j=j, R_um=R, theta_deg=th, phi_deg=ph,
-                       raw_V=float(dr - dgr - drg + dg),   # nn 不可约组合
-                       raw_J=complex(H4[1, 2]),            # ⟨r_i g_j|V|g_i r_j⟩
-                       raw_A=complex(H4[3, 0]),            # ⟨rr|V|gg⟩
-                       delta=dict(gg=dg, gr=dgr, rg=drg, rr=dr),
-                       info=res['info'])
-            if periods is not None:
-                rec['twist_winding'] = winding
-            rec['V'] = rec['raw_V'] if 'I1' in use else 0.0
-            rec['J'] = rec['raw_J'] if 'I2' in use else 0.0j
-            rec['A'] = rec['raw_A'] if 'I3' in use else 0.0j
-            pairs.append(rec)
-    # 4) 被丢项幅值报告（关项不许静默）
-    dropped_amp = dict(
-        I1=float(max((abs(p['raw_V']) for p in pairs
-                      if 'I1' not in use), default=0.0)),
-        I2=float(max((abs(p['raw_J']) for p in pairs
-                      if 'I2' not in use), default=0.0)),
-        I3=float(max((abs(p['raw_A']) for p in pairs
-                      if 'I3' not in use), default=0.0)))
+    pairs, dropped, measured = [], [], {}
+    periods = model.periods_um
+    vectors = (boundary or {}).get('vectors_um')
+
+    def measure(i, j, R, th, ph):
+        ig, ir, jg, jr = atoms[i]['ig'], atoms[i]['ir'], atoms[j]['ig'], atoms[j]['ir']
+        pair4 = ((ig, jg), (ir, jg), (ig, jr), (ir, jr))
+        key = pair4, round(R, 10), round(th, 10), round(ph % 360., 10)
+        if key not in measured:
+            result = calibrate_pair(cache, single, D, E, pair4, R, th, azimuth_sign*ph,
+                                    second_order=second_order, guard_mhz=guard_mhz)
+            H4 = result['H4']
+            dg, drg, dgr, dr = map(float, H4.diagonal().real)
+            raw = dict(raw_V=dr - dgr - drg + dg, raw_J=complex(H4[1, 2]),
+                       raw_A=complex(H4[3, 0]), delta=dict(gg=dg, gr=dgr, rg=drg, rr=dr),
+                       info=result['info'])
+            measured[key] = {**raw, **{k: raw[f'raw_{k}'] if t in use else 0.0
+                                        for t, k in PAIR_TERMS}}
+        return dict(i=i, j=j, R_um=R, theta_deg=th, phi_deg=ph, **measured[key])
+
+    if vectors:
+        from .periodic_geometry import periodic_bonds
+        from .periodic_models import project_torus
+
+        if model.r_cut_um is None:
+            raise ValueError('周期像装配需要 arc.r_cut_um')
+        images = periodic_bonds([a['pos'] for a in atoms], vectors, cutoff_um=model.r_cut_um,
+                                include_self_images=True)
+        for image in images:
+            R, th, ph = geometry((0., 0., 0.), image.displacement_um)
+            rec = measure(image.i, image.j, R, th, ph)
+            pairs.append(dict(rec, shift=list(image.shift), displacement_um=list(image.displacement_um)))
+        present = {(p['i'], p['j']) for p in pairs}
+        dropped = [dict(i=i, j=j, reason='no_image_within_cutoff')
+                   for i in range(n) for j in range(i + 1, n) if (i, j) not in present]
+    else:
+        for i in range(n):
+            for j in range(i + 1, n):
+                R, th, ph, winding = geometry(atoms[i]['pos'], atoms[j]['pos'], periods,
+                                               return_winding=True)
+                if model.r_cut_um is not None and R > model.r_cut_um:
+                    dropped.append(dict(i=i, j=j, R_um=R, reason='r_cut'))
+                    continue
+                rec = measure(i, j, R, th, ph)
+                if periods is not None:
+                    rec['twist_winding'] = winding
+                pairs.append(rec)
+    dropped_amp = {name: (0.0 if name in use else max(
+        (abs(p[f'raw_{key}']) for p in pairs), default=0.0)) for name, key in PAIR_TERMS}
     log(f'[manybody] 标定 {len(pairs)} 对（截断 {len(dropped)}），'
         f'基组 N={len(single)}')
-    return dict(template=model.template, terms=list(model.terms),
-                atoms=atoms, pairs=pairs, dropped=dropped,
-                dropped_amp=dropped_amp,
-                single_basis=[dict(n=s['n'], l=s['l'], j=s['j'],
-                                   mj=s.get('mj'), E_mhz=s['E_mhz'])
-                              for s in single])
+    output = dict(template=model.template, terms=terms_from_pairs(pairs), source='arc',
+                  atoms=atoms, pairs=pairs, dropped=dropped, dropped_amp=dropped_amp,
+                  azimuth_sign=azimuth_sign,
+                  single_basis=[dict(n=s['n'], l=s['l'], j=s['j'],
+                                     mj=s.get('mj'), E_mhz=s['E_mhz']) for s in single])
+    if vectors:
+        output.update(bond_images=pairs, boundary={**boundary, 'cutoff_um': model.r_cut_um})
+        return project_torus(output)
+    if periods is not None:
+        output['boundary'] = {'periods_um': list(periods), 'image_rule': 'minimum_image'}
+    return output
 
 
 def to_json_dict(calib):
-    """calib → 可 JSON 化（raw_J/raw_A 拆 re/im）。"""
-    c = dict(calib)
-    c['pairs'] = [dict(p, raw_J=[p['raw_J'].real, p['raw_J'].imag],
-                       raw_A=[p['raw_A'].real, p['raw_A'].imag],
-                       J=[p['J'].real, p['J'].imag],
-                       A=[p['A'].real, p['A'].imag])
-                  for p in calib['pairs']]
-    return c
+    """Compatibility export with [re, im] for every J/A coefficient."""
+    from .calib import encode_calib
+    return encode_calib(calib, all_complex_pairs=True)
 
 
 # =====================================================================

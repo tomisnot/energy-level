@@ -13,7 +13,7 @@ import json
 import time
 
 import numpy as np
-from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QEvent
+from PyQt5.QtCore import Qt, QTimer, pyqtSignal, QEvent, QSignalBlocker
 from PyQt5.QtGui import QColor, QIcon, QPixmap
 from PyQt5.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QGridLayout,
                              QLabel, QPushButton, QSpinBox, QDoubleSpinBox,
@@ -33,6 +33,7 @@ from ..core.atomic_levels import make_levels
 from ..core.evolve_util import decay, auto_decays  # t74 工具归位
 from . import ui_waves
 from ..core import waveforms
+from ..core.time_axis import parse_time_axis, sample_times
 from . import ui_theme
 from .ui_waves import state_key, find_state_index
 
@@ -44,6 +45,8 @@ _COMPLEX_LABEL = '复杂配置…'
 class DynamicPanel(QWidget):
     """动态分析：上光场波形、下态演化曲线。
     能级组共用主程序（右侧面板创建），这里仅按组选 m 子能级 + 特有演化参数。"""
+
+    time_changed = pyqtSignal()
 
     def __init__(self, main, parent=None):
         super().__init__(parent)
@@ -275,17 +278,23 @@ class DynamicPanel(QWidget):
 
         # ---- 时间 / 方法 / 截断 一行 ----
         rowt = QHBoxLayout()
-        rowt.addWidget(QLabel('t_max(ns)'))
-        self.tmax_sb = MB.spinbox(_reg, 'dynamic.t_max', 1500.0, 10, 1e6,
-                                  decimals=0,
-                                  spec=MB.ParamSpec(
-                                      'float', unit='ns', desc='演化总时长',
-                                      aliases=['tmax', '时长']))
-        rowt.addWidget(self.tmax_sb)
-        rowt.addWidget(QLabel('点数'))
-        self.npts_sb = MB.spinbox(_reg, 'dynamic.npts', 1501, 10, 50000,
-                                  spec=MB.ParamSpec('int', desc='时间网格点数'))
-        rowt.addWidget(self.npts_sb)
+        self._time_spec = {'end': 1500.0, 'samples': 1501}
+        time_fields = QWidget()
+        time_layout = QHBoxLayout(time_fields)
+        time_layout.setContentsMargins(0, 0, 0, 0)
+        self.time_label = QLabel('结束时刻 (ns)')
+        time_layout.addWidget(self.time_label)
+        self.tmax_sb = QDoubleSpinBox()
+        self.tmax_sb.setDecimals(6)
+        self.tmax_sb.setRange(1e-6, 1e12)
+        self.tmax_sb.setValue(self._time_spec['end'])
+        time_layout.addWidget(self.tmax_sb)
+        time_layout.addWidget(QLabel('点数'))
+        self.npts_sb = QSpinBox()
+        self.npts_sb.setRange(2, 50000)
+        self.npts_sb.setValue(self._time_spec['samples'])
+        time_layout.addWidget(self.npts_sb)
+        rowt.addWidget(time_fields)
         rowt.addWidget(QLabel('方法'))
         # t25→t71：方法选项收敛——sambe：第一性原理 Sambe 光子块（实验室系无
         # RWA/无旋转系/无近远分流，引擎 sambe.evolve_sambe）；
@@ -399,6 +408,10 @@ class DynamicPanel(QWidget):
         self.run_btn.clicked.connect(self._on_run_clicked)
         row_disp.addWidget(self.run_btn)
         p.addLayout(row_disp)
+        _reg.register_external('dynamic.time_ns', lambda: self._time_spec, self._apply_time_axis,
+                               widget=time_fields, touch_sig=self.time_changed)
+        self.tmax_sb.valueChanged.connect(self._edit_time_axis)
+        self.npts_sb.valueChanged.connect(self._edit_time_axis)
         # 直接作为主程序右侧面板的普通区块（无独立滚动区，融入同一层级）
         return panel
 
@@ -713,13 +726,31 @@ class DynamicPanel(QWidget):
             return self.wave_panel_A if idx == 0 else self.wave_panel_B
         return self.wave_panel
 
+    def _apply_time_axis(self, value):
+        if value is None:
+            value = {'end': 1500., 'samples': 1501}
+        end, samples, explicit = parse_time_axis(value)
+        self._time_spec = value
+        with QSignalBlocker(self.tmax_sb), QSignalBlocker(self.npts_sb):
+            self.tmax_sb.setValue(end)
+            self.npts_sb.setValue(min(samples, self.npts_sb.maximum()))
+        self.time_label.setText('结束时刻 (ns)' if explicit is None else '指定时刻轴 (ns)')
+        self.time_label.setToolTip('' if explicit is None else '编辑结束时刻或点数会改为均匀采样')
+        self._on_waves_changed()
+
+    def _edit_time_axis(self):
+        self._apply_time_axis({'end': self.tmax_sb.value(), 'samples': self.npts_sb.value()})
+        self.time_changed.emit()
+
     def _on_waves_changed(self):
         """波形增删/参数变化 → 立即刷新顶部光强预览（不等待运行）。
 
         双原子模式：A/B 两面板**合并**并加 'A:'/'B:' 前缀（与 _run_two_body
         一致），供顶部双子图分组；单原子直接单面板。
         """
-        t = np.linspace(0, self.tmax_sb.value(), self.npts_sb.value())
+        end, samples, _ = parse_time_axis(self._time_spec)
+        t = (sample_times(self._time_spec) if samples <= self.npts_sb.maximum()
+             else np.linspace(0, end, self.npts_sb.maximum()))
         if self._is_two_body:
             ea = waveforms.waveforms_to_env(self.wave_panel_A.waves, t)
             eb = waveforms.waveforms_to_env(self.wave_panel_B.waves, t)
@@ -927,7 +958,7 @@ class DynamicPanel(QWidget):
     def _sync_run_config(self):
         """运行前把当前 GUI 配置同步进 session（供 ops.prepare 读；人机同路径 I5）。
 
-        MB 绑定的标准件（t_max/npts/method/pair.*/frozen_h）已实时写 session；这里补
+        MB 绑定的标准件（时间轴、method、pair.*、frozen_h）已实时写 session；这里补
         **非标准件**（能级组/波形/初态/衰变/per_freq_M）——旧时靠 register_panel_params
         的 external 登记，Re0 改为运行前一次性 write_many（单/两体同一入口）。
         """
@@ -941,8 +972,7 @@ class DynamicPanel(QWidget):
             # 那些键只在 single/pair 分支写。
             'dynamic.mode': {'single': 0, 'pair': 1, 'many': 2}[nbody],
             'dynamic.method': self.method_cb.currentText(),
-            'dynamic.t_max': float(self.tmax_sb.value()),
-            'dynamic.npts': int(self.npts_sb.value()),
+            'dynamic.time_ns': self._time_spec,
             'dynamic.decay_index': int(self.decay_mode_cb.currentIndex()),
         }
         if nbody == 'many':
@@ -1318,7 +1348,7 @@ class DynamicPanel(QWidget):
             from ..core.evolve_mixed import evolve_mixed as _em
             states = run['states']
             fields = run['fields']
-            t = _np.linspace(0, run['t_max'], run['npts'])
+            t = run['t']
             keys = ('per_freq_M', 'r_crit', 'bw_opt', 'mw_cap', 'mw_max',
                     'mw_arb', 'phase_budget')
             kw = {k: v for k, v in (run.get('engine_kwargs') or {}).items() if k in keys}

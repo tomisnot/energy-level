@@ -25,6 +25,31 @@ def error_frame(exc, phase):
                 **({"checkpoint": exc.location} if isinstance(exc, CheckpointNotFound) else {}))
 
 
+def _watch_local_cancel(source, cancel, finished):
+    if sys.platform == 'win32':
+        import _winapi
+        import msvcrt
+
+        # A pending synchronous read can block a subprocess that inherits this
+        # Windows pipe, e.g. the Git version query during TeNPy import.
+        handle = msvcrt.get_osfhandle(source.fileno())
+        while not finished.is_set():
+            try:
+                available, _ = _winapi.PeekNamedPipe(handle, 0)
+            except OSError as exc:
+                if exc.winerror in (109, 232, 233):  # The submitting process closed the pipe.
+                    cancel.set()
+                    return
+                break  # Non-pipe inputs retain the blocking read behavior.
+            if available:
+                break
+            finished.wait(.1)
+        if finished.is_set():
+            return
+    read_cancel(source)
+    cancel.set()
+
+
 def solve(req, publish_progress, publish_input, cancel, *, remote=False, progress=None):
     params, atom = req["params"], req["atom"]
     if atom not in ("Rubidium87", "Caesium"):
@@ -72,22 +97,18 @@ def solve(req, publish_progress, publish_input, cancel, *, remote=False, progres
 def serve(source, output, *, local_request):
     lock = threading.Lock()
     cancel = threading.Event()
+    finished = threading.Event()
 
     def send(frame):
         with lock:
             write_frame(output, frame)
-
-    def watch_cancel():
-        read_cancel(source)
-        # Isolated local workers still belong to the submitting process.
-        cancel.set()
 
     phase = "request"
     try:
         with local_request.open("rb") as stream:
             req = pickle.load(stream)
         send({"kind": "started"})
-        threading.Thread(target=watch_cancel, daemon=True).start()
+        threading.Thread(target=_watch_local_cancel, args=(source, cancel, finished), daemon=True).start()
         phase = "run"
         with TemporaryDirectory(prefix="el-job-") as folder:
             archive = Path(folder) / "data.pkl"
@@ -117,6 +138,8 @@ def serve(source, output, *, local_request):
             send_archive("result", result)
     except Exception as exc:
         send(error_frame(exc, phase))
+    finally:
+        finished.set()
 
 
 def main():

@@ -44,7 +44,7 @@ br = V2Bridge.for_gui(el_root=EL_ROOT, data_root=_TMP)   # cache 建在主线程
 _GROUPS = [dict(n=60, l=0, j=0.5), dict(n=60, l=1, j=1.5)]
 br.write_many({'groups.list': _GROUPS, 'field.B_gauss': 0.0, 'field.E_vpcm': 0.0,
                'dynamic.mode': 0, 'dynamic.method': 'mixed',
-               'dynamic.t_max': 5.0, 'dynamic.npts': 50, 'dynamic.decay_index': 0},
+               'dynamic.time_ns': {'end': 5.0, 'samples': 50}, 'dynamic.decay_index': 0},
               reason='判据初始化', actor='gui')
 _lv = br._engine.list_levels(br.effective())
 br.write('dynamic.psi_single', _lv['states'][0]['key'],

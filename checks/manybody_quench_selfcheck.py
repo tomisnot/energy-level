@@ -48,7 +48,7 @@ def exact_pops(n, calA, calB, taus):
 
 def run_quench(n, solver, extra):
     calA, calB = chain(n, 1.0), chain(n, 2.0)
-    snap = {"dynamic.mode": 2, "dynamic.t_max": 1.0, "dynamic.npts": 11,
+    snap = {"dynamic.mode": 2, "dynamic.time_ns": {"end": 1.0, "samples": 11},
             "manybody.calib": calB, "manybody.solver": solver,
             "manybody.psi0": {"kind": "ground_of", "calib": calA}}
     snap.update(extra)
@@ -87,7 +87,7 @@ def main():
     calA, calB = chain(4, 1.0), chain(4, 2.0)
     HA = build_H_sparse(calA).toarray()
     w, V = np.linalg.eigh(HA)
-    snap_v = {"dynamic.mode": 2, "dynamic.t_max": 1.0, "dynamic.npts": 11,
+    snap_v = {"dynamic.mode": 2, "dynamic.time_ns": {"end": 1.0, "samples": 11},
               "manybody.calib": calB, "manybody.solver": "ed",
               "manybody.psi0": V[:, 0].astype(complex)}
     res_v = protocol.evolve_run(protocol.build_run(protocol.make_cache(), snap_v))
@@ -96,7 +96,7 @@ def main():
                               - np.asarray(res["pops_atom"])))) < 1e-12)
 
     # ④ 拒绝路径：初态模型与演化模型的原子数不一致
-    bad = {"dynamic.mode": 2, "dynamic.t_max": 1.0, "dynamic.npts": 3,
+    bad = {"dynamic.mode": 2, "dynamic.time_ns": {"end": 1.0, "samples": 3},
            "manybody.calib": chain(4, 2.0), "manybody.solver": "ed",
            "manybody.psi0": {"kind": "ground_of", "calib": chain(5, 1.0)}}
     try:

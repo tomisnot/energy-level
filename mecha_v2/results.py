@@ -47,12 +47,12 @@ class CardStore:
             raise ValueError('card identity mismatch')
         return value
 
-    def begin(self, run_id, config):
-        # **完整 spec 随卡片一起存**：只投影出 input_view 是不够的——重建光强/
-        # external 全在那里，缺了它卡片就不是"可复现"的定义。
+    def _save_spec(self, run_id, config):
+        from src.core.manybody.calib import encode_model_inputs
+
         spec_sha = None
         try:
-            payload = json.dumps(jsonable(config or {}), ensure_ascii=False,
+            payload = json.dumps(jsonable(encode_model_inputs(config or {})), ensure_ascii=False,
                                  allow_nan=False, sort_keys=True).encode('utf8')
             spec_sha = hashlib.sha256(payload).hexdigest()[:16]
             atomic_bytes(self.path(run_id, 'spec'), payload)
@@ -61,17 +61,36 @@ class CardStore:
             spec_error = str(exc)[:200]
         else:
             spec_error = None
-        atomic_json(self.path(run_id, 'meta'), dict(id=run_id, run=input_view({}, config),
-                    spec_sha256=spec_sha, spec_bytes=len(payload) if spec_sha else None,
-                    spec_error=spec_error,
-                    input_version=0, result_version=0, preview={'status': 'pending'}))
+        return dict(spec_sha256=spec_sha, spec_bytes=len(payload) if spec_sha else None,
+                    spec_error=spec_error)
+
+    def begin(self, run_id, config):
+        atomic_json(self.path(run_id, 'meta'), dict(
+            id=run_id, run=input_view({}, config), input_version=0, result_version=0,
+            preview={'status': 'pending'}, **self._save_spec(run_id, config)))
+
+    def resolve_spec(self, run_id, config):
+        meta = self.meta(run_id)
+        meta.update(self._save_spec(run_id, config))
+        atomic_json(self.path(run_id, 'meta'), meta)
 
     def read_spec(self, run_id):
         return read_json(self.path(run_id, 'spec'))
 
+    def read_calibration(self, run_id):
+        return read_json(self.path(run_id, 'calibration'))
+
     def input(self, run_id, prepared):
         value = self.meta(run_id)
         view = prepared['view']
+        calib, idmrg = prepared.get('calib'), prepared.get('idmrg')
+        if calib is not None or idmrg is not None:
+            from src.core.manybody.calib import encode_calib
+            numerical = {'calib': encode_calib(calib)} if calib is not None else {}
+            if idmrg is not None:
+                numerical['idmrg'] = jsonable(idmrg)
+            atomic_json(self.path(run_id, 'calibration'), numerical)
+            value['calibration_available'] = True
         try:
             model = model_view(prepared.get('model') or prepared['calib'])
             if model is not None:
@@ -82,12 +101,6 @@ class CardStore:
         except (TypeError, ValueError, OSError) as exc:
             value['input_projection_error'] = str(exc)
         value.update(run=view, input_version=1)
-        atomic_json(self.path(run_id, 'meta'), value)
-
-    def set_group(self, run_id, group):
-        """把这条运行挂到一个编排组里（编排清单随每条成员卡片一起下发）。"""
-        value = self.meta(run_id)
-        value['group'] = group
         atomic_json(self.path(run_id, 'meta'), value)
 
     def publish(self, run_id, summary, raw):
@@ -252,20 +265,6 @@ def bind_results(software):
     def describe_preview(ref):
         path = cards.path(ref['id'], 'viz')
         return dict(id=ref['id'], visualization_size=path.stat().st_size)
-
-    def spec_tool(run_id):
-        """读回这次运行的**完整 spec**（重建光强/external 的唯一依据）。"""
-        run_id = str(run_id or '').strip()
-        if not run_id:
-            raise MechaError('缺少 run_id', kind='missing_run_id')
-        try:
-            spec = cards.read_spec(run_id)
-        except FileNotFoundError as exc:
-            raise MechaError('该卡片没有保存 spec（早于 spec 存档的旧运行）',
-                             kind='spec_unavailable', hint='重新跑一次即可') from exc
-        meta = cards.meta(run_id)
-        return {'ok': True, 'run_id': run_id, 'spec': spec,
-                'sha256': meta.get('spec_sha256'), 'bytes': meta.get('spec_bytes')}
 
     results.register('el_artifact', describe=artifacts.describe,
                      read=lambda ref: pickle.loads(artifacts.read(ref)), verify=artifacts.verify)

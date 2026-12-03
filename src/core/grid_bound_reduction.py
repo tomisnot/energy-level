@@ -1,11 +1,12 @@
 """Local Schur reduction with an a posteriori full Floquet residual."""
+from itertools import product
 import warnings
 
 import numpy as np
 from scipy import fft
 from scipy.interpolate import CubicSpline
-from scipy.linalg import LinAlgWarning, solve
-from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
+from scipy.linalg import LinAlgWarning, eigh, eigvalsh, solve
+from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh, lobpcg
 
 from .evolve_util import CONV
 
@@ -99,6 +100,71 @@ def _envelopes(kinetic, potential, max_modes, check_cancel, to_sine, from_sine):
         if count == max_modes + 1:
             raise ValueError('grid 束缚态超过 max_modes；请增加求解模态数')
         count = min(2 * count, max_modes + 1)
+
+
+def sine_ritz_modes(kinetic, well, max_modes, check_cancel, to_sine, from_sine, workers):
+    """Seed a few scalar modes in a low-kinetic sine basis and bound their count."""
+    shape = kinetic.shape
+    diagonal = kinetic.ravel()
+    width = min(384, len(diagonal) - 1)
+    indices = np.argpartition(diagonal, width)
+    kept = indices[:width]
+    rho = float(well.max() / diagonal[indices[width]])
+    if rho >= 1.:
+        return None
+    check_cancel()
+    # Sine products are differences of cosines. One DCT supplies every
+    # potential matrix element, on exactly the original Dirichlet grid.
+    periods = np.asarray(shape) + 1
+    orders = np.asarray(np.unravel_index(kept, shape)) + 1
+    plus = orders[:, :, None] + orders[:, None, :]
+    plus = np.minimum(plus, 2 * periods[:, None, None] - plus)
+    minus = np.abs(orders[:, :, None] - orders[:, None, :])
+    cosine = fft.dctn(np.pad(well, 1), type=1, workers=workers) / (8 * periods.prod())
+    potential = np.zeros((width, width))
+    for signs in product((False, True), repeat=3):
+        nodes = tuple(plus[i] if sign else minus[i] for i, sign in enumerate(signs))
+        potential += (-1)**sum(signs) * cosine[nodes]
+    energies = diagonal[kept]
+    roots = np.sqrt(energies)
+    bs = potential / roots[:, None] / roots
+    # A negative mode of T-W is an eigenvalue of B=T^-1/2 W T^-1/2 above 1.
+    # Bqq <= rho I implies the Schur complement of I-B is bounded below
+    # by I - Bpp/(1-rho), using positivity of the whole B.
+    slack = 64. * np.finfo(float).eps * width * max(1., np.linalg.norm(bs, np.inf))
+    count = len(eigvalsh(bs, subset_by_value=(1. - rho - slack, np.inf), check_finite=False))
+    if count == 0:
+        return np.empty(0), np.empty((0, *shape))
+    if count > min(max_modes, 8):
+        return None
+    levels, vectors = eigh(np.diag(energies) - potential, subset_by_index=(0, count - 1),
+                          check_finite=False)
+    if levels[-1] >= 0.:
+        return None
+    sine = np.zeros((len(diagonal), count))
+    sine[kept] = vectors
+    starting = from_sine(sine.reshape((*shape, count))).reshape(sine.shape)
+
+    def apply(value):
+        check_cancel()
+        wave = value.reshape((*shape, -1))
+        return (from_sine(kinetic[..., None] * to_sine(wave))
+                - well[..., None] * wave).reshape(value.shape)
+
+    inverse = 1. / (kinetic + kinetic.min())
+
+    def precondition(value):
+        wave = value.reshape((*shape, -1))
+        return from_sine(inverse[..., None] * to_sine(wave)).reshape(value.shape)
+
+    dims = (len(diagonal),) * 2
+    operator = LinearOperator(dims, matvec=apply, matmat=apply, dtype=float)
+    pre = LinearOperator(dims, matvec=precondition, matmat=precondition, dtype=float)
+    # The caller checks all lifted residuals against the original H.
+    with warnings.catch_warnings():
+        warnings.filterwarnings('ignore', message='Exited .* accuracies', category=UserWarning)
+        levels, vectors = lobpcg(operator, starting, M=pre, largest=False, tol=2e-12, maxiter=32)
+    return levels, vectors.T.reshape((-1, *shape))
 
 
 def _measure(modes, energies, diagonal, coupling, strength, shifts, grid,

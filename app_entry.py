@@ -620,15 +620,14 @@ def run_mcp(with_gui=False):
         log=lambda m: print(m, flush=True))          # 收尾见 finally: control_ep.stop()
     print('[mcp] 控制端点已起（端口文件 %s；地址只给框架，不进给 AI 的文本）。'
           % CONTROL_PORT_FILE, flush=True)
-    if with_gui:
-        open_manual_surface_now(bridge)      # 与按需开窗走**同一处**逻辑（幂等）
-        app = QApplication.instance()
-        print('[mcp] 已在**同一进程**开窗（复用同一份桥；窗口随本进程生死）。',
-              flush=True)
-        return app.exec_() if app is not None else 0
     stop = threading.Event()
     _MAIN_LOOP['running'] = True             # ← 主循环跑起来，才可能把开窗搬回主线程
     try:
+        if with_gui:
+            open_manual_surface_now(bridge)
+            app = QApplication.instance()
+            print('[mcp] 已在**同一进程**开窗（复用同一份桥；窗口随本进程生死）。', flush=True)
+            return app.exec_() if app is not None else 0
         while not stop.is_set():
             _drain_control_queue(bridge)     # 执行必须在 Qt 线程做的事（开窗）
             if _MANUAL['window'] is not None:
@@ -642,6 +641,7 @@ def run_mcp(with_gui=False):
             control_ep.stop()
         except Exception:                    # noqa: BLE001 —— 收尾不掩盖退出
             pass
+        bridge.close()
     return 0
 
 

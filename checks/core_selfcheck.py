@@ -153,6 +153,21 @@ def t6():
     A_arc = cache.atom.getTransitionRate(60, 1, 0.5, 60, 0, 0.5)
     subs.append(('Σ_A / getTransitionRate = 2.0（ARC asymmetric 约定）',
                  abs(A_sum / A_arc - 2.0) < 0.01))
+
+    from src.core.grid_atom import radiative_channels
+    d, p, p6 = (5, 2, 2.5), (5, 1, 1.5), (6, 1, 1.5)
+    expected = [1e-6 * cache.atom.getTransitionRate(*d, *level) for level in (p, p6)]
+    for basis in ((d, p), (d, p, p6)):
+        levels = core.base_sublevels(cache, [dict(n=n, l=l, j=j) for n, l, j in basis])
+        source = next(i for i, state in enumerate(levels) if state['l'] == 2 and state['mF'] == 4.)
+        channels, _ = radiative_channels(cache, levels)
+        rates = [0., 0.]
+        for channel in channels:
+            if channel['from'] == source:
+                target = channel['to']
+                rates[int(target is None or levels[target]['n'] == 6)] += channel['gamma_mhz']
+        subs.append((f'5D → 5P/6P 逐线速率（6P 在基组内：{p6 in basis}）',
+                     np.allclose(rates, expected, rtol=1e-5, atol=0.)))
     return subs
 
 

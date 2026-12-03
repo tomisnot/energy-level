@@ -12,7 +12,7 @@ EL 的 `el_submit_job` 和 `el_run_sim` 支持每次提交指定 `device`。默�
 
 CUDA TDVP、GPU TEBD、GPU Lanczos/KPM 使用 `manybody.memory_budget_fraction` 指定每个作业可用的显存比例。设置为 `0.4` 表示所选 CUDA 卡物理总显存的 40%，执行端读取 `manybody.device` 所选的 GPU 后再换算 MiB。回执的 `diagnostics` 给出比例、实际预算和设备总显存。并发作业的比例各自计入同一张卡的显存，设置上限不会为作业预留显存。CPU 工作区仍使用 `manybody.memory_budget_mb`，旧 CUDA 作业未设置比例时也继续接受 MiB。
 
-正式提交时，已有的 `manybody.calib` 优先使用。如果只设置了 `manybody.build`，提交端会在本机通过与 `el_build_calib` 相同的构造器解析文件或 ARC 参数，再把行内模型交给选定设备。相对模型文件名仍从提交端的 `.mecha-v2/calib` 或 `EL_CALIB_DIR` 查找。自动解析只作用于本次任务快照，不写回当前配置。Checkpoint 则由执行设备读取。
+有限多体提交优先使用 `manybody.calib`，其余情况由提交端通过与 `el_build_calib` 相同的构造器解析文件或 ARC。相对模型文件名从提交端的 `.mecha-v2/calib` 或 `EL_CALIB_DIR` 查找。装配后的数值模型进入任务快照，远端 JSON 的 `J/A` 与快照回放一样使用数字或 `[实部, 虚部]`。iDMRG 使用 `manybody.idmrg`，checkpoint 由执行设备读取。
 
 完成回执的 `diagnostics` 在本地和远程都由求解器报告生成。它保留已有的标量和短诊断数据。比如 `device`（实际 CUDA 设备）、`charge_total`、`max_chi`、`gpu_memory` 和 `env_every`，只在求解器实际报告时出现。长历史和大数组仍在完整结果存档中。
 

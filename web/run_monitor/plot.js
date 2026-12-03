@@ -223,7 +223,7 @@ export function color(value,lo,hi,phase=false,signed=false) {
 }
 export function drawLines(canvas, curves, options={}) {
   const box=canvasContext(canvas);if(!box)return
-  const {ctx,w,h}=box, left=options.compact?48:58,right=19,top=options.compact?22:50,bottom=options.compact?29:52
+  const {ctx,w,h}=box
   if(!curves.some(c=>(c.y||[]).some(finite))){ctx.textAlign='center';ctx.fillStyle='#64748b';ctx.fillText('没有返回此观测量的含时序列',w/2,h/2);return}
   const all=curves.flatMap(c=>(c.y||[]).flatMap((y,i)=>finite(y)?[y-(c.error?.[i]||0),y+(c.error?.[i]||0)]:[]))
   let [lo,hi]=extent(all); if(options.yRange)[lo,hi]=options.yRange
@@ -231,24 +231,48 @@ export function drawLines(canvas, curves, options={}) {
   const rawLo=lo, rawHi=hi
   if(lo===hi){const d=Math.max(.05,Math.abs(lo)*.1);lo-=d;hi+=d}else{const d=(hi-lo)*.08;lo-=d;hi+=d}
   if(options.histogram)lo=0
-  // 概率/布居类量（原值≥0）不该因为 8% 留白出现负轴
   if(rawLo>=0&&lo<0&&lo>-(hi-lo)*0.25)lo=0
-  // 取整刻度：1/2/5×10^k，最多约 6 格；轴端点也吸附到整刻度
   const niceStep=span=>{const raw=(span||1)/4,p=10**Math.floor(Math.log10(raw)),e=raw/p
     return (e>=7.5?10:e>=3.5?5:e>=1.5?2:1)*p}
-  // 概率/占据这类 [0,1] 量：轴就取 0…1，不让留白吃掉五分之一高度
   if(rawLo>=-1e-9&&rawHi<=1.0001&&(rawLo<=0.05||rawHi>=0.95)){lo=0;hi=1}
   const step=niceStep(hi-lo)||1
   lo=Math.floor(lo/step)*step; hi=Math.ceil(hi/step)*step
-  const [xlo,xhi]=extent(curves.flatMap(c=>c.x||[])), x=v=>xhi===xlo?(left+w-right)/2:left+(w-left-right)*(v-xlo)/(xhi-xlo), y=v=>h-bottom-(h-top-bottom)*(v-lo)/(hi-lo||1)
+  // 刻度数字：按实际步长决定小数位；大数用 M 后缀，避免左侧被长数字挤爆。
+  const decimalsFor=s=>{const a=Math.abs(Number(s)||0);if(!(a>0))return 0
+    let p=1,d=0
+    while(d<6&&a*p<1){p*=10;d++}
+    while(d<6&&Math.abs(a*p-Math.round(a*p))>1e-8){p*=10;d++}
+    return d}
+  const tickText=(v,s,si=true)=>{
+    if(!finite(v))return ''
+    const a=Math.abs(v),sa=Math.abs(Number(s)||0)
+    if(si&&a>=1e6&&sa>=1e5){const d=decimalsFor(sa/1e6);return (v/1e6).toFixed(d)+'M'}
+    const d=decimalsFor(sa)
+    return Number(v.toFixed(d)).toLocaleString('en-US',{maximumFractionDigits:d})
+  }
+  const [xlo,xhi]=extent(curves.flatMap(c=>c.x||[]))
+  const xspan=xhi-xlo
+  const xstep=niceStep(xspan)||1
+  let xt0=Math.max(xlo,Math.ceil(xlo/xstep)*xstep), xt1=Math.min(xhi,Math.floor(xhi/xstep)*xstep)
+  if(!(xt1>xt0)){xt0=xlo;xt1=xhi}
+  // 轴标题和刻度预算：左侧宽度按最大 y 标签实测，右侧给标题留一行。
+  const yLabel=options.yLabel||''
+  ctx.font='11px "Segoe UI", sans-serif'
+  const yTicks=[];for(let v=lo;v<=hi+step*1e-9;v+=step)yTicks.push(v)
+  const widest=yTicks.reduce((m,v)=>Math.max(m,ctx.measureText(tickText(v,step,true)).width),0)
+  const left=Math.max(options.compact?48:58,Math.ceil(widest)+16+(yLabel?13:0))
+  const right=18, top=options.compact?22:50, bottom=options.compact?40:58
+  const x=v=>xhi===xlo?(left+w-right)/2:left+(w-left-right)*(v-xlo)/(xhi-xlo), y=v=>h-bottom-(h-top-bottom)*(v-lo)/(hi-lo||1)
   ctx.textAlign='right';ctx.fillStyle='#475569';ctx.font='11px "Segoe UI", sans-serif'
-  for(let v=lo;v<=hi+step*1e-9;v+=step){const yy=y(v);ctx.strokeStyle='#e2e8f0';ctx.lineWidth=1
+  yTicks.forEach(v=>{const yy=y(v);ctx.strokeStyle='#e2e8f0';ctx.lineWidth=1
     ctx.beginPath();ctx.moveTo(left,yy);ctx.lineTo(w-right,yy);ctx.stroke()
-    ctx.fillText(fmt(v,3),left-8,yy+4)}
-  ctx.font='12px "Segoe UI", sans-serif'
-  ctx.textAlign='center'
-  for(let i=0;i<=(xlo===xhi?0:4);i++){const v=xlo+(xhi-xlo)*i/4;ctx.fillText(fmt(v,2),x(v),h-bottom+18)}
-  ctx.textAlign='right';ctx.font='10px sans-serif';ctx.fillText(options.xLabel||'',w-right,h-bottom+28);ctx.font='12px sans-serif'
+    ctx.fillText(tickText(v,step,true),left-8,yy+4)})
+  ctx.textAlign='center';ctx.font='10.5px "Segoe UI", sans-serif';ctx.fillStyle='#94a3b8'
+  for(let v=xt0;v<=xt1+xstep*1e-9;v+=xstep){ctx.fillText(tickText(v,xstep,false),x(v),h-bottom+14)}
+  // x 轴标题压在最底部；y 轴标题旋转后贴在左侧外缘，不进绘图区。
+  if(options.xLabel){ctx.textAlign='right';ctx.font='9.5px "Segoe UI", sans-serif';ctx.fillStyle='#64748b';ctx.fillText(options.xLabel,w-right,h-6)}
+  if(yLabel){ctx.save();ctx.translate(12,(top+h-bottom)/2);ctx.rotate(-Math.PI/2);ctx.textAlign='center';ctx.textBaseline='middle';ctx.font='9.5px "Segoe UI", sans-serif';ctx.fillStyle='#64748b';ctx.fillText(yLabel,0,0);ctx.restore()}
+  ctx.textBaseline='alphabetic';ctx.font='12px sans-serif'
   curves.forEach((curve,k)=>{const stroke=curve.color||palette[k%palette.length];ctx.strokeStyle=stroke;ctx.lineWidth=1.7
     if(curve.error){let segment=[];const fill=()=>{if(!segment.length)return;ctx.beginPath();segment.forEach((i,j)=>{const xx=x(curve.x[i]),yy=y(curve.y[i]+curve.error[i]);j?ctx.lineTo(xx,yy):ctx.moveTo(xx,yy)});[...segment].reverse().forEach(i=>ctx.lineTo(x(curve.x[i]),y(curve.y[i]-curve.error[i])));ctx.closePath();ctx.fillStyle=stroke+'25';ctx.fill();segment=[]};curve.y.forEach((v,i)=>{if(finite(v)&&finite(curve.error[i]))segment.push(i);else fill()});fill()}
     ctx.beginPath();let open=false

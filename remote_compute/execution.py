@@ -18,30 +18,34 @@ def cancellation_confirmed(error):
         or '取消' in str(error) or 'cancel' in str(error).lower())
 
 
-def prepare_inputs(cache, params):
+def prepare_inputs(cache, params, *, on_arc=None):
     """Resolve model sources once, on the submitting host, before routing."""
+    from src.core.manybody.calib_build import resolve_model_input
+
     try:
-        if (int(params.get("dynamic.mode") or 0) == 2
-                and params.get("manybody.calib") is None
-                and params.get("manybody.build") is not None):
-            from src.core.manybody.runspec_mb import build_calib
-            return {**params, "manybody.calib": build_calib(cache, params["manybody.build"])}
+        source, model = resolve_model_input(cache, params, on_arc=on_arc)
+        if source == 'cylinder':
+            model = model['calib']
+        if source in ('arc', 'file', 'lattice', 'cylinder'):
+            return {**params, 'manybody.calib': model}
         return params
     except (TypeError, ValueError) as exc:
         raise RunBuildError(str(exc)) from exc
 
 
-def execute_run(protocol, cache, params, *, progress, cancel, on_prepared):
+def prepare_run(protocol, cache, params, *, cancel=None, **options):
     if cancel is not None and cancel.is_set():
         raise RunCancelled("组装运行规格前已取消")
     try:
-        run = protocol.build_run(cache, params)
+        run = protocol.build_run(cache, params, **options)
     except (ConfigConflict, CheckpointNotFound):
         raise
     except ValueError as exc:
         raise RunBuildError(str(exc)) from exc
-    problems = protocol.check_run(run)
-    on_prepared(run)
+    return run, protocol.check_run(run)
+
+
+def solve_run(protocol, cache, run, params, problems, *, progress, cancel=None):
     if cancel is not None and cancel.is_set():
         raise RunCancelled("数值求解前已取消")
     set_progress(progress, 1, 0.0)
@@ -51,4 +55,11 @@ def execute_run(protocol, cache, params, *, progress, cancel, on_prepared):
     receipt = checkpoint_receipt(params, result)
     if receipt is not None:
         summary["checkpoints"] = receipt
-    return run, {"result": result, "summary": summary, "problems": problems}
+    return {"result": result, "summary": summary, "problems": problems}
+
+
+def execute_run(protocol, cache, params, *, progress, cancel, on_prepared):
+    run, problems = prepare_run(protocol, cache, params, cancel=cancel)
+    on_prepared(run)
+    return run, solve_run(protocol, cache, run, params, problems,
+                          progress=progress, cancel=cancel)

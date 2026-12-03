@@ -2,6 +2,23 @@
 
 优化保持同一有限截断 Hamiltonian、复数系数和 U(1) 扇区。不会把较低 sweep 上限当成收敛，也不会用预设的目标泵浦量筛选状态。
 
+## 有限与无限 DMRG 共用的 CUDA 路径（2026-12-03）
+
+`manybody.eq_backend` 取 `dmrg` 或 `idmrg`，打开 `manybody.dmrg_diag_method="cuda_lanczos"` 即可使用 PyTorch 双精度局部求解。可用 `manybody.device` 指定设备。已有的 `manybody.idmrg.solver_options.diag_method` 继续有效。TeNPy 在 CPU 上管理环境、SVD、截断、扫描及带正交投影的有限 DMRG 激发态更新。
+
+CUDA 按 MPO 通道宽度和电荷块形状分批，以零填充合并近似尺寸的收缩。一个实际局部问题的 86 组两阶段矩阵乘法合为 3 批，双精度矩阵自由乘法与 TeNPy 相差约 `2.3e-16`（相对范数）。环境操作数打包传输，Lanczos 系数分批读回并按相同的停止条件选取最早满足的 Ritz 对。小局部问题由 CPU 处理。
+
+本机 RTX 4050 Laptop GPU、PyTorch 2.7.1+cu128、CPU 2 个 BLAS 线程，同一热启动状态、固定扫数对照。耗时包含当次初始化与收尾。
+
+| 算例 | CPU | CUDA 双精度 | CUDA 混合精度 |
+|---|---:|---:|---:|
+| 24 站点有限长程链，χ=112，3 扫 | 18.68 s | 16.62 s | 19.90 s |
+| 8 站点长程无限单胞，作用距离 14 站点，χ=96，2 扫 | 9.85 s | 8.67 s | 10.46 s |
+
+两组的双精度 CUDA 与 CPU 能量分别相差约 `6e-15 MHz` 和 `1e-16 MHz/site`。无限单胞的逐点占据最大差 `6e-15`，Schmidt 权重最大差 `2e-15`。较小的 22 站点、χ=80 有限链用时约 11 s，两条路径基本持平。混合精度用 CPU 双精度验证 Ritz 残差并在必要时回退，本次对照优先使用双精度。
+
+`performance.cpu_local_updates` 与 `performance.cuda_local_updates` 给出派发次数，`cpu_local_seconds`、`cuda_local_seconds` 包含各自的局部装配耗时。混合模式另报 `cuda_mixed_fallbacks`。下文保留原有 iDMRG 优化过程和当时的基准。
+
 ## 收敛判据：能量密度驻定 vs 截断噪声地板（2026-11-20）
 
 ### 症状与实测

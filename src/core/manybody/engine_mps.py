@@ -220,9 +220,7 @@ def evolve_mps(calib, psi0=None, t_grid=None, Om=None, delta=None, gamma=None,
                 or not 0 <= int(charge_sector) <= n):
             raise ValueError('charge_sector 必须是 [0,N] 中的整数')
         charge_sector = int(charge_sector)
-        check_number_conserving(calib, Om, terms)
-        for segment in segments or []:
-            check_number_conserving(calib, segment.get('Om'), terms)
+        check_number_conserving(calib, Om, terms, segments=segments)
     selected = dict(calib, terms=list(active_terms(calib) if terms is None else terms))
     order, onsite, couplings, info = terms_from_calib(selected, Om, delta, gamma,order=mps_order)
     order = np.asarray(order, dtype=int)

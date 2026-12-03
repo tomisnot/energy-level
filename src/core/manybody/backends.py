@@ -205,6 +205,11 @@ def normalize_equilibrium_backend(name, want):
     return name
 
 
+def equilibrium_backend_for(params, want, method=None):
+    return normalize_equilibrium_backend(
+        method or params.get('manybody.eq_backend') or params.get('manybody.solver'), want)
+
+
 def checkpoint_backends(native):
     """能接住某一原生态（tenpy/tdvp-dense）的 solver 名单（按声明派生）。"""
     return tuple(name for name, b in TIME_BACKENDS.items()

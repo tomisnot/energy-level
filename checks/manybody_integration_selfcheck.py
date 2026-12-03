@@ -18,9 +18,12 @@ v1 的 ops.run(use_cache=…) 内容寻址缓存在 v2 不存在（诚实退役�
 产物缓存等真实调用方出现再按 ADR 流程加。
 """
 import os
+import json
 import sys
 import tempfile
 import threading
+from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -30,14 +33,15 @@ import numpy as np                                             # noqa: E402
 from checks.checklib import Checker                            # noqa: E402
 from src.core import protocol as CP                            # noqa: E402
 from src.core import runspec as RS                             # noqa: E402
+from src.core.manybody import assemble, compile_sparse, dmrg     # noqa: E402
+from remote_compute.execution import prepare_inputs             # noqa: E402
 
 from mecha_v2.engine import ElEngine, make_validator  # noqa: E402
 from mecha_v2.bridge import V2Bridge                  # noqa: E402
-from mecha.authority import Authority, Mode                      # noqa: E402
+from mecha.authority import Mode                                 # noqa: E402
 from mecha.errors import MechaError                              # noqa: E402
-from mecha.gate import Channel, Gate                             # noqa: E402
-from mecha.history import History                                # noqa: E402
-from mecha.surface import ExecutionContext, Surface              # noqa: E402
+from mecha.gate import Channel                                   # noqa: E402
+from mecha.surface import ExecutionContext                       # noqa: E402
 
 C = Checker('manybody_integration')
 
@@ -46,13 +50,13 @@ engine = ElEngine(EL_ROOT, own_thread=False)   # cache 建在主线程（判据�
 
 MB = {
     'dynamic.mode': 2,
-    'dynamic.t_max': 50.0, 'dynamic.npts': 51,
+    'dynamic.time_ns': {'end': 50.0, 'samples': 51},
     'manybody.calib': {
         'atoms': [
             {'id': 0, 'pos': [0., 0., 0.], 'Omega_mhz': 2 * np.pi * 2.0},
             {'id': 1, 'pos': [6., 0., 0.], 'Omega_mhz': 2 * np.pi * 2.0},
         ],
-        'pairs': [{'i': 0, 'j': 1, 'V': 0.0, 'J': 0.5, 'A': 0.0}],
+        'pairs': [{'i': 0, 'j': 1, 'V': 0.0, 'J': [0.5, 0.25], 'A': 0.0}],
     },
     'manybody.solver': 'auto',
     'manybody.psi0': None,
@@ -66,7 +70,7 @@ C.group('A manybody.* 进 config_schema/settable_keys（solve 不膨胀）', [
      all(k in cs for k in ('manybody.calib', 'manybody.solver',
                            'manybody.psi0'))),
     ('settable_keys 含 manybody.calib', 'manybody.calib' in sk),
-    ('solve_schema 仍 5（M1 多体不加 solve.*）', len(CP.solve_schema()) == 5),
+    ('多体配置键属于 config_schema', not any(k.startswith('manybody.') for k in CP.solve_schema())),
     ('manybody.calib 类型 = dict',
      cs['manybody.calib'].get('type') == 'dict'),
 ])
@@ -118,21 +122,17 @@ C.group('D v2 validate（make_validator）calib 真契约（拒非法结构）',
 ])
 
 # ---------------- E. Gate choke point 往返 ----------------
-tmp = tempfile.mkdtemp(prefix='mb_int_')
-auth = Authority(mode=Mode.HUMAN)
-hist = History()
-gate = Gate(auth, hist, validate=validate)
-br = V2Bridge(gate, hist, auth, engine=engine, cache=engine._cache,
-              artifact_root=os.path.join(tmp, 'artifacts'))
-chan = Channel('test', 'human')
-for k, v in MB.items():
-    gate.set(chan, k, v, reason='mb integration')
+tmp = tempfile.TemporaryDirectory(prefix='mb_int_')
+br = V2Bridge._assembled(el_root=EL_ROOT, data_root=tmp.name, data_dir_name='.mecha',
+                         mode=Mode.OPEN, engine=engine, cache=engine._cache)
+chan = Channel('gui', 'human')
+br.write_many(MB, reason='mb integration')
 snap = br.effective()
 C.group('E Gate 往返 → effective 快照（choke point，写经门记事件）', [
     ('manybody.calib 写后原子数可读回',
      len((snap.get('manybody.calib') or {}).get('atoms') or []) == 2),
     ('dynamic.mode=2 落快照', snap.get('dynamic.mode') == 2),
-    ('写入各产生事件（seq 递增）', hist.last_seq >= len(MB)),
+    ('写入各产生事件（seq 递增）', br.history.last_seq >= len(MB)),
 ])
 
 # ---------------- F. build_run(mode=2) 路由 ----------------
@@ -210,5 +210,75 @@ C.group('J prepare(主线程碰 cache)/execute(工作线程纯数值) 线程拆�
      and bool(err['r'].get('artifact_id'))),
 ])
 
+
+def tool(name, **kwargs):
+    result = br.tools.execute(name, kwargs)
+    assert not result['is_error'], result
+    return result['value']
+
+
+# The mocked pair matrix makes both J and discarded A genuinely complex. All
+# model construction, config saves, queries and eigensolves use product code.
+arc_atoms = [dict(g=[1, 0, .5, .5], r=[2, 1, .5, .5], pos=[x, 0, 0], delta_mhz=-.4 * x)
+             for x in (0, 2)]
+arc_build = dict(source='arc', atoms=arc_atoms, arc=dict(terms=['I1', 'I2']))
+br.write_many({'manybody.calib': None, 'manybody.build': arc_build,
+               'manybody.want': 'gs', 'manybody.eq_backend': 'ed', 'manybody.charge_sector': 1})
+h4 = np.diag([0, 0, 0, 1.2]).astype(complex)
+h4[1, 2], h4[2, 1] = .5 + .25j, .5 - .25j
+h4[3, 0], h4[0, 3] = .7j, -.7j
+fake_basis = [dict(n=i, l=i - 1, j=.5, mj=.5, E_mhz=float(i)) for i in (1, 2)]
+with (patch.object(assemble._sp, 'single_atom_basis', return_value=fake_basis),
+      patch.object(assemble._sp, '_dipole_sparse'),
+      patch.object(assemble._sp, 'find_sublevel', side_effect=lambda basis, n, *q: int(n) - 1),
+      patch.object(assemble, 'calibrate_pair', return_value={
+          'H4': h4, 'info': {'n_guarded': 7, 'min_gap_mhz': float('inf')}}) as calibrate_pair):
+    pending = tool('estimate_run')
+    preview = tool('preview_run')
+    levels = tool('query_levels')
+    ready = tool('estimate_run')
+    assert br.read('manybody.calib') is None
+    built = tool('build_calib')
+    original = br.effective()
+    cal = original['manybody.calib']
+    changed = {**arc_build, 'atoms': [dict(a, delta_mhz=4.2) for a in arc_atoms]}
+    rebuilt = engine.build_calib({'build': changed})['calib']
+    assert calibrate_pair.call_count == 1
+
+with Path(tmp.name, 'model.json').open('w', encoding='utf-8') as stream:
+    json.dump(cal, stream, allow_nan=False)
+file_snap = {**original, 'manybody.calib': None,
+             'manybody.build': {'source': 'file', 'file': 'model.json'}}
+with patch.dict(os.environ, {'EL_CALIB_DIR': tmp.name}):
+    file_preview = tool('preview_run', system=file_snap)
+    solved = engine.run(file_snap, context=ExecutionContext(), channel=chan)
+replay = br.el_results.cards.read_spec(solved['run_id'])
+with patch.object(dmrg, '_require_tenpy') as require_tenpy:
+    inline_run = CP.build_run(None, original)
+    require_tenpy.assert_not_called()
+replay_run = CP.build_run(None, replay)
+pair = cal['pairs'][0]
+C.group('K 同一模型经过 ARC、配置、文件提交和回放', [
+    ('首次预估报告待标定和原子数', pending['model_state'] == 'pending' and pending['n_atoms'] == 2),
+    ('查询使用已装配模型和有效维度', preview['dim'] == ready['dim'] == 2 and levels['atoms'][0]['g'] == arc_atoms[0]['g']),
+    ('持久化复数和丢项诊断', 'terms' not in cal and pair['J'] == [.5, .25]
+     and pair['A'] == 0 and pair['raw_A'] == [0, .7]
+     and pair['info']['min_gap_mhz'] is None and preview['n_guarded'] == built['build_receipt']['n_guarded'] == 7),
+    ('缓存复用耦合且采用本次驱动', cal['atoms'][1]['delta_mhz'] == -.8
+     and rebuilt['atoms'][1]['delta_mhz'] == 4.2 and rebuilt['pairs'] == cal['pairs']),
+    ('文件与回放保留有效基、指纹和矩阵', solved['ok'] and replay_run['dim'] == inline_run['dim'] == 2
+     and file_preview['fingerprint'] == replay_run['calib_summary']['fingerprint'] == preview['fingerprint']
+     and np.array_equal(compile_sparse(replay_run['hamiltonian_plan']).toarray(),
+                        compile_sparse(inline_run['hamiltonian_plan']).toarray())),
+])
+
+infinite = {**file_snap, 'manybody.eq_backend': 'idmrg', 'manybody.idmrg': {
+    'cell': [{}, {}], 'terms': [{'kind': 'onsite', 'site': 0, 'op': 'N', 'coeff': 1.0}]}}
+C.check('L iDMRG 使用单胞并忽略有限模型的装配声明',
+        CP.preview(None, infinite)['n_unit_cell_sites'] == 2
+        and CP.estimate(None, infinite)['dim'] is None
+        and CP.build_run(None, prepare_inputs(None, infinite))['n_atoms'] == 2)
+
 br.close()
+tmp.cleanup()
 sys.exit(0 if C.summary() else 1)

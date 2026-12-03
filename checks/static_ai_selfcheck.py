@@ -49,7 +49,7 @@ BASE = {
     'field.B_gauss': 21.7, 'field.E_vpcm': 1.0,
     'field.n_photon': 1, 'field.window': 1,
     'dynamic.waves_single': [{'name': '寻址光', 'freq_mhz': 295.7237e6,
-                              'intensity': 1e3, 'pol': 'σ-', 'offset_ns': 0.0,
+                              'intensity_mwcm2': 1e3, 'pol': 'σ-', 'offset_ns': 0.0,
                               'env': ['gauss', 0.0, 1e9, 1.0]}],
     'dynamic.pair.R_um': 8.0, 'dynamic.pair.theta_deg': 30.0,
     'dynamic.pair.phi_deg': 0.0,

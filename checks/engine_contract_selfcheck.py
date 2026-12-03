@@ -3,9 +3,7 @@
 
 A. **分派表唯一**：`runspec._ENGINE_TABLE` 覆盖 6 个 (method, two_body) 组合，
    每个解析到真实可调用的引擎函数，未知组合明确报错。
-B. **参数白名单 = 签名本身**：`_filter_kw` 只留引擎签名收的键；
-   且**每个 `solve.*` 映射出来的 kwarg 至少有一个引擎签名接收**——否则那个
-   `solve.*` 是死的（`max_step_hard` 就曾这样静默失效）。
+B. **每个 `solve.*` 有接收者**：引擎形参、外态配置或原子跃迁求和。
 C. **`torch` 不在 core 的导入链里**：`import src.core` 不得拉入 GPU 模块
    （它只有一个 torch 入口，且是函数体内惰性导入）。
 D. **诊断归属可见**：只有 `mixed` 家族的引擎签名带 `diag`；`summarize(None)`
@@ -14,6 +12,7 @@ D. **诊断归属可见**：只有 `mixed` 家族的引擎签名带 `diag`；`su
 import inspect
 import os
 import sys
+from unittest.mock import patch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.stdout.reconfigure(encoding='utf-8', errors='replace')
@@ -67,12 +66,18 @@ for key, fn in resolved.items():
         if RS._engine_accepts(fn, k) != (k in sig):
             mismatch.append('%s/%s' % (key, k))
 
-# 每个 solve.* 映射出的 kwarg 至少被一个引擎接收
+# 按实际入口签名核对设置。记录 core 导入状态后再载入 Torch 求解器。
+torch_loaded_by_core = 'torch' in sys.modules
+external = {}
+with patch.object(RS, 'engine_fn', return_value=resolved[('mixed', False)]):
+    RS._engine_kwargs({f'solve.{key}': 2 for key in RS.SOLVE_KWARG}, 'grid2', False,
+                      False, [], external=external)
+tn = RS.engine_fn('tn', False)
 solve_kwargs = set(RS.SOLVE_KWARG.values())
 dead_solve = sorted(
     kw for kw in solve_kwargs
-    if not any(RS._engine_accepts(fn, kw)
-               for fn in resolved.values() if fn is not None))
+    if kw != 'bbr_n_max' and kw not in external and not any(
+        RS._engine_accepts(fn, kw) for fn in (*resolved.values(), tn) if fn is not None))
 
 # `_filter_kw` 实测：塞一个签名收的 + 一个不收的
 _fn = resolved[('mixed', False)]
@@ -83,7 +88,7 @@ C.group('B 参数白名单 = 引擎签名（不是手抄表）', [
      not mismatch),
     ('`_filter_kw` 实测：收 tol、丢 frozen_h_ns/不存在键',
      set(_keep) == {'tol'} and _drop == {'frozen_h_ns', '__不存在__'}),
-    ('每个 solve.* 至少被一个引擎接收（死键：%s）' % (dead_solve or '无'),
+    ('每个 solve.* 都有接收者（死键：%s）' % (dead_solve or '无'),
      not dead_solve),
 ])
 
@@ -91,7 +96,7 @@ C.group('B 参数白名单 = 引擎签名（不是手抄表）', [
 C.group('C torch 惰性（core 不拉 GPU 模块）', [
     ('`src.core.evolve_sambe_pair_gpu` 未被导入',
      'src.core.evolve_sambe_pair_gpu' not in sys.modules),
-    ('`torch` 未被拉入', 'torch' not in sys.modules),
+    ('`torch` 未被 core 拉入', not torch_loaded_by_core),
 ])
 
 # ---------------- D. 诊断归属可见 ----------------

@@ -101,6 +101,22 @@ def _fixed_node_bounds(diagonal, off, threshold):
     return weights[:index].sum(), weights[:index + 1].sum()
 
 
+def _cdf_bracket(diagonal, off, energies, masses, thresholds, *, next_link=None):
+    indices = np.searchsorted(energies, thresholds)
+    cumulative = np.r_[0., np.cumsum(masses)]
+    lower = cumulative[np.maximum(indices - 1, 0)]
+    upper = cumulative[np.minimum(indices + 1, len(diagonal))]
+    if next_link is not None:
+        # The last residual norm supplies another moment. The last
+        # diagonal entry is fixed by the prescribed cutoff node.
+        diagonal, off = np.r_[diagonal, 0.], np.r_[off, next_link]
+    for i, threshold in enumerate(thresholds):
+        lo, hi = _fixed_node_bounds(diagonal, off, threshold)
+        lower[i] = max(lo, lower[i])
+        upper[i] = min(hi, upper[i])
+    return lower, upper
+
+
 def estimate_projector(operator, vectors, orders, thresholds, check_cancel=lambda: None,
                        *, backend='cpu', return_bounds=False, debug=False):
     """Return normalized weights below each threshold, and squared probe norms.
@@ -193,14 +209,7 @@ def estimate_projector(operator, vectors, orders, thresholds, check_cancel=lambd
             weights[:, j] = (masses * (energies < thresholds[:, None])).sum(axis=1)
             if return_bounds:
                 # Markov–Stieltjes inequalities at the nodes that flank the threshold.
-                index = np.searchsorted(energies, thresholds)
-                cumulative = np.r_[0., np.cumsum(masses)]
-                lower[:, j] = cumulative[np.maximum(index - 1, 0)]
-                upper[:, j] = cumulative[np.minimum(index + 1, order)]
-                for i, threshold in enumerate(thresholds):
-                    lo, hi = _fixed_node_bounds(d, b, threshold)
-                    lower[i, j] = max(lo, lower[i, j])
-                    upper[i, j] = min(hi, upper[i, j])
+                lower[:, j], upper[:, j] = _cdf_bracket(d, b, energies, masses, thresholds)
         result[order] = weights
         if return_bounds:
             bounds[order] = lower, upper

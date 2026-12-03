@@ -16,7 +16,7 @@ from .static_atom import MW_MAX_MHZ
 from .param import Param   # 就地参数声明（值+元数据同处；protocol.engine_params() 扫出全表）
 
 # ==== 本模块的参数（就地定义；Param 声明值+元数据同处，透明子类读点免改）====
-R_CRIT = Param(0.0135, 'AC 化边界 r=Ω/ω；r > 本值的远强对从光子块剔除，位移走 far_sos 注入', tier='run')   # AC 化边界
+R_CRIT = Param(0.0135, '孤立远失谐对 AC 化的最大混合幅度 |Ω/(2δ)|', tier='run')
 _RHS_ENV_TAB_N = Param(20001, 'mixed RHS 表点数；包络/相位查表点数（内存/构建预算）', tier='internal')   # mixed RHS 表点数
 PHASE_BUDGET = Param(None, '微波候选窗相预算；None = 不限制（成本旋钮已迁到 solve.COST_BUDGET）', unit='rad', tier='run')   # None → 不透明 _ParamObj，读点用 .value
 
@@ -65,9 +65,9 @@ def pack_rhs(pairs, t_end, n_tab=None):
         for (a, b, v, dD) in g['items']:
             iis.append(a); jjs.append(b); vals.append(v); dDs.append(dD)
         n_ppw.append(len(g['items']))
-        is_mw_a.append(1 if g['is_mw'] else 0)
+        is_mw_a.append(int(g['is_mw']))
         wcos_a.append(g['w'])
-        env_rows.append(np.asarray(g['env'](ts), float))
+        env_rows.append(np.ones_like(ts) if g['env'] is None else np.asarray(g['env'](ts), float))
         if g['ph_fn'] is not None:
             has_ph_a.append(1)
             ph_rows.append(np.asarray(g['ph_fn'](ts), float))
@@ -195,28 +195,16 @@ def static_phase_keep(vals, dE, T, theta_tol=None, Cv=CONV):
     return keep, info
 
 
-# ============================================================
-# φ-帧统一 RHS 内核（t73：mixed 单原子/两体同一实现——t66 语义收敛）
-# 输入 = pack_rhs 的输出数组（iis/jjs/vals/dDs 按 a<b 单侧打包，内核厄米
-# 补齐反向）+ 逐波时变 AC 对角（ac_base (n_ac, dim) + ac_env_tab）。
-# is_mw[w]=1 的波带 cos(C·w·t) 载波；is_mw=0 且 wcos=0 为 V_dd 类恒耦合
-# （env=恒 1）。gamma 为扩展空间长度 NonHermitian 对角（MHz）。
-# ============================================================
 from numba import njit as _njit
+
+# The coefficient modes are envelope, cosine carrier, sine carrier, and intensity.
+SQUARED_ENVELOPE = 3
+
 
 @_njit(cache=True, nogil=True)
 def rhs_phi_pairs(t, phi, iis, jjs, vals, dDs, is_mw, wcos, n_pairs_w,
-                  env_tab, env_dt, has_ph, ph_tab, Cv, gamma=None,
-                  ac_base=None, ac_env_tab=None, ac_env_dt=1.0,
-                  loss_base=None, loss_env_tab=None, loss_env_dt=1.0):
-    """φ-帧 RHS：−iC·[光场 env·Kc∘e^{iC·ΔD·t} + 微波 env·cos(φ)·A∘e^{iC·ΔD·t}
-    + V_dd 当场]·φ + 逐波时变 AC 对角 −iC·Σ shifts·env²·φ + 耗散对角。
-
-    微波载波（t79）：`has_ph[w]=1` 时取查表插值的 `cos(φ(t))`（任意相位，
-    与 hard 的 cos(φ_f(t)) 同构）；否则取解析的 `cos(Cv·wcos[w]·t)`
-    （逐位保持旧行为——线性相位下两者等价）。相位与包络同时间基，故沿用
-    同一个 i0/f。
-    """
+                  env_tab, env_dt, has_ph, ph_tab, Cv, gamma=None):
+    """Apply the packed Hamiltonian in the diagonal interaction picture."""
     tot = np.zeros_like(phi)
     ip = 0
     nw = len(wcos)
@@ -233,7 +221,11 @@ def rhs_phi_pairs(t, phi, iis, jjs, vals, dDs, is_mw, wcos, n_pairs_w,
         if envv == 0.0:
             ip += np_w
             continue
-        if is_mw[w]:
+        if is_mw[w] == SQUARED_ENVELOPE:
+            cw = envv * envv
+        elif is_mw[w] == 2:
+            cw = envv * np.sin(Cv * wcos[w] * t)
+        elif is_mw[w] == 1:
             if has_ph[w]:
                 phv = ph_tab[w, i0] * (1.0 - f) + ph_tab[w, i0 + 1] * f
                 cw = envv * np.cos(phv)
@@ -247,50 +239,14 @@ def rhs_phi_pairs(t, phi, iis, jjs, vals, dDs, is_mw, wcos, n_pairs_w,
             v = vals[ip + k]
             ph = np.exp(1j * Cv * dDs[ip + k] * t)
             tot[a] += cw * v * ph * phi[b]
-            tot[b] += cw * np.conj(v * ph) * phi[a]
+            if a != b:
+                tot[b] += cw * np.conj(v * ph) * phi[a]
         ip += np_w
     res = -1j * Cv * tot
-    # 逐波时变 AC 对角 −iC·Σ_w shifts_w·env_w(t)²∘φ（env 平方 = AC∝光强；
-    # K0 为纯 E——位移全量由 RHS 承担，t62e/t62f 定案）
-    if ac_base is not None and ac_env_tab is not None:
-        n_ac = ac_base.shape[0]
-        for wi in range(n_ac):
-            ei = t / ac_env_dt
-            i0 = int(ei)
-            if i0 >= ac_env_tab.shape[1] - 1:
-                i0 = ac_env_tab.shape[1] - 2
-            f = ei - i0
-            envv = (ac_env_tab[wi, i0] * (1.0 - f)
-                    + ac_env_tab[wi, i0 + 1] * f)
-            dev = envv * envv
-            if dev != 0.0:
-                for k in range(phi.shape[0]):
-                    v = ac_base[wi, k]
-                    if v != 0.0:
-                        res[k] += -1j * Cv * dev * v * phi[k]
     if gamma is not None:
         for k in range(phi.shape[0]):
             if gamma[k] != 0.0:
                 res[k] -= 0.5 * Cv * gamma[k] * phi[k]
-    # 时变损耗对角 −½·Σ_w env_w(t)²·loss_ns_w[k]·φ（散射/光电离：与 AC 位移块
-    # 同构，但作用为**实衰减**而非相位；loss_base 直接以 /ns 存，不再乘 Cv。
-    # None ⇒ 整块跳过 ⇒ 与不接场致损耗逐位一致）。
-    if loss_base is not None and loss_env_tab is not None:
-        n_ls = loss_base.shape[0]
-        for wi in range(n_ls):
-            ei = t / loss_env_dt
-            i0 = int(ei)
-            if i0 >= loss_env_tab.shape[1] - 1:
-                i0 = loss_env_tab.shape[1] - 2
-            f = ei - i0
-            envv = (loss_env_tab[wi, i0] * (1.0 - f)
-                    + loss_env_tab[wi, i0 + 1] * f)
-            dev = envv * envv
-            if dev != 0.0:
-                for k in range(phi.shape[0]):
-                    v = loss_base[wi, k]
-                    if v != 0.0:
-                        res[k] -= 0.5 * dev * v * phi[k]
     return res
 
 

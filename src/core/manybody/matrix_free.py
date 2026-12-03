@@ -3,6 +3,7 @@
 import numpy as np
 import scipy.sparse.linalg as spla
 from .couplings import active_terms
+from .basis import validate_charge_sector
 
 __all__ = ['hamiltonian_linear_operator', 'torch_lanczos_ground_state',
            'number_sector_basis', 'check_number_conserving']
@@ -14,11 +15,10 @@ def number_sector_basis(n, number):
     组合枚举用 numpy 逐位倍增（O(C(n,k))），不再跑 Python 的
     ``sum(1 << i for i in c)`` 生成器；n=24 半填充从数十秒降到亚秒。
     """
-    if isinstance(number, (bool, np.bool_)) or int(number) != number:
-        raise ValueError('charge_sector 必须是整数')
-    n, number = int(n), int(number)
-    if not 0 <= n <= 63 or not 0 <= number <= n:
-        raise ValueError('charge_sector 越界或 n 不在 int64 位编码范围 [0,63]')
+    n = int(n)
+    if not 0 <= n <= 63:
+        raise ValueError('n 不在 int64 位编码范围 [0,63]')
+    number = validate_charge_sector(n, number)
     k = number
     if k == 0:
         return np.zeros(1, np.int64)
@@ -42,12 +42,19 @@ def number_sector_basis(n, number):
     return out
 
 
-def check_number_conserving(calib, Om=None, terms=None):
-    """Refuse dropping transitions out of a declared fixed-number space."""
+def check_number_conserving(calib, Om=None, terms=None, *, segments=None, blockade_edges=()):
+    """Check the terms and drive of the Hamiltonian in the allowed space."""
     use = set(active_terms(calib) if terms is None else terms)
     if Om is not None and np.any(np.asarray(Om, complex) != 0):
         raise ValueError('固定 charge_sector 要求 Omega=0')
+    drives = ([segments.get('omega_mhz')] if isinstance(segments, dict)
+              else [s.get('Om') for s in segments or ()])
+    if any(d is not None and np.any(np.asarray(d, complex) != 0) for d in drives):
+        raise ValueError('固定 charge_sector 要求 drive_segments 的 Omega=0')
+    # Projecting out simultaneous occupation on an edge removes its pair flip.
+    blocked = {tuple(sorted(edge)) for edge in blockade_edges}
     if 'I3' in use and any(complex(p.get('A', 0)) != 0
+                            and tuple(sorted((p['i'], p['j']))) not in blocked
                             for p in calib.get('pairs', ())):
         raise ValueError('固定 charge_sector 不支持 I3 双激发项')
 

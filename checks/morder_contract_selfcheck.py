@@ -52,7 +52,7 @@ _st = RS.build_states(cache, GROUPS, 21.7, 0.0)
 BASE = {'groups.list': GROUPS,
         'field.B_gauss': 21.7, 'field.E_vpcm': 0.0,
         'dynamic.mode': 0, 'dynamic.method': 'sambe',
-        'dynamic.t_max': 100.0, 'dynamic.npts': 101,
+        'dynamic.time_ns': {'end': 100.0, 'samples': 101},
         'dynamic.psi_single': state_key(_st[0]), 'dynamic.decay_index': 1,
         'dynamic.waves_single': []}
 run_m = RS.build_run(cache, dict(BASE, **{'solve.PER_FREQ_M': 2}))

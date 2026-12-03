@@ -12,7 +12,7 @@
 
 - 基组：5S/5P/6S/6P/4D + 60S（96 态，**不含 59P/60P**，以便 `M=1`）
 - 场：420 nm 高斯(1260,212) + 1013 nm 高斯(870,176.8) + 1013 nm DEX 方波 **[1400, 2400] ns** + 840 nm 深阱（方波置于时窗外，仅作读出场）
-- `dynamic.t_max=2500`、`npts=2`、`decay_index=0`、`dt_ns=32`、`M=1`、`subspace="exact"`、盒子 12³~48³ 均可复现
+- `dynamic.time_ns=[0,2500]`、`dynamic.decay_index=0`、`solve.DT_NS=32`、`solve.PER_FREQ_M=1`、`subspace="exact"`、盒子 12³~48³ 均可复现
 - `recapture = {field:"840nm capture", projector:{orders:[8/16/32], tolerance:0.02..0.2}}`
 
 **DEX 提前到 1.4–2.4 µs** 是关键：这样 t=2.5 µs 时原子已回到 5S 且位移可忽略。

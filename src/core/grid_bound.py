@@ -3,6 +3,7 @@
 import numpy as np
 import scipy.sparse as sp
 from scipy import fft
+from scipy.linalg import eigvalsh
 from scipy.sparse.csgraph import connected_components
 from scipy.sparse.linalg import (ArpackNoConvergence, LinearOperator, bicgstab, cg,
                                  eigsh, gmres)
@@ -104,11 +105,59 @@ def _scalar_shift(diagonal, coupling, kinetic):
     return -max(depth, 1e-8) if depth < gap / 2. else None
 
 
+def _mode_count_floor(diagonal, coupling, profile, kinetic, sigma, check_cancel):
+    """Lower bound on eigenvalues in (sigma, 0) by bounding the kinetic operator."""
+    # V + k_min <= H <= V + k_max. Local eigenvalues in this
+    # interval add to N_H(E < 0) - N_H(E <= sigma).
+    coupling_norm = np.linalg.norm(coupling, ord=np.inf)
+    scale = np.abs(diagonal).max() + coupling_norm
+    slack = 16. * np.finfo(float).eps * len(diagonal) * scale
+    low, high = sigma - kinetic.min() + slack, -kinetic.max() - slack
+    if low >= high:
+        return 0
+    strength = np.abs(profile).ravel()
+    peak = strength.max()
+    if peak:
+        strength /= peak
+    strength.sort()
+    # Cover the entire grid independently of the requested Ritz budget.
+    # Group nearby amplitudes to avoid diagonalizing at every grid point.
+    bands = {}
+    # Test the center of the well without the Lipschitz padding used for
+    # the broad bands. Far-detuned matrix elements can make that padding
+    # exceed the entire bound window even for a deeply attractive trap.
+    core = min(1024, len(strength))
+    for value, count in zip(*np.unique(strength[-core:], return_counts=True)):
+        bands[(value, value)] = count
+    for band in np.array_split(strength[:-core], 128):
+        if not len(band):
+            continue
+        endpoints = (band[0], band[-1])
+        bands[endpoints] = bands.get(endpoints, 0) + len(band)
+    onsite = np.diag(diagonal)
+    floor = 0
+    for (start, end), count in bands.items():
+        check_cancel()
+        # A single carrier phase is a unitary change of photon gauge.
+        # Weyl's inequality bounds the change of every local eigenvalue
+        # throughout this band by the largest change in the field operator.
+        center = (start + end) / 2.
+        radius = coupling_norm * (end - start) / 2.
+        if low + radius >= high - radius:
+            continue
+        window = eigvalsh(onsite + center * coupling,
+                          subset_by_value=(low + radius, high - radius),
+                          check_finite=False)
+        floor += int(count) * len(window)
+    return floor
+
+
 def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
                 max_modes=64, edge_tolerance=0.01, check_cancel=lambda: None,
                 fft_workers=None, compact=False, graph=None, reduction=None, report=None,
                 projector=False, inverse_mode=None, inverse_rtol=None, anchor=None,
-                backend=None, far_split=None, inverse_basis=None, inverse_backend=None):
+                backend=None, far_split=None, inverse_basis=None, inverse_backend=None,
+                scalar_ritz=False, spectrum_factory=None):
     """Return the bound spectrum for targets in one connected component.
 
     Kinetic energy and all connected photon/internal components remain in H.
@@ -206,8 +255,8 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
         raise ValueError('grid 阱光在空间网格上没有非零目标耦合')
     if not projector:
         max_modes = int(max_modes)
-        if max_modes < 1 or max_modes >= size - 1:
-            raise ValueError('grid 束缚态 max_modes 须在 1 和格点数-2 之间')
+        if max_modes < 1:
+            raise ValueError('grid 束缚态 max_modes 须为正整数')
     if reduction is not None:
         from .grid_bound_reduction import reduction_budget, try_local_schur
 
@@ -235,6 +284,14 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
     scalar_shift = _scalar_shift(diagonal, coupling, kinetic) if p_dim == 1 and not projector else None
     if scalar_shift is not None:
         sigma = scalar_shift
+    minimum = 0
+    if not projector:
+        minimum = _mode_count_floor(diagonal, coupling, profile, kinetic, sigma, check_cancel)
+        if report is not None:
+            report['certified_mode_floor'] = minimum
+        if minimum > max_modes:
+            raise ValueError('grid 束缚能窗至少有 %d 个模，超过 max_modes=%d'
+                             % (minimum, max_modes))
     selected = selected[order]
     raising = raising[np.ix_(order, order)]
     diagonal = diagonal[order]
@@ -247,6 +304,12 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
         if report is not None:
             report['method'] = 'lanczos_projector'
         return None, None
+    if spectrum_factory is not None:
+        if report is not None:
+            report['method'] = 'direct_spectral_projector'
+        return None, spectrum_factory(selected, shifts[selected], raising, diagonal,
+                                      profile, kinetic, p_dim, sigma, complement_weight, report,
+                                      photon_orders=selected // n_phys)
     free = kinetic[..., None] + diagonal
     free -= sigma
     coords = np.ix_(*(g[a][1:] for a in 'xyz'))
@@ -572,34 +635,106 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
         return None, BoundSpectrum(selected, gauge, op, 1. / sigma, complement_weight, p_dim,
                                    state_thresholds=state_thresholds)
 
+    def ritz_modes(vectors):
+        orthogonal, _ = np.linalg.qr(vectors)
+        projected = orthogonal.conj().T @ np.column_stack([matvec(v) for v in orthogonal.T])
+        energies, rotations = np.linalg.eigh(0.5 * (projected + projected.conj().T))
+        return energies, orthogonal @ rotations
+
+    def scalar_candidates():
+        from .grid_bound_reduction import _envelopes, sine_ritz_modes
+
+        # For a positive, uncoupled Q, (Dq + Tq)^-1 <= Dq^-1.
+        # The scalar operator below bounds the Schur complement at E=0
+        # from below, so its negative count bounds the full count from above.
+        potential = -np.sum((v.real**2 + v.imag**2) / diagonal[1:], axis=-1)
+        slack = 64. * np.finfo(float).eps * max(1., kinetic.max(), -potential.min())
+        to_real_sine = lambda value: to_sine(value).real
+        from_real_sine = lambda value: from_sine(value).real
+        try:
+            trial = sine_ritz_modes(kinetic, slack - potential, max_modes, check_cancel,
+                                    to_real_sine, from_real_sine, fft_workers)
+            if trial is None:
+                trial = _envelopes(kinetic, potential - slack, max_modes, check_cancel,
+                                   to_real_sine, from_real_sine)
+            elif report is not None:
+                report['mode_trial_basis'] = 'low_kinetic_sine'
+            levels, envelopes = trial
+        except (ValueError, ArpackNoConvergence, np.linalg.LinAlgError):
+            return None
+        if not len(levels):
+            if report is not None:
+                report['mode_solver'] = 'scalar_ritz'
+            return levels, np.empty((total, 0), complex)
+
+        candidates = np.empty((total, len(levels)), complex)
+        for i, (energy, envelope) in enumerate(zip(levels, envelopes)):
+            check_cancel()
+            primary = envelope[..., None]
+            if primary_gauge is not None:
+                primary = primary_gauge.conj() * primary
+            wave = candidates[:, i].reshape((*shape, dim))
+            wave[..., :1] = primary
+            wave[..., 1:] = spectral_apply(-a_to_q(primary),
+                                           1. / (free[..., 1:] + (sigma - energy)),
+                                           complement_gauge)
+        # Recompute energies and residuals with the original Hamiltonian.
+        # With the upper count above, small leakage across both cutoffs
+        # bounds the distance of the two equal-rank subspace projectors.
+        for attempt in range(2):
+            levels, candidates = ritz_modes(candidates)
+            margin = np.minimum(levels - sigma, -levels)
+            if np.any(margin <= 0.):
+                return None
+            errors = np.array([np.linalg.norm(matvec(vector) - energy * vector)
+                               for energy, vector in zip(levels, candidates.T)])
+            projector_error = np.linalg.norm(errors / margin)
+            if report is not None:
+                report['trial_projector_error'] = float(projector_error)
+            if projector_error <= 5e-6 and np.all(errors <= np.maximum(1e-8, -1e-3 * levels)):
+                if report is not None:
+                    report.update(mode_solver='scalar_ritz',
+                                  mode_projector_error=float(projector_error))
+                return levels, candidates
+            if attempt == 0:
+                candidates = np.column_stack([inverse_used(vector) for vector in candidates.T])
+        return None
+
     def solve_modes():
         # Increase the Ritz sample until it crosses the continuum threshold.
-        count = min(8, max_modes + 1)
+        limit = min(max_modes + 1, total - 2)
+        count = min(max(8, minimum + 1), limit)
         while True:
             v0 = np.random.default_rng(0).normal(size=total)
             energies, vectors = eigsh(operator, k=count, sigma=sigma, OPinv=inverse_used,
-                                       which='LM' if scalar_shift is not None else 'LA',
-                                       tol=1e-9, v0=v0)
-            order = np.argsort(energies)
-            energies, vectors = energies[order], vectors[:, order]
-            if energies[-1] >= 0.0:
+                                       which='LA', tol=1e-9, v0=v0)
+            window = (energies > sigma) & (energies < 0.)
+            if np.count_nonzero(window) < count:
                 break
-            if count == max_modes + 1:
-                raise ValueError('grid 束缚态超过 max_modes；请增加求解模态数')
-            count = min(2 * count, max_modes + 1)
-        negative_energy = energies < 0.0
-        energies, vectors = energies[negative_energy], vectors[:, negative_energy]
+            if count == limit:
+                if count == max_modes + 1:
+                    raise ValueError('grid 已在束缚能窗找到至少 %d 个模，超过 max_modes=%d'
+                                     % (count, max_modes))
+                raise ValueError('grid 束缚模搜索已到离散空间维数极限，仍未跨过连续谱阈值')
+            count = min(2 * count, limit)
+        order = np.flatnonzero(window)
+        order = order[np.argsort(energies[order])]
+        energies, vectors = energies[order], vectors[:, order]
         # Rotate the whole subspace to handle degenerate ARPACK vectors.
         if len(energies) > 1:
-            orthogonal, _ = np.linalg.qr(vectors)
-            projected = orthogonal.conj().T @ np.column_stack(
-                [matvec(v) for v in orthogonal.T])
-            energies, rotations = np.linalg.eigh(0.5 * (projected + projected.conj().T))
-            vectors = orthogonal @ rotations
+            energies, vectors = ritz_modes(vectors)
+            window = (energies > sigma) & (energies < 0.)
+            energies, vectors = energies[window], vectors[:, window]
+        if report is not None:
+            report['mode_search_ritz_count'] = count
         return energies, vectors
 
+    trial = None
+    if scalar_ritz and p_dim == 1 and not has_q_coupling and np.all(diagonal[1:] > 0.):
+        trial = scalar_candidates()
+    energies, vectors = solve_modes() if trial is None else trial
+    refined = False
     while True:
-        energies, vectors = solve_modes()
         residuals = []
         for energy, vector in zip(energies, vectors.T):
             residual = np.linalg.norm(matvec(vector) - energy * vector)
@@ -611,6 +746,17 @@ def bound_modes(g, geometry, shifts, ops, channel, amplitude, *,
         if use_sine or sparse_q:
             use_sine = False
             sparse_q = False
+            energies, vectors = solve_modes()
+        elif not refined:
+            # A Ritz vector of the inverse can have a tiny far-detuned
+            # component that dominates its residual against H. One inverse
+            # iteration removes that contamination before the same H check.
+            energies, vectors = ritz_modes(np.column_stack([inverse_used(v) for v in vectors.T]))
+            bound = (energies > sigma) & (energies < 0.)
+            energies, vectors = energies[bound], vectors[:, bound]
+            refined = True
+            if report is not None:
+                report['mode_refined'] = True
         else:
             raise RuntimeError('grid 束缚态本征对残差过大：%.3g MHz' % residual)
 

@@ -42,7 +42,7 @@ def calibration(n):
 
 
 def params(cal):
-    return {'dynamic.mode': 2, 'dynamic.t_max': .2, 'dynamic.npts': 2,
+    return {'dynamic.mode': 2, 'dynamic.time_ns': {'end': .2, 'samples': 2},
             'manybody.max_step_ns': .1,
             'manybody.calib': {'atoms': [dict(id=i, pos=list(a['pos']),
                                              Omega_mhz=1. + i, delta_mhz=.1 * i)

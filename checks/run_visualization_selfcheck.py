@@ -25,7 +25,7 @@ class VisualizationTests(unittest.TestCase):
     def setUp(self):
         self.cal=dict(atoms=[dict(id=i,pos=[6.*(i%2),6.*(i//2),0.]) for i in range(3)],
                       pairs=[])
-        self.spec={'dynamic.mode':2,'dynamic.t_max':3.,'dynamic.npts':17,
+        self.spec={'dynamic.mode':2,'dynamic.time_ns': {'end': 3., 'samples': 17},
             'manybody.solver':'ed','manybody.return_state':True,
             'manybody.calib':{'atoms':[dict(id=a['id'],pos=a['pos'],Omega_mhz=1.+i,
                                            delta_mhz=.1*i)
@@ -95,14 +95,14 @@ class VisualizationTests(unittest.TestCase):
                 dict(kind='mJ',n=6,l=1,j=1.5,m=+0.5,E_mhz=7.13e8,label='6P3/2'),
                 dict(kind='mJ',n=60,l=0,j=0.5,m=+0.5,E_mhz=1.009e9,label='60S1/2')]
         params={'dynamic.waves_single':[dict(
-            name='420 蓝',freq_mhz=7.13e8,intensity=1.5e4,pol='π',offset_ns=0.0,
+            name='420 蓝',freq_mhz=7.13e8,intensity_mwcm2=1.5e4,pol='π',offset_ns=0.0,
             env=['gauss',1650.0,300.0,1.0],elliptical=None,space=None,
             drive=dict(g=state_key(states[0]),e=state_key(states[1])))]}
         model=elementary_model(params,states,False)
-        run=dict(kind='single',nbody='single',two_body=False,method='mixed',
-                 t_max=3000.0,npts=301,states=states,model=model,
-                 decays=[dict(**{'from':1,'to':0,'gamma_mhz':8.475})])
         t=np.linspace(0.,3000.,301)
+        run=dict(kind='single',nbody='single',two_body=False,method='grid2',
+                 t=t,states=states,model=model,
+                 decays=[dict(**{'from':1,'to':0,'gamma_mhz':8.475})])
         raw=dict(t=t,pops=np.stack([np.full(301,.7),np.linspace(0,.3,301),
                                     np.zeros(301)],axis=1),states=states,
                  loss=np.zeros(301),
@@ -125,11 +125,12 @@ class VisualizationTests(unittest.TestCase):
         self.assertIn('observables.z_mean_um',ds)
         self.assertEqual(ds['observables.z_mean_um']['kind'],'curve')
         # ④ 算法参数块：引擎名 + 声明过的数值口径
-        alg=project_input_view(run,{'dynamic.external':dict(
-            n_xyz=[32,32,32],z_max_um=1.0,dt_ns=0.5,n_traj=4,thermal_K=3.7)})['algorithm']
-        self.assertEqual(alg['name'],'mixed')
+        alg=project_input_view(run,{'solve.N_XYZ': 32, 'solve.DT_NS': .5,
+                                    'dynamic.external':dict(box_um=[-1., 1.], n_traj=4,
+                                                            thermal_K=3.7e-6)})['algorithm']
+        self.assertEqual(alg['name'],'grid2')
         labels=[p['label'] for p in alg['params']]
-        for want in ('引擎','时长','采样点','外态网格','步长','轨迹','初态温度'):
+        for want in ('引擎','时长','采样点','外态网格','步长上限','轨迹','初态温度'):
             self.assertIn(want,labels)
         # ⑤ 多体页不生成能级视图（内容层面的差别，不是数据结构层面）
         many_run=dict(kind='many-time',nbody='many',model=dict(kind='many-time',atoms=[],pairs=[]))
@@ -245,7 +246,7 @@ class VisualizationTests(unittest.TestCase):
         self.assertEqual(ds['observables.custom_strings.1']['x'], [0., 1., 2.])
 
     def test_input_view_segments(self):
-        run = dict(nbody='many', n_atoms=2, t_max=1.,
+        run = dict(nbody='many', n_atoms=2, t=[0., 1.],
                    Om=np.array([0., 0.], complex), delta=np.array([0., 0.]),
                    segments=[dict(t0=0., Om=[0.5, 0.5], delta=[0., 0.]),
                              dict(t0=.5, Om=[0., 0.], delta=[.2, .2])],

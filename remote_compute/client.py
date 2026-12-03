@@ -49,7 +49,14 @@ class RemoteClient:
         request = {"atom": atom, "params": params}
         body = None
         if not local:
+            from src.core.manybody.calib import encode_model_inputs
+            from .execution import RunBuildError
+
             validate_request(params)
+            try:
+                request['params'] = encode_model_inputs(params)
+            except ValueError as exc:
+                raise RunBuildError(str(exc)) from exc
             body = json_bytes({**request, "version": code_version()},
                               default=encode_config_number) + b"\n"
             if len(body) > MAX_REQUEST:

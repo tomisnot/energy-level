@@ -59,8 +59,7 @@ params = {
     'manybody.solver': 'tebd-gpu',
     'manybody.ed_max_dim': 4096, 'manybody.dtype': 'float32',
     'manybody.device': 'cuda', 'manybody.psi0': psi,
-    'manybody.link_pairs': [[0, 1]], 'dynamic.t_max': .02,
-    'dynamic.npts': 2,
+    'manybody.link_pairs': [[0, 1]], 'dynamic.time_ns': {'end': .02, 'samples': 2},
 }
 run = mb_runspec.build_run_manybody(None, params)
 routed = runspec_module.evolve_run(run)

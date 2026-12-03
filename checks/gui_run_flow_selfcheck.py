@@ -57,8 +57,7 @@ C.group('A _sync_run_config：GUI 配置 → session（write_many）', [
     ('groups.list 同步（2 组）', len(snap.get('groups.list') or []) == 2),
     ('dynamic.mode=0（单体）', snap.get('dynamic.mode') == 0),
     ('dynamic.method=mixed', snap.get('dynamic.method') == 'mixed'),
-    ('dynamic.t_max/npts 同步', snap.get('dynamic.t_max') == 10.0
-     and snap.get('dynamic.npts') == 11),
+    ('dynamic.time_ns 同步', snap.get('dynamic.time_ns') == {'end': 10.0, 'samples': 11}),
     ('dynamic.waves_single 同步（1 波形）',
      len(snap.get('dynamic.waves_single') or []) == 1),
     ('dynamic.psi_single 保留（预置未被 None 覆盖）',

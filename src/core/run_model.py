@@ -8,7 +8,7 @@
         many-*  : {kind, atoms, pairs, terms, source, dropped}      # 就是 calib + kind
         single  : {kind, levels, field, drives, decays, decay_index}
         pair    : 上面 + geometry{R_um, theta_deg, phi_deg}
-    payload = "这次运行怎么跑"（时间轴 / 初态 / 平衡态请求），各 kind 各装各的。
+    payload = 时间轴、初态与读出，或平衡态请求。
 
 约束不是"字段一样"，而是**同一组操作可用**：
     validate_model / model_fingerprint / model_summary / model_receipt
@@ -17,9 +17,16 @@
 import hashlib
 import json
 
+import numpy as np
+
 RUN_KINDS = ('single', 'pair', 'many-time', 'many-eq')
 MANY_KINDS = ('many-time', 'many-eq')
 EQ_WANTS = ('gs', 'thermal', 'dos', 'spectrum')
+EXTERNAL_BOUNDARIES = (
+    'initial_mI', 'thermal_K', 'prepare', 'recapture', 'detector',
+    'fluorescence', 'calibrated_readout', 'thermal_rr',
+    'sigma_um', 'center_um', 'k0_xyz_per_um',
+)
 
 
 # =====================================================================
@@ -86,35 +93,44 @@ def kind_of_model(model):
 # =====================================================================
 def _level_row(s):
     row = {'n': int(s.get('n')), 'l': int(s.get('l')), 'j': float(s.get('j')),
-           'kind': s.get('kind'), 'E_mhz': round(float(s.get('E_mhz')), 9),
+           'kind': s.get('kind'), 'E_mhz': float(s['E_mhz']),
            'label': str(s.get('label'))}
     if s.get('kind') == 'F':
         row['F'] = s.get('F')
         row['mF'] = s.get('mF')
     else:
         row['m'] = None if s.get('m') is None else float(s.get('m'))
+    if s.get('mI') is not None:
+        row['mI'] = float(s['mI'])
     return row
 
 
-def elementary_model(params, states, is_pair):
-    """快照 + 基组 → 单体/两体的 model（可序列化、可指纹化）。
-
-    **只装"模拟什么"**：能级 + 静场 + 驱动 + 衰变通道（+ 两体几何）。
-    初态与时间轴属于 payload，不进模型指纹——同一模型换初态/换时长仍是同一模型
-    （与多体 calib 的口径一致：calib 里没有 psi0/t_max）。
-    """
+def elementary_model(params, states, is_pair, *, atom=None):
+    """Serializable physical inputs for the selected atomic basis."""
     p = params or {}
+    external = p.get('dynamic.external') or {}
+    mass = external.get('mass_kg', getattr(atom, 'mass', None))
     model = {
         'kind': 'pair' if is_pair else 'single',
         'levels': [_level_row(s) for s in (states or [])],
+        'atom': {'species': type(atom).__name__ if atom is not None else None,
+                 'mass_kg': float(mass) if mass is not None else None},
         'field': {'B_gauss': float(p.get('field.B_gauss') or 0.0),
                   'E_vpcm': float(p.get('field.E_vpcm') or 0.0)},
         'drives': {atom: list(p.get('dynamic.waves_%s' % atom) or [])
                    for atom in (('A', 'B') if is_pair else ('single',))},
         'decay_index': int(p.get('dynamic.decay_index') or 0),
         'decays': list(p.get('dynamic.decays') or []),
+        'bbr_temperature_K': float(external.get('bbr_temperature_K') or 0.),
+        'field_loss': p.get('dynamic.field_loss'),
         'source': 'snapshot',
     }
+    if external.get('gravity_m_s2') is not None:
+        from .grid_geometry import gravity_acceleration
+
+        acceleration = gravity_acceleration(external['gravity_m_s2'])
+        if acceleration.any():
+            model['gravity_m_s2'] = acceleration.tolist()
     if is_pair:
         model['geometry'] = {'R_um': float(p.get('dynamic.pair.R_um') or 0.0),
                              'theta_deg': float(p.get('dynamic.pair.theta_deg') or 0.0),
@@ -156,68 +172,25 @@ def validate_model(model):
 # =====================================================================
 # 3. 指纹 / 摘要 / 回执
 # =====================================================================
-def _num9(x, nd=9):
-    try:
-        return round(float(x), nd) + 0.0
-    except (TypeError, ValueError):
-        return None
-
-
-def _env_fp(env):
-    """包络 → 可哈希的小数组（文件包络只留点数与幅度和，不搬整条曲线）。"""
-    if not isinstance(env, (list, tuple)) or not env:
-        return None
-    head = str(env[0])
-    if head == 'file':
-        t = env[1] if len(env) > 1 and isinstance(env[1], (list, tuple)) else []
-        a = env[2] if len(env) > 2 and isinstance(env[2], (list, tuple)) else []
-        return ['file', len(t), _num9(sum(float(x) for x in a))]
-    return [head] + [(_num9(x) if isinstance(x, (int, float)) else str(x))
-                     for x in env[1:]]
-
-
-def _wave_fp(w):
-    if not isinstance(w, dict):
-        return str(w)[:64]
-    if w.get('type') == 'arb':
-        amp = w.get('amp') or []
-        return ['arb', w.get('pol'), _num9(w.get('intensity')),
-                len(w.get('t_ns') or []),
-                _num9(sum(abs(float(x)) for x in amp))]
-    return [w.get('name'), _num9(w.get('freq_mhz')), _num9(w.get('intensity')),
-            w.get('pol'), _num9(w.get('offset_ns')), _env_fp(w.get('env'))]
-
-
 def _canonical(model):
-    """指纹的规范载荷：只认数（顺序、字段名都固定）。"""
-    kind = kind_of_model(model)
-    if kind in MANY_KINDS:
+    if is_many_kind(kind_of_model(model)):
         from .manybody.runspec_mb import calib_fingerprint
         return {'many': calib_fingerprint(model)}
-    payload = {
-        'kind': kind,
-        'levels': [[lv['n'], lv['l'], _num9(lv['j']), lv.get('kind'),
-                    _num9(lv.get('m')), lv.get('F'), lv.get('mF'), _num9(lv['E_mhz'])]
-                   for lv in (model.get('levels') or [])],
-        'field': [_num9((model.get('field') or {}).get('B_gauss')),
-                  _num9((model.get('field') or {}).get('E_vpcm'))],
-        'drives': {atom: [_wave_fp(w) for w in (waves or [])]
-                   for atom, waves in sorted((model.get('drives') or {}).items())},
-        'decay_index': int(model.get('decay_index') or 0),
-        'decays': [[c.get('from'), c.get('to'), _num9(c.get('gamma_mhz'))]
-                   for c in (model.get('decays') or []) if isinstance(c, dict)],
-    }
-    if kind == 'pair':
-        geo = model.get('geometry') or {}
-        payload['geometry'] = [_num9(geo.get('R_um')), _num9(geo.get('theta_deg')),
-                               _num9(geo.get('phi_deg'))]
-    return payload
+    physical = ('kind', 'atom', 'levels', 'field', 'drives', 'decay_index', 'decays',
+                'bbr_temperature_K', 'field_loss', 'geometry', 'gravity_m_s2')
+    return {name: model[name] for name in physical if name in model}
+
+
+def _json_number(value):
+    if isinstance(value, (np.ndarray, np.generic)):
+        return value.tolist()
+    raise TypeError('%s 无法序列化为模型数据' % type(value).__name__)
 
 
 def model_fingerprint(model):
-    """模型内容指纹：规范 JSON 的 sha256 前 12 位（只认数，不认来源/顺序）。"""
+    """Hash the physical description, including the full waveforms."""
     blob = json.dumps(_canonical(model), sort_keys=True,
-                      separators=(',', ':'), ensure_ascii=True).encode()
+                      separators=(',', ':'), ensure_ascii=True, default=_json_number).encode()
     return hashlib.sha256(blob).hexdigest()[:12]
 
 
@@ -229,17 +202,9 @@ def model_summary(model):
         out = dict(calib_summary(model))
         out['kind'] = kind
         return out
-    drives = model.get('drives') or {}
-    out = {'kind': kind,
-           'n_levels': len(model.get('levels') or []),
-           'n_waves': sum(len(v or []) for v in drives.values()),
-           'fingerprint': model_fingerprint(model),
-           'n_decays': len(model.get('decays') or []),
-           'decay_index': int(model.get('decay_index') or 0)}
-    if kind == 'pair':
-        out['geometry'] = dict(model.get('geometry') or {})
+    out = model_receipt(model)
+    out.pop('drives_by_atom')
     return out
-
 
 def model_receipt(model):
     """**现算**的事实（指纹、条数、几何、逐通道波数）——不存副本、不会漂。"""
@@ -259,13 +224,15 @@ def model_receipt(model):
            'decay_index': int(model.get('decay_index') or 0)}
     if kind == 'pair':
         out['geometry'] = dict(model.get('geometry') or {})
+    if 'gravity_m_s2' in model:
+        out['gravity_m_s2'] = list(model['gravity_m_s2'])
     return out
 
 
 # =====================================================================
 # 4. 装进 RunSpec / 卡片视图
 # =====================================================================
-def attach(run, params, states=None, is_pair=False, kind=None):
+def attach(run, params, states=None, is_pair=False, kind=None, *, atom=None):
     """给 RunSpec 补 kind / model / payload（就地，幂等）。返回 run。
 
     kind 可由调用方显式给：build_run 支持用 two_body 形参**覆盖**
@@ -281,17 +248,23 @@ def attach(run, params, states=None, is_pair=False, kind=None):
                             else {'kind': kind})
         else:
             run['model'] = elementary_model(params, states or run.get('states') or [],
-                                            is_pair or kind == 'pair')
+                                            is_pair or kind == 'pair', atom=atom)
     if run.get('payload') is None:
         payload = {'psi0': run.get('psi0')}
         if kind == 'many-eq':
             payload.update(want=run.get('want'), betas=run.get('betas'),
                            backend=run.get('method'))
         else:
-            payload.update(t_max=run.get('t_max'), npts=run.get('npts'))
+            payload['time_ns'] = (params or {}).get('dynamic.time_ns')
             if kind == 'pair':
                 payload.update(psi0_A=run.get('psi0_A'),
                                psi0_B=run.get('psi0_B'),
                                psi0_pair=run.get('psi0_pair'))
+            elif kind == 'single':
+                external = (params or {}).get('dynamic.external') or {}
+                boundaries = {key: external[key] for key in EXTERNAL_BOUNDARIES
+                              if external.get(key) is not None}
+                if boundaries:
+                    payload['boundaries'] = boundaries
         run['payload'] = payload
     return run

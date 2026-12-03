@@ -239,13 +239,10 @@ class Wave:
         self.freq_mhz = float(freq_mhz)
         self.envelope = envelope
         self.pol = pol
-        # 椭偏参数（α/θ/ε，度）：仅 pol=='椭圆偏' 时有效；含义见
-        # static_atom.elliptical_coeffs。None = 未配置（构建场时会报错）。
-        # 选了「椭圆偏」但没给参数 → 补齐为 (0,0,0)（= x 线偏，有明确物理
-        # 含义）。**不能**在这里抛异常：GUI 里常在 Qt 槽内建场，异常会变成
-        # PyQt qFatal → 进程原生崩溃且无回溯（本项目踩过多次）。
+        # Propagation direction is specified by space.direction.
+        validate_elliptical(elliptical)
         if pol == '椭圆偏' and not elliptical:
-            elliptical = dict(alpha_deg=0.0, theta_deg=0.0, eps_deg=0.0)
+            elliptical = dict(theta_deg=0.0, eps_deg=0.0)
         self.elliptical = dict(elliptical) if elliptical else None
         self.offset_ns = float(offset_ns)
         self.intensity_mwcm2 = float(intensity_mwcm2)
@@ -355,6 +352,7 @@ class ArbitraryWave:
         self.offset_ns = float(offset_ns)
         # 椭偏参数（与 Wave 对称）：serialize_waves 会写 'elliptical'、restore_waves 会回传，
         # 缺了这个形参 arb 波**无法往返**（潜在 bug，建场层 arb 支持暴露后补上）。
+        validate_elliptical(elliptical)
         self.elliptical = elliptical
         self.drive = None                 # 无单频 → 辅助定参不适用
 
@@ -391,6 +389,9 @@ class ArbitraryWave:
         d = d[d > 0]
         return float(d.min()) if d.size else 0.0
 
+    def dt_feature_ns(self):
+        return self.dt_min_ns()
+
     def f_max_mhz(self, t_end_ns=None):
         """可表达带宽上限（MHz）：min(文件 Nyquist, 引擎查表 Nyquist)。
 
@@ -422,30 +423,42 @@ def waveforms_to_env(waves, t_grid):
 
 
 # ================= 状态管理（序列化 / 恢复） =================
+def validate_elliptical(elliptical):
+    if elliptical is None:
+        return
+    if (not isinstance(elliptical, dict) or elliptical.keys() - {'theta_deg', 'eps_deg'}):
+        raise ValueError('elliptical 只设置 theta_deg、eps_deg，传播方向写在场几何中')
+    if any(not np.isfinite(float(angle)) for angle in elliptical.values()):
+        raise ValueError('elliptical 的角度须有限')
+
+
 def serialize_waves(waves):
     """Wave / ArbitraryWave 列表 → JSON 可序列化 dict。"""
     out = []
     for w in waves:
         if isinstance(w, ArbitraryWave):
             out.append({'type': 'arb', 'name': w.name,
-                        't_ns': list(w.t_ns), 'amp': list(w.amp),
-                        'pol': w.pol, 'intensity': w.intensity_mwcm2,
-            'elliptical': getattr(w, 'elliptical', None),
+                        't_ns': w.t_ns.tolist(), 'amp': w.amp.tolist(),
+                        'pol': w.pol, 'intensity_mwcm2': w.intensity_mwcm2,
+                        'elliptical': getattr(w, 'elliptical', None),
                         'offset_ns': w.offset_ns})
             continue
         env = w.envelope
         if isinstance(env, GaussianEnv):
             e = ('gauss', env.center_ns, env.sigma_ns, env.peak)
         elif isinstance(env, FileEnv):
-            e = ('file', list(env.t_ns), list(env.amp))
+            e = ('file', env.t_ns.tolist(), env.amp.tolist())
         else:
             e = ('square', env.start_ns, env.edge_ns, env.height,
                  env.fall_start_ns)
         d = {'name': w.name, 'freq_mhz': w.freq_mhz,
-             'intensity': w.intensity_mwcm2, 'pol': w.pol,
-        'elliptical': getattr(w, 'elliptical', None),
-             'space': getattr(w, 'space', None),
+             'intensity_mwcm2': w.intensity_mwcm2, 'pol': w.pol,
+             'elliptical': getattr(w, 'elliptical', None), 'space': getattr(w, 'space', None),
              'offset_ns': w.offset_ns, 'env': e, 'drive': w.drive}
+        calibrated = getattr(w, 'a_plus', None)
+        if calibrated is not None:
+            matrix = np.asarray(calibrated, complex)
+            d.update(type='exact', a_plus={'re': matrix.real.tolist(), 'im': matrix.imag.tolist()})
         out.append(d)
     return out
 
@@ -454,6 +467,15 @@ def restore_waves(data):
     """serialize_waves 输出 → Wave/ArbitraryWave 列表。"""
     waves = []
     for d in (data or []):
+        if 'intensity' in d:
+            raise ValueError('波形光强统一用 intensity_mwcm2')
+        if d.get('type') == 'arb':
+            waves.append(ArbitraryWave(
+                d.get('name', '任意波形'), d['t_ns'], d['amp'], pol=d.get('pol', 'π'),
+                elliptical=d.get('elliptical'), intensity_mwcm2=d.get('intensity_mwcm2', 100.0),
+                offset_ns=d.get('offset_ns', 0.0)))
+            continue
+        A_plus = None
         if d.get('type') == 'exact':
             # 显式 A_plus 矩阵（实验标定的耦合，不走偶极计算）。
             # 格式：a_plus = {"re": [[...]], "im": [[...]]}（两个 n×n 实矩阵），
@@ -462,8 +484,7 @@ def restore_waves(data):
             if ap is None:
                 raise ValueError('type=exact 波须给 a_plus={re,im} 矩阵')
             if 'pairs' in ap:
-                # 稀疏格式（推荐）：[[i, j, re, im], ...]，只列非零元；
-                # 每对同时写 (i,j) 与共轭 (j,i)，与稠密 A_plus 同语义。
+                # 历史 pairs 格式以相同幅度填充两个方向。
                 n = int(ap['n'])
                 A_plus = np.zeros((n, n), complex)
                 for row in ap['pairs']:
@@ -479,38 +500,20 @@ def restore_waves(data):
             else:
                 arr = np.asarray(ap.get('dense'), float)   # (n,n,2)
                 A_plus = arr[..., 0] + 1j * arr[..., 1]
-            env = d['env']
-            if env[0] == 'gauss':
-                env_obj = GaussianEnv(env[1], env[2], env[3])
-            else:
-                env_obj = SquareEnv(env[1], env[2], env[3], env[4])
-            waves.append(Wave(
-                d.get('name', 'exact'), d['freq_mhz'], env_obj,
-                pol=d.get('pol', 'π'), elliptical=d.get('elliptical'),
-                space=d.get('space'), offset_ns=d.get('offset_ns', 0.0),
-                intensity_mwcm2=d.get('intensity', 100.0), a_plus=A_plus))
-            continue
-        if d.get('type') == 'arb':
-            waves.append(ArbitraryWave(
-                d.get('name', '任意波形'), d['t_ns'], d['amp'],
-                pol=d.get('pol', 'π'),
-        elliptical=d.get('elliptical'),
-                intensity_mwcm2=d.get('intensity', 100.0),
-                offset_ns=d.get('offset_ns', 0.0)))
-            continue
         env = d['env']
         if env[0] == 'gauss':
             env_obj = GaussianEnv(env[1], env[2], env[3])
         elif env[0] == 'file':
             env_obj = FileEnv(env[1], env[2])
         else:
-            env_obj = SquareEnv(env[1], env[2], env[3], env[4])
+            env_obj = SquareEnv(*env[1:5])
         dr = d.get('drive')
         if dr is not None:
             dr = dict(g=tuple(dr['g']), e=tuple(dr['e']))
         waves.append(Wave(
-            d.get('name', '波形'), d['freq_mhz'], env_obj, pol=d['pol'],
+            d.get('name', 'exact' if A_plus is not None else '波形'),
+            d['freq_mhz'], env_obj, pol=d.get('pol', 'π'),
             elliptical=d.get('elliptical'), space=d.get('space'),
             offset_ns=d.get('offset_ns', 0.0),
-            intensity_mwcm2=d.get('intensity', 100.0), drive=dr))
+            intensity_mwcm2=d.get('intensity_mwcm2', 100.0), drive=dr, a_plus=A_plus))
     return waves

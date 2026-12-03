@@ -110,6 +110,15 @@ def elliptical_coeffs(alpha_deg, theta_deg, eps_deg):
     return cp / norm, c0 / norm, cm / norm
 
 
+def lab_elliptical_coeffs(direction, theta_deg, eps_deg):
+    """Elliptical polarization in the laboratory spherical basis."""
+    x, y, z = direction
+    alpha = np.rad2deg(np.arccos(np.clip(z, -1., 1.)))
+    phi = np.arctan2(y, x)
+    coeffs = elliptical_coeffs(alpha, theta_deg, eps_deg)
+    return tuple(c * np.exp(1j * q * phi) for q, c in zip((1, 0, -1), coeffs))
+
+
 def address_pol_coeffs(address_cfg):
     """返回寻址光在球基上的复系数 [(q, c_q), ...]（仅非零分量）。
 
@@ -119,10 +128,14 @@ def address_pol_coeffs(address_cfg):
     """
     ell = address_cfg.get('elliptical')
     if ell:
-        cp, c0, cm = elliptical_coeffs(
-            float(ell.get('alpha_deg', 0.0)),
-            float(ell.get('theta_deg', 0.0)),
-            float(ell.get('eps_deg', 0.0)))
+        theta, eps = float(ell.get('theta_deg', 0.)), float(ell.get('eps_deg', 0.))
+        if 'space' in address_cfg:
+            from .grid_geometry import spatial_geometry
+
+            direction, _, _ = spatial_geometry(address_cfg['space'])
+            cp, c0, cm = lab_elliptical_coeffs(direction, theta, eps)
+        else:
+            cp, c0, cm = elliptical_coeffs(float(ell.get('alpha_deg', 0.)), theta, eps)
         return [(1, cp), (0, c0), (-1, cm)]
     q = POLARIZATION_Q.get(address_cfg.get('polarization', 'π'), 0)
     return [(q, 1.0)]
@@ -232,6 +245,8 @@ class ArcCache:
         self._state = {}   # (n,l,j) -> dict(E_mhz, gJ, A_hz, B_hz)
         self._gj = {}      # (l,j) -> gJ
         self._dme = {}     # (n1,l1,j1,m1,n2,l2,j2,m2,q) -> d_au
+        self._reduced_dme = {}
+        self._manybody_calibrations = {}
 
     def gJ(self, l, j):
         key = (l, j)
@@ -277,6 +292,12 @@ class ArcCache:
             d = self.atom.getDipoleMatrixElement(n1, l1, j1, m1, n2, l2, j2, m2, q)
             self._dme[key] = d
         return d
+
+    def reduced_dipole(self, n1, l1, j1, n2, l2, j2):
+        key = (n1, l1, j1, n2, l2, j2)
+        if key not in self._reduced_dme:
+            self._reduced_dme[key] = self.atom.getReducedMatrixElementJ(*key)
+        return self._reduced_dme[key]
 
 def _candidate_F(j, I, mF):
     """给定 J、I、mF，返回所有可能的 F（|J-I| <= F <= J+I 且 F >= |mF|）。"""
@@ -724,8 +745,7 @@ def direct_ac_stark_shifts(cache, groups, address_cfg, B_gauss=0.0,
     global _DIRECT_COUPLING_KEY, _DIRECT_COUPLING
     ckey = (tuple(sorted((g['n'], g['l'], g['j']) for g in groups)),
             round(float(B_gauss), 6),
-            str(address_cfg.get('elliptical')) + '|'
-            + str(address_cfg['polarization']),
+            tuple(address_pol_coeffs(address_cfg)),
             sos_n_window)
     if _DIRECT_COUPLING_KEY != ckey or _DIRECT_COUPLING is None:
         states = _direct_basis(cache, groups, B_gauss, sos_n_window)

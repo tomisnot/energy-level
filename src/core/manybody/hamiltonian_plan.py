@@ -5,9 +5,12 @@ Plan 保留物理 calib，同时决定 full / blockade / PXP 的基空间与投�
 后端只消费 ``compile_sparse(plan)`` 或 plan 的 basis/transition 信息；它们
 不再各自决定是否删除非法 blockade 状态。
 """
+from math import comb
+
 import numpy as np
-from .basis import independent_states, validate_edges
+from .basis import independent_set_count, independent_states, validate_charge_sector, validate_edges
 from .couplings import active_terms
+from .matrix_free import check_number_conserving, number_sector_basis
 
 __all__ = ['build_plan', 'compile_sparse', 'plan_summary']
 
@@ -51,8 +54,8 @@ def _edges(calib, c):
 
 
 def build_plan(calib, Om=None, delta=None, gamma=None, terms=None, constraint=None,
-               max_states=1 << 20):
-    """从物理 calib 装配统一 plan；不生成稠密矩阵。"""
+               max_states=1 << 20, *, charge_sector=None, segments=None, materialize=True):
+    """Plan the active basis, optionally counting it without enumerating states."""
     atoms = calib.get('atoms') or []
     n = len(atoms)
     Om = np.zeros(n, complex) if Om is None else np.asarray(Om, complex)
@@ -63,13 +66,37 @@ def build_plan(calib, Om=None, delta=None, gamma=None, terms=None, constraint=No
     c = _constraint_dict(constraint)
     projected = c['kind'] in ('blockade', 'pxp') and c['mode'] == 'project'
     edges = _edges(calib, c) if projected else []
-    states = independent_states(n, edges, max_states) if projected else None
+    terms = list(active_terms(calib) if terms is None else terms)
+    if charge_sector is not None:
+        charge_sector = validate_charge_sector(n, charge_sector)
+        check_number_conserving(calib, Om, terms, segments=segments, blockade_edges=edges)
+    full_dim = 1 << n
+    states = None
+    if projected and materialize:
+        states = independent_states(n, edges, max_states, number=charge_sector)
+        dim = len(states)
+    elif projected:
+        dim = independent_set_count(n, edges, number=charge_sector)
+    else:
+        dim = full_dim if charge_sector is None else comb(n, charge_sector)
+    if dim == 0:
+        raise ValueError('charge_sector 在指定约束下没有可用的基矢')
     return dict(version=1, kind='HamiltonianPlan', constraint=c,
-                n_atoms=n, full_dim=1 << n, dim=(len(states) if states is not None else 1 << n),
+                n_atoms=n, full_dim=full_dim, dim=dim, charge_sector=charge_sector,
                 projected=projected, blockade_edges=[list(e) for e in edges],
                 states=states, Om=Om.tolist(), delta=delta.tolist(), gamma=gamma.tolist(),
-                terms=list(active_terms(calib) if terms is None else terms),
-                calib=calib)
+                terms=terms, calib=calib)
+
+
+def plan_basis(plan):
+    """Materialize the plan's explicit codes on demand; None denotes full space."""
+    states = plan.get('states')
+    if states is not None:
+        return states
+    if plan.get('projected'):
+        raise ValueError('受限 HamiltonianPlan 需要先装配基空间')
+    number = plan.get('charge_sector')
+    return None if number is None else number_sector_basis(plan['n_atoms'], number)
 
 
 def compile_sparse(plan):
@@ -77,11 +104,11 @@ def compile_sparse(plan):
     from .assemble import build_H_sparse
     return build_H_sparse(plan['calib'], Om=plan['Om'], delta=plan['delta'],
                           gamma=plan['gamma'], terms=plan['terms'],
-                          basis_indices=plan.get('states'))
+                          basis_indices=plan_basis(plan))
 
 
 def plan_summary(plan):
     return dict(kind=plan['constraint']['kind'], mode=plan['constraint']['mode'],
                 n_atoms=plan['n_atoms'], full_dim=plan['full_dim'], dim=plan['dim'],
                 reduction=plan['full_dim'] - plan['dim'],
-                blockade_edges=plan['blockade_edges'])
+                blockade_edges=plan['blockade_edges'], charge_sector=plan.get('charge_sector'))

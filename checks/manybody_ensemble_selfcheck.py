@@ -25,7 +25,7 @@ def _calib():
 
 def _params():
     return {'manybody.calib': _calib(),
-            'dynamic.mode': 2, 'dynamic.t_max': 0.5, 'dynamic.npts': 3,
+            'dynamic.mode': 2, 'dynamic.time_ns': {'end': 0.5, 'samples': 3},
             'manybody.solver': 'ed', 'manybody.psi0': 'ggg',
             'manybody.want': ''}
 

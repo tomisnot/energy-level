@@ -106,13 +106,11 @@ def validate_spec(prep, ext, states, internal_initial=None, method='grid2'):
         raise ValueError('gaussian_mixture 的 weight_tol 须为正数')
     if float(ext.get('thermal_K') or 0.0):
         raise ValueError('gaussian_mixture 已含每分量动量，不能再设 thermal_K')
-    k0 = np.asarray(ext.get('k0_xyz_per_um',
-                            [0.0, 0.0, ext.get('k0_per_um', 0.0)]), float)
+    k0 = np.asarray(ext.get('k0_xyz_per_um', [0.0, 0.0, 0.0]), float)
     if k0.shape != (3,) or not np.all(np.isfinite(k0)) or np.any(k0 != 0.0):
         raise ValueError('gaussian_mixture 自带动量，k0_xyz_per_um 须缺省或为 0')
-    for key in ('sigma_z_um', 'sigma_x_um', 'sigma_y_um'):
-        if ext.get(key) is not None:
-            raise ValueError('gaussian_mixture 的宽度来自分量表，不能另设 %s' % key)
+    if ext.get('sigma_um') is not None:
+        raise ValueError('gaussian_mixture 的宽度来自分量表，不能另设 sigma_um')
     if method == 'grid2' and ext.get('recapture') is not None:
         # grid2 的加权账本没有把读出算进去，所以它自己拒绝。
         # tn 引擎的读数是逐轨迹算完再按权重平均的（账是闭合的），不在此列。

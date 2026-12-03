@@ -1,7 +1,6 @@
 ---
 name: energy-level
-description: 通过 MCP 操控 Rb-87 里德堡原子仿真软件 Energy Level（mecha v2）——配置能级/场/波形，运行单体、两体、多体含时与平衡态计算，读取布居、关联、纠缠熵和 Pauli 字符串。含工具签名、返回字段、完整调用示例、单位与拒绝面。
-whenToUse: 需要操作 Energy Level（改参数、加能级组、建驱动、跑演化或平衡态、读结果）时。软件由人经统一启动器 `python -m mecha --all` 起，MCP 地址在项目根 `.mcp-port`；`app_entry.py --gui` 是纯本地独立进程，AI 看不到。
+description: 通过 MCP 操作 Energy Level（mecha v2）的 Rb-87 仿真。用于配置能级、波形和外态制备，运行及复现单体、两体、多体作业，读取 TN 重捕获、布居和多体观测量。
 ---
 
 # Energy Level · AI 调用手册
@@ -12,10 +11,10 @@ whenToUse: 需要操作 Energy Level（改参数、加能级组、建驱动、�
 ## 0. 先建立心智模型
 
 ```
-配置快照（扁平键）  +  manybody.calib（多体模型，唯一货币）
+物理输入 system + 求解参数 solve
         │
-        ├─ 单体/两体：groups.list + field.* + dynamic.*（波形/初态/衰变）
-        └─ 多体：manybody.*（含 time / gs / thermal / dos / spectrum）
+        ├─ 单体/两体：原子、场、时序与观测放在 system；基组、方法和截断放在 solve
+        └─ 多体：在 system 提供现有 manybody.* 配置，含 manybody.calib
         │
         ▼  estimate_run / preview_run（可选，不跑）
         run_sim（同步，回摘要）／ submit_job（异步，回 run_id）
@@ -32,41 +31,58 @@ whenToUse: 需要操作 Energy Level（改参数、加能级组、建驱动、�
 
 ## 1. 连接与写权
 
+- 使用 `python -m mecha --all` 启动的 EL 提供 MCP。`app_entry.py --gui` 运行独立的本地界面。
 - MCP 端点：`http://127.0.0.1:<.mcp-port>/mcp`（streamable HTTP，仅 localhost）。
 - 端口每次重启会变；dsh 插件会现读 `.mcp-port` 自愈，自写客户端需重连/改配置。
 - `read_write_authority()` 只读：返回当前谁能写。AI 侧写恒归因 `ai`，不能改模式、不能伪造 human。
 - 写被拒（`wrong_side` / `locked`）时**读仍可用**；等人切回 AI，不要杀进程/重启软件。
 - 改 `.py` 源码后必须由人重启 EL（Python 不热加载）；不要自己 `app_entry.py`。
 
-## 2. 工具清单（20 个领域工具 + 1 个只读元工具）
+## 2. 工具清单（21 个领域工具 + 1 个只读元工具）
 
 | 工具 | 作用 | 参数 | 成功回执关键字段 |
 |---|---|---|---|
 | `query_params` | 可写键元数据 | — | `keys{key:{type,unit,lo,hi,enum,desc,default}}` |
-| `query_levels` | 当前基组态 | — | `n_states`, `states[{label,key,E_mhz,…}]` |
+| `query_levels` | 基组态与初态身份键 | `system?,solve?` | `n_states,states[{label,key,E_mhz,…}]` |
 | `read_config` | 当前快照 | — | `config`（可能很大，含 calib） |
-| `read_waves` | 驱动波摘要 | `atom="single"/"A"/"B"` | `waves[{name,freq_mhz,intensity_mwcm2,pol,offset_ns,envelope}]` |
+| `read_waves` | 驱动波摘要 | `atom="single"/"A"/"B",system?,solve?` | `waves[{name,freq_mhz,intensity_mwcm2,pol,space,offset_ns,envelope}]` |
 | `set_config` | 写一个键 | `key,value,reason` | `applied,before,resolved,readback` |
 | `reset_config` | 全部清回默认（含波形/calib） | `reason` | `cleared,n` |
 | `build_calib` | 文件/ARC → `manybody.calib` | `build` 或 `file` 或 `atoms`+`arc`；`reason` | `calib_summary,build_receipt,build` |
-| `set_drive` | 在跃迁上建波 | `src,tgt`；`rabi_mhz` 或 `intensity_mwcm2`；`pulse` 或 `duration_ns`；`pol,detuning_mhz,mode,atom,name,reason` | `key,wave,n_waves,pulse_end_ns,t_max_note?` |
-| `estimate_run` | 干跑成本 | — | `est_sec` 及规模字段 |
-| `preview_run` | 干跑预览 | — | `basis_enough`, 驱动/模型摘要；多体含 `n_segments,segment_t0,max_Omega_mhz,max_delta_mhz,pauli_count` |
-| `run_sim` | 同步跑一次 | `cancel_after_sec?` | `ok,method,n_t,n_states,top_states_avg_pop,final_top_pop,summary,result_bytes,result_largest,pauli_strings?,pauli_strings_total?,monitor_id,artifact_id?,warnings?` |
-| `submit_job` | 后台任务 | `cancel_after_sec?` | `ok,accepted,run_id,state` |
+| `set_drive` | 在当前配置上按场算符建波 | `src,tgt`、峰值 `rabi_mhz` 或 `intensity_mwcm2`、`pulse` 或 `duration_ns`，可指定 `pol,elliptical,space,edge_ns,offset_ns,detuning_mhz,mode,atom,name,reason` | `key,wave,n_waves,pulse_end_ns,t_max_note?` |
+| `estimate_run` | 干跑成本 | `system?,solve?` | `est_sec` 及规模字段 |
+| `preview_run` | 看所选基组里的场算符 | `system?,solve?` | `basis_enough,driven[{src,tgt,det_mhz,rabi_mhz,phase_rad}]`，多体返回模型摘要 |
+| `run_sim` | 同步跑一次 | `system?,solve?,device?,cancel_after_sec?` | `ok,method,n_t,n_states,final_top_pop,summary,run_id,artifact_id?,warnings?` |
+| `submit_job` | 后台任务 | `system?,solve?,device?,cancel_after_sec?` | `ok,accepted,run_id` |
 | `read_job` | 查运行/长轮询 | `run_id?`、`wait_s?`（省略=立即返回） | `state`、`progress_percent`、`stage`、`eta_s`、`created_at_iso`、`worker_pid?`、`kill_hint?`；done 带 `result`，failed 带 `error` |
 | `cancel_job` | 请求取消 | `run_id` | `status=cancel_requested`（协作式，终态以 `read_job` 为准） |
-| `submit_group` | 参数扫描**异步**提交 | `points[{label,x,spec_patch}]`；`name,axis,metric,plan,group_id,note,max_wall_s,device` | `accepted,group_id,state=queued,counts,note`（**立刻返回**） |
+| `submit_group` | 后台参数扫描 | `points[{label,x,spec_patch?,solve?}]`、`system?,solve?,name?,axis?,metric?,plan?,group_id?,note?,max_wall_s?,device?` | `accepted,group_id,state=queued,counts,note` |
 | `read_group` | 组清单与进度 | `group_id?`（省略=列最近的组） | `state,counts{done,failed,running,queued},points[{x,label,run_id,status,y,error}],running_point` |
-| `cancel_group` | 取消整组 | `group_id` | `cancel_requested,running_point,result`：队列里的点全部取消，**不再自动推进** |
-| `read_spec` | 读回完整 spec | `run_id` | `spec`（归一化 JSON）、`sha256`、`bytes` |
+| `cancel_group` | 请求取消整组 | `group_id` | `cancel_requested,running_point`，用 `read_group` 查终态 |
+| `read_spec` | 读回完整输入 | `run_id,split?,expanded?` | `spec,sha256,bytes`，`split=true` 时 `spec` 为 `{system,solve}` |
+| `fit_entropy` | 从多组圆柱 iDMRG 作业外推纠缠熵并拟合拓扑项 | `run_ids,require_converged?` | `gamma,gamma_over_ln2,cylinders` |
 | `remote_probe` | 远程环境探针 | `device?`（`local` 或登记名） | `reachable,python,torch,cupy,cuda,gpu,deployed_versions,our_processes,sync_gaps` |
-| `run_actions` | 多步编排 | `actions,spec?,spec_patch?,pick?` | `steps[{index,op,ok,detail,output}],stopped_at` |
+| `run_actions` | 多步编排 | `actions,system?,solve?,spec?,spec_patch?,pick?` | `steps[{index,op,ok,detail,output}],stopped_at` |
 | `read_write_authority` | 只读自省 | — | 当前 mode/谁能写 |
 
 没有 `list_tools`；工具表就是宿主注册表。不要再找 `set_groups`、`run_compute`、`get_state` 这类 v1 名字。
 
 ## 3. 单体最小可跑流程
+
+运行和预检接受同一对 `system` 和 `solve`。给出 `system` 时使用这份物理输入，省略时使用当前配置。时间轴 `dynamic.time_ns` 放在 system，使用 `{end, samples}` 或从 0 开始的时刻数组。均匀采样省略 samples 时只取初末两点。求解设置沿用 `groups.list`、`dynamic.method`、`solve.*`，空间盒、设备批量等数值控制也可放入 `solve["dynamic.external"]`。温度、波包制备与读出放在 `system["dynamic.external"]`。执行设备 `device` 属于本次作业。
+
+```jsonc
+// 将初态身份键取自使用同一组输入的 query_levels()。
+{
+  "system": {"dynamic.time_ns": {"end": 500, "samples": 101}, "dynamic.psi_single": ["mJ",60,0,0.5,0.5,0.0],
+             "dynamic.decay_index": 1},
+  "solve": {"dynamic.method": "grid2",
+            "groups.list": [{"n":60,"l":0,"j":0.5}],
+            "solve.DT_NS": 2, "solve.N_XYZ": [16,16,32]}
+}
+```
+
+交互配置也可以逐键写入，随后省略上述两项。
 
 ```jsonc
 // 1) 能级组
@@ -81,14 +97,13 @@ set_drive(src=<60S key>, tgt=<60P key>, rabi_mhz=5.0, pulse="pi", pol="σ-")
 // 5) 时间/方法
 set_config("dynamic.mode", 0)
 set_config("dynamic.method", "mixed")      // 可选 mixed / sambe / hard
-set_config("dynamic.t_max", 500)
-set_config("dynamic.npts", 501)
+set_config("dynamic.time_ns", {"end": 500, "samples": 501})
 // 6) 预检与运行
 preview_run(); estimate_run(); run_sim()
 ```
 
 读结果：`final_top_pop` 是**演化窗口末端**的布居；`top_states_avg_pop` 是时间平均。
-要“脉冲结束瞬间”的布居，把 `t_max` 调到 `set_drive` 回执的 `pulse_end_ns` 附近。
+要“脉冲结束瞬间”的布居，把时间轴的结束时刻调到 `set_drive` 回执的 `pulse_end_ns` 附近。
 
 补充：
 
@@ -96,6 +111,15 @@ preview_run(); estimate_run(); run_sim()
   不写=全展开。裁完重新 `query_levels`。
 - 耗散：`dynamic.decay_index` 0/1/2（自动/禁/自定义）；自定义写
   `dynamic.decays=[{"from":<key>,"to":<key>|null,"gamma_mhz":Γ}]`；两体只支持 `to=null`。
+
+### 3.1 单原子 TN 重捕获
+
+从 EL 仓库根目录读取 `docs/grid-external.md` 的「TN 重捕获运行示例」。用 `query_levels` 取得初态身份键，以同一份 `system`、`solve` 预检和提交。
+
+- 在 `system["dynamic.external"]` 写初态温度、制备阱、重力和读出。独立读出阱放在 `recapture.trap`。`dynamic.waves_single` 只填实际参加传播的场。
+- `solve` 指定 `dynamic.method = "tn"`、基组及数值设置。`solve.DT_NS` 控制积分步长，`system["dynamic.time_ns"]` 指定输出时刻和末时刻。
+- 日常相空间读出选 `phase_space: {}`，需要末态的束缚谱权重时选 `bound_modes: {"probability_tolerance": 0.005}`。直接谱读出自动选择适用的约化算符和回退路径。
+- 用 `submit_job` 提交长任务，再用 `read_job` 查结果。两种判据的终值都用 `recapture_probability`，扫时序可用该标量作为 `submit_group` 的 metric。若束缚谱的 `recapture_projection.tolerance_met` 为 false，报告概率区间和实际半宽。回执 `bound_readout` 中的 `refinement.workspace_limited_rows` 记录因单探针工作区不足而跳过全通道精化的轨迹。完整输入用 `read_spec(run_id, split=true)` 回放。
 
 ## 4. 两体
 
@@ -120,14 +144,15 @@ set_drive(src=…, tgt=…, rabi_mhz=1.0, pulse="pi2", atom="B")
 ```jsonc
 "manybody.calib": {
   "atoms": [{"id":0,"pos":[0,0,0],"Omega_mhz":0,"Omega_phase_rad":0,
-             "delta_mhz":0,"gamma_mhz":0}],
-  "pairs": [{"i":0,"j":1,"V":0.0,"J":"0.7+0.2j","A":0.0}]
+             "delta_mhz":0,"gamma_mhz":0},
+            {"id":1,"pos":[6,0,0]}],
+  "pairs": [{"i":0,"j":1,"V":0.0,"J":[0.7,0.2],"A":0.0}]
 }
 ```
 
-- 位置 µm、能量/耦合 MHz、时间 ns；`V` 必须实数；`J/A` 可为复，JSON 里用字符串 `"0.7+0.2j"`（或实数）。
+- 位置 µm、能量和耦合 MHz、时间 ns。`V` 为实数，`J/A` 在 JSON 中用数字或 `[实部,虚部]`，旧复数字符串也可读。
 - **没有 `terms` 输入**：V≠0→I1、J≠0→I2、A≠0→I3；不用的通道写精确 `0.0`。
-- RunSpec 接收行内 calib。正式提交若只给 `manybody.build`，提交端会先用同一构造器解析文件或 ARC。
+- RunSpec 接收行内 calib。正式提交和预览可从 `manybody.build` 解析文件或 ARC，行内 `calib` 优先。
 
 ```jsonc
 // 文件（读 <EL>/.mecha-v2/calib/ 下的 JSON）
@@ -135,8 +160,11 @@ build_calib(build={"source":"file","file":"n36.json"})
 // ARC（原子 g/r 四元组 + pos）
 build_calib(build={"source":"arc",
   "atoms":[{"g":[60,0,0.5,0.5],"r":[60,1,1.5,1.5],"pos":[0,0,0]}],
-  "arc":{"B_gauss":21.7,"n_window":3,"r_cut_um":7.0,"second_order":true,"guard_mhz":1.0}})
+  "arc":{"B_gauss":21.7,"n_window":3,"r_cut_um":7.0,"second_order":true,"guard_mhz":1.0,
+         "terms":["I1","I2"]}})
 ```
+
+`arc.terms` 缺省选择 I1/I2/I3。上例选择 V 和 J，有效 A 为零。
 
 直接 `set_config("manybody.calib", {...})` 也能写，但大 calib 的 `before` 会全量回显；
 换模型可用 `build_calib` 同时更新装配入参和结果。若已经有 `manybody.calib`，只改 `manybody.build` 不会替换它。
@@ -145,8 +173,7 @@ build_calib(build={"source":"arc",
 
 ```jsonc
 set_config("dynamic.mode", 2)
-set_config("dynamic.t_max", 1000)
-set_config("dynamic.npts", 501)
+set_config("dynamic.time_ns", {"end": 1000, "samples": 501})
 set_config("manybody.solver", "ed")        // auto/ed/tdvp/tdvp-dense/tebd/tdvp-mpo/tdvp-single/tdvp-adaptive/...
 set_config("manybody.psi0", "rggrgg")      // 模式串 / 产物态索引 / ['sup',…] / {kind:"product",…}
 set_config("manybody.want", "")            // 空 = 含时
@@ -220,7 +247,7 @@ run_sim()
   结果用 `E_per_site/E_per_cell/S_per_bond/corr_length/chi/trunc_err`，没有有限体系 `E0`/`gap`。
   `manybody.pauli_strings` 也支持（cell 内任意阶；X/Y 自动展开成 P/M，固定 Sz 只留净 ΔN=0 项），
   可算手性 χ 等三体串；Rydberg 单胞用 `from_rydberg_cell` 转 terms，但 iDMRG 核心不绑定 Rydberg。
-- `estimate_run` 对多体 `charge_sector` 不缩维（按 2^N 估，偏高）；`preview_run` 对多体是模型摘要，不是跃迁预览。
+- `estimate_run` 和 `preview_run` 报告固定扇区与 blockade 的有效基维度。首次 ARC 标定前，预估返回 `model_state="pending"` 和原子数。
 
 ## 8. 系综驱动（Python API，不是 MCP 工具）
 
@@ -267,9 +294,9 @@ set_config("manybody.pauli_strings",
 submit_group({
   "name": "RR 曲线", "plan": "rr_curve",      // plan 可省：rr_curve / stirab 有默认 axis+metric
   "axis": {"name": "hold_us", "unit": "µs"},
-  "points": [{"label":"hold=0","x":0,"spec_patch":{"dynamic.t_max":2300}},
-             {"label":"hold=2","x":2,"spec_patch":{"dynamic.t_max":4300}}],
-  "metric": {"path":"final_top_pop","key":"5S…","label":"存活概率"},
+  "points": [{"label":"hold=0","x":0,"spec_patch":{"dynamic.time_ns":{"end": 2300}}},
+             {"label":"hold=2","x":2,"spec_patch":{"dynamic.time_ns":{"end": 4300}}}],
+  "metric": {"path":"recapture_probability","label":"重捕获概率","unit":"1"},
   "max_wall_s": 3600
 })
 // → {accepted:true, group_id:"g-…", state:"queued", counts{queued:2}}
@@ -280,10 +307,10 @@ cancel_group(group_id) // 队列里的点全部取消，且**不再自动推进*
 要点：
 
 - **立即返回 `group_id`**，计算在后台顺序进行；不要用同步 run_sim 跑一整组（会超时且超时后没有 id 可取消）。
-- `spec_patch` 覆盖当前快照的键；不写=当前配置。
-- **失败或取消后不自动推进**下一格：看见 `state=failed/cancelled` 就先去读 `points[].error`，修好再重提。
+- 每点的 `spec_patch` 覆盖公共输入，可用 `solve` 单独变更该点的截断。单点失败保留原因，其余点继续。
+- `rr_curve` 默认取 `recapture_probability` 的末值。缺少所选观测量时，点回执会写明原因。
 - `max_wall_s` 是受时限扫描：到点走同一套取消（不硬杀），未开始的点标记 `cancelled`。
-- 需要按中间结果补点：在自己的沙箱里循环，用同一个 `group_id` 追加。
+- 需要按中间结果补点时，组结束后用同一个 `group_id` 追加。
 - Web 会把同一组的成员卡片折叠成一张组卡片（扫描曲线 + 成员表 + 失败原因）。
 
 ### 10.2 多步 / 自适应 → `run_actions`
@@ -292,8 +319,8 @@ cancel_group(group_id) // 队列里的点全部取消，且**不再自动推进*
 run_actions({
   "actions": [
     {"op": "estimate"},
-    {"op": "run", "args": {"spec_patch": {"dynamic.t_max": 500}}},
-    {"op": "run", "args": {"spec_patch": {"dynamic.t_max": 600}}}
+    {"op": "run", "args": {"spec_patch": {"dynamic.time_ns": {"end": 500}}}},
+    {"op": "run", "args": {"spec_patch": {"dynamic.time_ns": {"end": 600}}}}
   ],
   "pick": ["final_top_pop", "method", "ok"]
 })
@@ -301,7 +328,7 @@ run_actions({
 
 - op：`estimate`/`run`/`summary`/`schema`，或只读查询 `read_config`/`query_params`/`preview_run`/`query_levels`/`read_waves`。
 - `estimate_run`/`run_sim` 可当 op 别名。
-- `spec` 整表替换；`spec_patch` 只改列出的键；都不给=当前快照。
+- `system` 和 `solve` 可作为公共输入，也可在单步覆盖。`spec` 兼容原来的扁平配置，`spec_patch` 只改列出的键。
 - **`run_actions` 不能 `set_config`**；批量改配置要多次 `set_config`，只有跑/估/读能进编排。
 - 固定网格别用 `run_actions`：它同步、无 group_id、失败即停但不落组清单——用 `submit_group`（§10.1）。
 - `pick` 是键路径列表（整键优先，再点分层）；缺失键进 `_missing`，不静默 null。
@@ -327,8 +354,7 @@ cancel_job(run_id)              // 协作式：回 status=cancel_requested，终
 **结果载荷**：`result_bytes` / `result_largest` 在摘要里；超过 1 MB 会写 warning 并列最大的三个字段。
 大数组（`psi_phys` 等）默认不进结果；要原始数组走 artifact。
 
-**可复现**：`read_spec(run_id)` 读回这次运行**真正落地的完整 spec**（含 `groups.list`、`waves_*`、`dynamic.external`）。
-卡片上的 `input_view` 只是投影，重建光强/阱深必须用 `read_spec`。
+**可复现**：`read_spec(run_id, split=true)` 返回 `spec = {system, solve}`，可以直接交给 `submit_job`。省略 `split` 时返回扁平快照。
 
 - `run_sim` 只回摘要，不搬大数组；摘要由 `data_schema.summary` 策略派生（标量/前几条终值），完整 `pops/t/observables` 在 artifact。
 - 摘要回显 `mps_order`（不是恒等就按它读，别猜）；含时 `want_observables=True` 时还回
@@ -337,7 +363,7 @@ cancel_job(run_id)              // 协作式：回 status=cancel_requested，终
 - `want=thermal` 的摘要另外给 `corr_first_last`（首/末 β 的 n×n 矩阵）和 `n_atom` 的逐 β 行，不把二维关联拍平。
 - **分段跑 / 验步长**（原生态交接，只接含时、只支持 tenpy 与 tdvp-dense）：
   `set_config("manybody.solver","tdvp")` → `set_config("manybody.checkpoint_out","seg_a.h5")`
-  → `set_config("dynamic.t_max",<段长>)` → `run_sim`；下一段用
+  → `set_config("dynamic.time_ns", {"end": <段长>})` → `run_sim`；下一段用
   `set_config("manybody.psi0_checkpoint","seg_a.h5")`，清空 `checkpoint_out` 或改用新文件名，
   并指定下一段时长与驱动。优先选择上次执行的设备，从回执的 `checkpoints` 获取实际目录和相对文件名。
   本机目录默认是 `<cwd>/.mecha-v2/checkpoints/`（`EL_CHECKPOINT_DIR` 可改根），远程使用与源码版本独立的目录。
@@ -387,9 +413,9 @@ cancel_job(run_id)              // 协作式：回 status=cancel_requested，终
 |---|---|---|
 | 静态谱/AC-Stark 扫描 | 无专用 MCP 工具；`query_levels` 只给能级 | 用 GUI 静态页，或进程内 Python `src.core.protocol.static_*` |
 | 参数扫描 | 有 `submit_group`（异步 + 组卡片） | 固定网格用它；按中间结果自适应再在沙箱里循环 |
-| 并行提交 | 无并行调度 | `submit_group` 是**顺序**执行（共享引擎线程） |
+| 并行提交 | 一组中每点依序执行 | 每点使用独立的后台作业和 `run_id` |
 | 运行诊断 `get_diag` | 无独立工具 | 摘要已带 `diagnostics` 标量 + `warnings` + `result_bytes`；远程环境用 `remote_probe` |
-| 复现一次运行 | 无 `replay` | `read_spec(run_id)` 拿完整快照 → `set_config` 回放 → 重跑 |
+| 复现一次运行 | `read_spec(run_id, split=true)` | 把回执的 `spec` 交给 `submit_job` |
 | 任意 Python / `run_python` | 无 | 宿主 code-runtime，不是库工具 |
 | 截图/undo/存档面 | 无 | GUI；journal 即存档；撤销=反向写新事件 |
 | 具名 `set_groups`/`set_superposition` | 无 | `set_config("groups.list"/"dynamic.psi_*")` |
@@ -413,7 +439,7 @@ CPU MPS（`tebd`/`tdvp`/`tdvp-single`/`tdvp-adaptive`/`tdvp-mpo`/`tdvp-dense`）
 ## 16. 深入文档
 
 - 契约与全部多体键/结果字段：`docs/多体接口与维护约定.md`
-- 单原子三维外态（`method=grid`）：`docs/grid-external.md`
+- 单原子三维外态、TN 制备与重捕获示例：`docs/grid-external.md`
 - 运行卡片/组卡片/视图映射：`docs/运行统一-数据结构调查与提案-2026-11-21.md`
 - 踩坑与标准配置：`docs/EL标准配置与踩坑清单.md`、`docs/grid-标准配置与踩坑清单.md`
 - 引擎适用边界与后端选择：`docs/引擎能力边界.md`
